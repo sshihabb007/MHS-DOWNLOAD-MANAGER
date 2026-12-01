@@ -226,14 +226,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       shihabDot.classList.remove("online");
       mehediSub.textContent = mehediIsPendingSync
         ? "Checking mdm.exe bridge..."
-        : "Offline — Launch mdm.exe v1.2.3";
+        : "Offline — Launch mdm.exe v1.2.4";
       shihabToggleBtn.textContent = mehediIsPendingSync ? "..." : "Offline";
     } else if (shihabRes.shihabAuthFailed) {
       shihabDot.classList.remove("online");
       mehediSub.textContent = "Native Host needed — open mdm.exe → Options → Register";
       shihabToggleBtn.textContent = "Auth";
     } else {
-      const mehediBridgeVer = (shihabRes.shihabBridgeInfo && shihabRes.shihabBridgeInfo.version) || "1.2.3";
+      const mehediBridgeVer = (shihabRes.shihabBridgeInfo && shihabRes.shihabBridgeInfo.version) || "1.2.4";
       shihabDot.classList.add("online");
       mehediSub.textContent = shihabRes.shihabEnabled
         ? `Connected · mdm.exe v${mehediBridgeVer}`

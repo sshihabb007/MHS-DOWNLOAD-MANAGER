@@ -73,7 +73,7 @@ namespace ShihabMehediIDM
                 }
             }
             catch { }
-            return "1.2.3";
+            return "1.2.4";
         }
 
         public static string NormalizeVersionString(string rawTagOrVer)

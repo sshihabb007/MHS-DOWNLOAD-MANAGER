@@ -2,7 +2,24 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v1.2.3` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+> **Live GitHub Releases:** [All Releases (`v1.2.4` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+
+---
+
+## [v1.2.4] — 2026-12-01
+
+### Facebook Home Feed Video Tracking & Comet Sniffer Overhaul
+- **Immediate Home Feed, Reels-in-Feed & Sponsored Ad Stream Discovery (`mehedi_page_hook.js`)**:
+  - Removed the `"viewer"` and `"extensions"` key exclusions in `shihabWalkJsonForMediaMetadata` that silently skipped Facebook Comet News Feed posts (`data.viewer.news_feed.edges[*]`), Reels-in-Feed, Sponsored Ad cards, and `extensions.all_video_dash_prefetch_representations` (`representations[*].base_url`), while preserving Story captions across `StoryAttachment` wrappers and retaining `require`/`__bbox` SSR payloads.
+  - Expanded Facebook Comet GraphQL / Relay streaming NDJSON handling (`400` lines, shared `80,000`-node budget, `8 MB` Meta response cap with completed-line NDJSON salvage), added modern `videoDeliveryResponseResult` / `dash_manifest*` / `progressive_urls` extraction (fixing SD vs. HD quality labeling), added defensive DASH + progressive merge (`96`-entry LRU), and added a bounded `20s` head/body late-SSR `<script type="application/json">` observer.
+  - Upgraded React Fiber inspection (`65` hops with feed-list & Story/Tweet ancestor stop guards, React Context `.value`, `implementations[*].data`, `videoFBID`, cross-origin-safe `memoizedState` hook scan, and `efg=` `.jpg`/`.webp` poster rejection) and emitted discovered Fiber progressive streams directly so paused Home Feed videos and Sponsored Ads expose downloadable qualities immediately without entering full view.
+- **V8 URL Normalization, MSE Lineage, Codec Classification & Re-Track (`mehedi_page_hook.js`, `mehedi_content.js`, `shihab_background.js`)**:
+  - Fixed V8 `URLSearchParams.delete()` percent-encoding mismatch (`%3D%3D` vs. `==`) across all three extension scripts via raw query-parameter stripping so `fbcdn.net` DASH/progressive URLs unify reliably across `webRequest`, MSE `blob:`, GraphQL, and Fiber sources.
+  - Added 64-bit-safe `efg` Base64 JSON `video_id` decoding, fixed `vencode_tag` audio/video classification (`progressive` + `aac`, `sve_`, `_abr` video tags, WebM container preservation, and extensionless `fbcdn.net` `application/octet-stream` XHR handling), raised MSE slice indexing (`6` slices/URL, `2,400` hashes), and fixed `↻` re-track replay ordering to prevent duplicate ping storms or wiping sibling Home Feed videos.
+- **Virtualized Feed DOM Recycling, Caption Extraction & Background Unification (`mehedi_content.js`, `shihab_background.js`)**:
+  - Added `<video>` DOM recycling detection (`src`/`srcObject` identity reset + 1-out/1-in container swap detection) so Facebook's virtualized feed never binds stale streams from an earlier scrolled post onto a new video.
+  - Raised semantic `[role="article"]` container lookup to `34` hops, allowed 90°/270° rotated portrait aspect ratios strictly on authoritative matches, coalesced forced background syncs with UI re-renders, and fixed `"Ad · "` sponsored label stripping without corrupting legitimate titles beginning with `"Ad"` (e.g., `"Adobe"`, `"Adele"`).
+  - Enabled safe bidirectional `asset:` ↔ `vid:` group unification and companion audio fallback, honored the `64 KB` confirmed-video floor at the desktop `300 KB` default threshold, separated `"inflight"` vs. `"failed"` probe states, added quota-safe (`700 KB`) session persistence with a `260`-entry per-tab LRU, and enforced `https?://` scheme + batch-cap validation on manifest registration.
 
 ---
 

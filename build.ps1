@@ -7,7 +7,7 @@ param(
     [string]$SignToolPath = ''
 )
 $ErrorActionPreference = 'Stop'
-$shihabAppVersion = '1.2.3'
+$shihabAppVersion = '1.2.4'
 $shihabProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $mehediBinDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $shihabProjectRoot 'bin' } else { $OutDir }
 $shihabObjDir = Join-Path $shihabProjectRoot 'obj'
@@ -295,7 +295,7 @@ try {
     $mehediPayloadInspect.Dispose()
 }
 
-# 4. Compile x64 Setup Wizard (MHS-Download-Manager-Setup-1.2.3-x64.exe)
+# 4. Compile x64 Setup Wizard (MHS-Download-Manager-Setup-1.2.4-x64.exe)
 # Executable .text contains strictly compiled IL code (zero high-entropy compressed managed blobs);
 # the install payload is embedded into the non-executable Win32 .rsrc section as RT_RCDATA ("MHS_INSTALL_PAYLOAD").
 Get-ChildItem -Path $mehediBinDir -Filter 'MHS-Download-Manager-Setup-*-x64.exe' -ErrorAction SilentlyContinue | Remove-Item -Force

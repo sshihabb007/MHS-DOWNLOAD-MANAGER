@@ -283,12 +283,12 @@
   }
 
   function shihabCanIndexMediaUrlForMse(shihabRawUrl, shihabContentType) {
-    if (!shihabHasMediaSource) return false;
+    if (!shihabHasMediaSource && !SHIHAB_IS_META_HOST) return false;
     const shihabClean = mehediNormalizeHookMediaUrl(shihabRawUrl);
     if (!shihabClean || !shihabLooksLikeMediaSliceUrl(shihabClean, shihabContentType)) return false;
     const shihabParentPlaylist = mehediResolvePlaylistParentForSegment(shihabClean);
     const mehediEffectiveUrl = shihabParentPlaylist || shihabClean;
-    return (shihabIndexedMediaUrls.get(mehediEffectiveUrl) || 0) < 2;
+    return (shihabIndexedMediaUrls.get(mehediEffectiveUrl) || 0) < 6;
   }
 
   function mehediIndexChunkBytesForUrl(shihabRawUrl, mehediBytes, shihabContentType) {
@@ -297,7 +297,7 @@
     const shihabParentPlaylist = mehediResolvePlaylistParentForSegment(shihabClean);
     const mehediEffectiveUrl = shihabParentPlaylist || shihabClean;
     const mehediPrevCount = shihabIndexedMediaUrls.get(mehediEffectiveUrl) || 0;
-    if (mehediPrevCount >= 2) return;
+    if (mehediPrevCount >= 6) return;
     const mehediSigs = shihabComputeMediaChunkSignatures(mehediBytes);
     if (mehediSigs.length === 0) return;
     let shihabAddedNew = false;
@@ -306,15 +306,15 @@
         shihabAddedNew = true;
       }
       shihabChunkHashToStreamUrl.set(shihabSig, mehediEffectiveUrl);
-      if (shihabChunkHashToStreamUrl.size > 600) {
+      if (shihabChunkHashToStreamUrl.size > 2400) {
         const mehediOldestKey = shihabChunkHashToStreamUrl.keys().next().value;
         shihabChunkHashToStreamUrl.delete(mehediOldestKey);
       }
     }
-    // Refresh LRU order & cap shihabIndexedMediaUrls at 200
+    // Refresh LRU order & cap shihabIndexedMediaUrls at 400
     shihabIndexedMediaUrls.delete(mehediEffectiveUrl);
     shihabIndexedMediaUrls.set(mehediEffectiveUrl, mehediPrevCount + 1);
-    if (shihabIndexedMediaUrls.size > 200) {
+    if (shihabIndexedMediaUrls.size > 400) {
       const shihabOldestIdxUrl = shihabIndexedMediaUrls.keys().next().value;
       shihabIndexedMediaUrls.delete(shihabOldestIdxUrl);
     }
@@ -323,7 +323,41 @@
     }
   }
 
-  // Extract authoritative per-video asset IDs from efg=<base64_json> or YouTube docid
+  const SHIHAB_HOOK_SLICE_STRIP_PARAMS = new Set(["bytestart", "byteend", "alr"]);
+  const SHIHAB_MAX_MEDIA_URL_GROUP_MAP = 400;
+  const SHIHAB_EFG_RX_XPV = /"xpv_asset_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+  const SHIHAB_EFG_RX_XPV_OVR = /"xpv_asset_override_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+  const SHIHAB_EFG_RX_VID = /"video_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+  const SHIHAB_EFG_RX_MEDIA = /"media_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+  const SHIHAB_EFG_RX_AST = /"asset_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+  const SHIHAB_EFG_RX_UNIFIED = /"unified_asset_id"\s*:\s*(?:"(\d{5,})"|(\d{5,}))/;
+
+  function shihabMatchEfgNumRx(mehediStr, shihabRx) {
+    const shihabM = mehediStr.match(shihabRx);
+    return shihabM ? (shihabM[1] || shihabM[2] || "") : "";
+  }
+
+  function shihabStripHookQueryParamsRaw(shihabRawSearch, mehediStripSet) {
+    if (!shihabRawSearch || shihabRawSearch.length <= 1) return shihabRawSearch || "";
+    const shihabParts = shihabRawSearch.slice(1).split("&");
+    const mehediKept = [];
+    let shihabChanged = false;
+    for (let i = 0; i < shihabParts.length; i++) {
+      const shihabSeg = shihabParts[i];
+      if (!shihabSeg) continue;
+      const mehediEq = shihabSeg.indexOf("=");
+      const shihabKey = mehediEq >= 0 ? shihabSeg.slice(0, mehediEq) : shihabSeg;
+      if (mehediStripSet.has(shihabKey)) {
+        shihabChanged = true;
+        continue;
+      }
+      mehediKept.push(shihabSeg);
+    }
+    if (!shihabChanged) return shihabRawSearch;
+    return mehediKept.length > 0 ? "?" + mehediKept.join("&") : "";
+  }
+
+  // Extract authoritative per-video asset IDs from efg=<base64_json> or YouTube docid (preserving 64-bit integer precision!)
   function mehediExtractEfgIds(shihabCleanUrl) {
     const shihabAltSet = new Set();
     let mehediCanonicalGroup = "";
@@ -342,35 +376,70 @@
 
       const shihabEfg = shihabParsed.searchParams.get("efg");
       if (shihabEfg) {
-        const mehediB64 = decodeURIComponent(shihabEfg).replace(/-/g, "+").replace(/_/g, "/");
+        let shihabEfgStr = shihabEfg.trim();
+        if (shihabEfgStr.includes("%")) {
+          try { shihabEfgStr = decodeURIComponent(shihabEfgStr); } catch (_) {}
+        }
+        const mehediB64 = shihabEfgStr.replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
         const shihabPad = mehediB64 + "=".repeat((4 - (mehediB64.length % 4)) % 4);
-        const mehediJson = JSON.parse(atob(shihabPad));
-        if (mehediJson && typeof mehediJson === "object") {
-          const shihabXpv = mehediJson.xpv_asset_id ? String(mehediJson.xpv_asset_id) : "";
-          const mehediVid = mehediJson.video_id ? String(mehediJson.video_id) : "";
-          const shihabAst = mehediJson.asset_id ? String(mehediJson.asset_id) : "";
+        const mehediDecodedStr = atob(shihabPad);
+        let mehediJson = null;
+        try { mehediJson = JSON.parse(mehediDecodedStr); } catch (_) {}
+        const shihabXpv = shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_XPV) || shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_XPV_OVR) || (mehediJson && mehediJson.xpv_asset_id ? String(mehediJson.xpv_asset_id) : "");
+        const mehediVid = shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_VID) || shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_MEDIA) || (mehediJson && mehediJson.video_id ? String(mehediJson.video_id) : "");
+        const shihabAst = shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_AST) || shihabMatchEfgNumRx(mehediDecodedStr, SHIHAB_EFG_RX_UNIFIED) || (mehediJson && mehediJson.asset_id ? String(mehediJson.asset_id) : "");
 
-          if (shihabXpv) {
-            mehediCanonicalGroup = `asset:${shihabXpv}`;
-            shihabAltSet.add(shihabXpv);
-            shihabAltSet.add(mehediCanonicalGroup);
-          }
-          if (mehediVid) {
-            if (!mehediCanonicalGroup) mehediCanonicalGroup = `vid:${mehediVid}`;
-            shihabAltSet.add(mehediVid);
-            shihabAltSet.add(`vid:${mehediVid}`);
-          }
-          if (shihabAst) {
-            if (!mehediCanonicalGroup) mehediCanonicalGroup = `asset:${shihabAst}`;
-            shihabAltSet.add(shihabAst);
-            shihabAltSet.add(`asset:${shihabAst}`);
-          }
+        if (shihabXpv) {
+          mehediCanonicalGroup = `asset:${shihabXpv}`;
+          shihabAltSet.add(shihabXpv);
+          shihabAltSet.add(mehediCanonicalGroup);
+        }
+        if (mehediVid) {
+          if (!mehediCanonicalGroup) mehediCanonicalGroup = `vid:${mehediVid}`;
+          shihabAltSet.add(mehediVid);
+          shihabAltSet.add(`vid:${mehediVid}`);
+        }
+        if (shihabAst) {
+          if (!mehediCanonicalGroup) mehediCanonicalGroup = `asset:${shihabAst}`;
+          shihabAltSet.add(shihabAst);
+          shihabAltSet.add(`asset:${shihabAst}`);
         }
       }
     } catch (_) {}
     return {
       mehediCanonicalGroup,
       shihabAltIds: Array.from(shihabAltSet)
+    };
+  }
+
+  function shihabMergeHookStreamItemDefensively(shihabOld, shihabNew) {
+    if (!shihabOld) return shihabNew;
+    if (!shihabNew) return shihabOld;
+    const mehediKeepRole =
+      (shihabOld.mehediTrackRole === "video_only" || shihabOld.mehediTrackRole === "audio") &&
+      (!shihabNew.mehediTrackRole || shihabNew.mehediTrackRole === "progressive")
+        ? shihabOld.mehediTrackRole
+        : (shihabNew.mehediTrackRole || shihabOld.mehediTrackRole || "");
+    const shihabMergedAlts = Array.from(new Set([
+      ...(Array.isArray(shihabOld.mehediAltIds) ? shihabOld.mehediAltIds : []),
+      ...(Array.isArray(shihabNew.mehediAltIds) ? shihabNew.mehediAltIds : [])
+    ].filter(Boolean)));
+    return {
+      ...shihabOld,
+      ...shihabNew,
+      mehediMimeType: shihabNew.mehediMimeType || shihabOld.mehediMimeType || "",
+      shihabCodecs: shihabNew.shihabCodecs || shihabOld.shihabCodecs || "",
+      mehediTrackRole: mehediKeepRole,
+      shihabWidth: Math.max(Number(shihabOld.shihabWidth || 0), Number(shihabNew.shihabWidth || 0)),
+      mehediHeight: Math.max(Number(shihabOld.mehediHeight || 0), Number(shihabNew.mehediHeight || 0)),
+      shihabResolution: shihabNew.shihabResolution || shihabOld.shihabResolution || "",
+      mehediBandwidth: Math.max(Number(shihabOld.mehediBandwidth || 0), Number(shihabNew.mehediBandwidth || 0)),
+      shihabSizeBytes: Math.max(Number(shihabOld.shihabSizeBytes || -1), Number(shihabNew.shihabSizeBytes || -1)),
+      mehediDurationSec: Math.max(Number(shihabOld.mehediDurationSec || 0), Number(shihabNew.mehediDurationSec || 0)),
+      shihabGroupKey: shihabOld.shihabGroupKey || shihabNew.shihabGroupKey || "",
+      mehediShortcode: shihabNew.mehediShortcode || shihabOld.mehediShortcode || "",
+      mehediAltIds: shihabMergedAlts,
+      shihabTitleHint: shihabNew.shihabTitleHint || shihabOld.shihabTitleHint || ""
     };
   }
 
@@ -382,16 +451,41 @@
           ? mehediRecentManifestPayloads.findIndex((mehediP) => mehediP && mehediP.mehediGroupKey === shihabGrpKey)
           : -1;
         if (mehediReplayIdx >= 0) {
-          mehediRecentManifestPayloads[mehediReplayIdx] = shihabPayload;
+          // Defensively merge DASH + progressive streams under the same groupKey & refresh LRU order!
+          const shihabPrevP = mehediRecentManifestPayloads[mehediReplayIdx];
+          const mehediByUrl = new Map();
+          for (const shihabOldS of (shihabPrevP.shihabStreams || [])) {
+            if (shihabOldS && shihabOldS.shihabUrl) mehediByUrl.set(shihabOldS.shihabUrl, shihabOldS);
+          }
+          for (const shihabNewS of shihabPayload.shihabStreams) {
+            if (shihabNewS && shihabNewS.shihabUrl) {
+              const shihabOld = mehediByUrl.get(shihabNewS.shihabUrl);
+              mehediByUrl.set(shihabNewS.shihabUrl, shihabMergeHookStreamItemDefensively(shihabOld, shihabNewS));
+            }
+          }
+          const shihabMergedAlts = Array.from(new Set([
+            ...(Array.isArray(shihabPrevP.mehediAltIds) ? shihabPrevP.mehediAltIds : []),
+            ...(Array.isArray(shihabPayload.mehediAltIds) ? shihabPayload.mehediAltIds : [])
+          ].filter(Boolean)));
+          const mehediMergedTitle = shihabPayload.mehediTitleHint || shihabPrevP.mehediTitleHint || "";
+          const mehediUpdated = {
+            shihabStreams: Array.from(mehediByUrl.values()),
+            mehediGroupKey: shihabGrpKey,
+            shihabShortcode: shihabPayload.shihabShortcode || shihabPrevP.shihabShortcode || "",
+            mehediAltIds: shihabMergedAlts,
+            mehediTitleHint: mehediMergedTitle
+          };
+          mehediRecentManifestPayloads.splice(mehediReplayIdx, 1);
+          mehediRecentManifestPayloads.push(mehediUpdated);
         } else {
           mehediRecentManifestPayloads.push(shihabPayload);
-          if (mehediRecentManifestPayloads.length > 24) {
+          if (mehediRecentManifestPayloads.length > 96) {
             mehediRecentManifestPayloads.shift();
           }
         }
       } else if (mehediKind === "shihab_mse_blob_binding" && shihabPayload && shihabPayload.shihabBlobUrl && shihabPayload.mehediStreamUrl) {
         const shihabBindKey = `${shihabPayload.shihabBlobUrl}|${shihabPayload.mehediStreamUrl}`;
-        mehediSetBoundedMap(shihabRecentBlobBindings, shihabBindKey, shihabPayload, 80);
+        mehediSetBoundedMap(shihabRecentBlobBindings, shihabBindKey, shihabPayload, 160);
       }
       window.postMessage(
         {
@@ -419,18 +513,23 @@
         shihabHostLower.includes("cdninstagram.com");
 
       if (mehediIsGv || shihabIsFbIg) {
-        for (const shihabParam of ["bytestart", "byteend", "alr"]) {
-          mehediUrlObj.searchParams.delete(shihabParam);
+        // Strip byte-slice query params without forcing URLSearchParams to re-encode `efg=...==` into `%3D%3D`!
+        const shihabStripped = shihabStripHookQueryParamsRaw(mehediUrlObj.search, SHIHAB_HOOK_SLICE_STRIP_PARAMS);
+        if (shihabStripped !== mehediUrlObj.search) {
+          mehediUrlObj.search = shihabStripped;
         }
       }
       if (mehediIsGv) {
-        mehediUrlObj.searchParams.delete("rn");
-        mehediUrlObj.searchParams.delete("rbuf");
+        const mehediGvStrip = new Set(["rn", "rbuf"]);
         if (mehediUrlObj.searchParams.has("range")) {
           const mehediSparams = (mehediUrlObj.searchParams.get("sparams") || "").split(",");
           if (!mehediSparams.includes("range")) {
-            mehediUrlObj.searchParams.delete("range");
+            mehediGvStrip.add("range");
           }
+        }
+        const shihabGvStripped = shihabStripHookQueryParamsRaw(mehediUrlObj.search, mehediGvStrip);
+        if (shihabGvStripped !== mehediUrlObj.search) {
+          mehediUrlObj.search = shihabGvStripped;
         }
       }
       return mehediUrlObj.toString();
@@ -468,6 +567,23 @@
     const shihabLower = String(mehediUrl).toLowerCase();
     if (shihabLower.includes("ump=1") || shihabLower.includes("sabr=1")) return false;
     const mehediCt = String(shihabContentType || "").toLowerCase();
+    // Explicitly reject images, fonts, stylesheets, scripts, subtitles, and thumbnail/poster/sprite URLs (FB/IG images carry ?efg=!)
+    if (
+      mehediCt.startsWith("image/") ||
+      mehediCt.startsWith("font/") ||
+      mehediCt.includes("text/css") ||
+      mehediCt.includes("text/html") ||
+      mehediCt.includes("javascript") ||
+      mehediCt.includes("text/vtt")
+    ) {
+      return false;
+    }
+    if (
+      /\.(jpe?g|png|webp|gif|avif|svg|ico|css|js|mjs|vtt|srt|woff2?|ttf|otf)(\?|#|$)/i.test(shihabLower) ||
+      /(?:thumbnail|poster|sprite)/i.test(shihabLower)
+    ) {
+      return false;
+    }
     if (
       mehediCt.startsWith("video/") ||
       mehediCt.startsWith("audio/") ||
@@ -480,10 +596,20 @@
     if (shihabPathKey && shihabSegmentPathToPlaylistUrl.has(shihabPathKey)) {
       return true;
     }
+    // For Meta ?efg= URLs, require video/media host or media path marker so image_urlgen assets on scontent.* are never treated as video!
+    const shihabHasMetaVideoEfg =
+      shihabLower.includes("efg=") &&
+      (shihabLower.includes("video.") ||
+       shihabLower.includes("video-") ||
+       shihabLower.includes("/v/t42") ||
+       shihabLower.includes("/v/t50") ||
+       shihabLower.includes("/v/t66") ||
+       shihabLower.includes("bytestart=") ||
+       /\.(mp4|m4a|m4v|webm)(\?|#|$)/i.test(shihabLower));
     return (
       shihabLower.includes("/videoplayback") ||
       /\.(mp4|webm|mkv|m4a|m4v|mov|flv|m3u8|m3u|mpd)(\?|#|$)/i.test(shihabLower) ||
-      shihabLower.includes("efg=") ||
+      shihabHasMetaVideoEfg ||
       shihabLower.includes("mime=video") ||
       shihabLower.includes("mime=audio") ||
       shihabLower.includes("mime_type=video") ||
@@ -724,6 +850,10 @@
         for (const shihabDiscItem of mehediDiscoveredList) {
           shihabDiscItem.shihabGroupKey = shihabFinalGroup;
           shihabDiscItem.mehediAltIds = mehediFinalAltList;
+          if (shihabDiscItem.shihabUrl) {
+            mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabDiscItem.shihabUrl, shihabFinalGroup, 400);
+            mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabExtractUrlPathKey(shihabDiscItem.shihabUrl), shihabFinalGroup, 400);
+          }
         }
 
         const shihabSig = `${shihabFinalGroup}:${mehediDiscoveredList.length}:${mehediTitleHint ? 1 : 0}`;
@@ -1243,13 +1373,23 @@
     if (mehediObj.is_video === true || mehediObj.media_type === 2 || mehediObj.type === "video" || mehediObj.type === "animated_gif") return true;
     if (
       mehediObj.video_id ||
+      mehediObj.video_fbid ||
+      mehediObj.videoFBID ||
       mehediObj.video_dash_manifest ||
       mehediObj.dash_manifest ||
+      mehediObj.dash_manifest_xml ||
+      mehediObj.dash_manifest_xml_string ||
       mehediObj.dash_manifests ||
+      mehediObj.videoDeliveryResponseFragment ||
+      mehediObj.videoDeliveryResponseResult ||
+      mehediObj.video_delivery_legacy_fields ||
       mehediObj.video_versions ||
       mehediObj.progressive_urls ||
       mehediObj.browser_native_hd_url ||
+      mehediObj.browser_native_sd_url ||
       mehediObj.playable_url ||
+      mehediObj.hd_src ||
+      mehediObj.sd_src ||
       (mehediObj.video_info && Array.isArray(mehediObj.video_info.variants)) ||
       Array.isArray(mehediObj.progressiveStreams) ||
       Array.isArray(mehediObj.adaptiveStreams)
@@ -1265,14 +1405,114 @@
     return shihabM && shihabM[1] ? shihabM[1] : "";
   }
 
+  // NEVER skip "require" or "__bbox"/"bbox" — Facebook/Instagram SSR <script type="application/json" data-sjs> wraps all feed data under {"require":[["ScheduledServerJS",...,[{"__bbox":{"require":[...]}}]]]}!
+  const SHIHAB_JSON_SKIP_BLOAT_KEYS = new Set([
+    "sr_payload", "hsrp", "hblp", "define", "prefetch_uris_v2", "segments",
+    "encrypted_tracking", "tracking", "click_proof_validation_result", "debug_info",
+    "feedback", "comments", "likers", "reactors", "top_reactions", "ufis",
+    "comet_ufi_summary_and_actions_renderer", "story_ufi_container", "seen_by"
+  ]);
+
+  function shihabEmitFbPrefetchRepresentations(mehediRepList, shihabVideoIdHint, mehediTitleHint, shihabShortcodeHint, mehediExtraAlts, mehediDurationHint) {
+    if (!Array.isArray(mehediRepList) || mehediRepList.length === 0) return "";
+    const shihabFound = [];
+    let mehediVidEfgGroup = "";
+    let shihabAudEfgGroup = "";
+    const mehediAltSet = new Set(Array.isArray(mehediExtraAlts) ? mehediExtraAlts.filter(Boolean).map(String) : []);
+    if (shihabVideoIdHint && /^\d{5,}$/.test(String(shihabVideoIdHint))) {
+      mehediAltSet.add(String(shihabVideoIdHint));
+      mehediAltSet.add(`vid:${shihabVideoIdHint}`);
+    }
+    if (shihabShortcodeHint) mehediAltSet.add(String(shihabShortcodeHint));
+
+    for (const mehediRep of mehediRepList) {
+      if (!mehediRep || typeof mehediRep !== "object") continue;
+      const shihabRawUrl = typeof mehediRep.base_url === "string"
+        ? mehediRep.base_url
+        : (typeof mehediRep.url === "string" ? mehediRep.url : "");
+      if (!shihabRawUrl || !shihabRawUrl.startsWith("http")) continue;
+      const shihabClean = mehediNormalizeHookMediaUrl(shihabRawUrl);
+      if (!shihabClean || !shihabLooksLikeMediaSliceUrl(shihabClean, mehediRep.mime_type || "")) continue;
+
+      const mehediMime = String(mehediRep.mime_type || mehediRep.mimeType || "").toLowerCase();
+      const shihabCodecs = String(mehediRep.codecs || "").toLowerCase();
+      const shihabW = Number(mehediRep.width || 0) || 0;
+      const mehediH = Number(mehediRep.height || 0) || 0;
+      const shihabBw = Number(mehediRep.bandwidth || 0) || 0;
+      const shihabIsAud =
+        mehediMime.startsWith("audio/") ||
+        (shihabW === 0 && mehediH === 0 && (shihabCodecs.startsWith("mp4a") || shihabCodecs.includes("opus") || shihabCodecs.includes("aac")));
+
+      const shihabEfgInfo = mehediExtractEfgIds(shihabClean);
+      for (const mehediAlt of shihabEfgInfo.shihabAltIds) mehediAltSet.add(mehediAlt);
+      if (shihabEfgInfo.mehediCanonicalGroup) {
+        if (!shihabIsAud && !mehediVidEfgGroup) mehediVidEfgGroup = shihabEfgInfo.mehediCanonicalGroup;
+        else if (shihabIsAud && !shihabAudEfgGroup) shihabAudEfgGroup = shihabEfgInfo.mehediCanonicalGroup;
+      }
+
+      const mehediQualAttr = String(mehediRep.quality_label || mehediRep.fb_quality_label || "");
+      const shihabResLabel = shihabIsAud
+        ? ""
+        : (mehediQualAttr.match(/\d{3,4}p/i)
+            ? mehediQualAttr.match(/\d{3,4}p/i)[0].toLowerCase()
+            : mehediHeightToStandardLabel(shihabW, mehediH));
+
+      shihabFound.push({
+        shihabUrl: shihabClean,
+        mehediMimeType: mehediMime || (shihabIsAud ? "audio/mp4" : "video/mp4"),
+        shihabCodecs: shihabCodecs,
+        mehediTrackRole: shihabIsAud ? "audio" : "video_only",
+        shihabWidth: shihabW,
+        mehediHeight: mehediH,
+        shihabResolution: shihabResLabel,
+        mehediBandwidth: shihabBw,
+        shihabSizeBytes: -1,
+        mehediDurationSec: mehediDurationHint > 0 ? mehediDurationHint : 0,
+        shihabGroupKey: "",
+        mehediShortcode: shihabShortcodeHint || String(shihabVideoIdHint || ""),
+        mehediAltIds: [],
+        shihabTitleHint: mehediTitleHint || ""
+      });
+    }
+
+    if (shihabFound.length === 0) return "";
+    const shihabFinalGroup =
+      mehediVidEfgGroup ||
+      shihabAudEfgGroup ||
+      (shihabVideoIdHint ? `vid:${shihabVideoIdHint}` : "") ||
+      (shihabShortcodeHint ? `sc:${shihabShortcodeHint}` : "") ||
+      `fbp:${shihabFnv1aStringHash(shihabFound[0].shihabUrl.split("?")[0])}`;
+    mehediAltSet.add(shihabFinalGroup);
+    const mehediFinalAlts = Array.from(mehediAltSet);
+    for (const shihabItem of shihabFound) {
+      shihabItem.shihabGroupKey = shihabFinalGroup;
+      shihabItem.mehediAltIds = mehediFinalAlts;
+      mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabItem.shihabUrl, shihabFinalGroup, 400);
+      mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabExtractUrlPathKey(shihabItem.shihabUrl), shihabFinalGroup, 400);
+    }
+    const shihabSig = `fbp:${shihabFinalGroup}:${shihabFound.length}:${mehediTitleHint ? 1 : 0}`;
+    if (!mehediEmittedManifestKeys.has(shihabSig)) {
+      shihabMarkEmittedManifestKey(shihabSig);
+      shihabPostToContentBridge("mehedi_manifest_streams", {
+        shihabStreams: shihabFound,
+        mehediGroupKey: shihabFinalGroup,
+        shihabShortcode: shihabShortcodeHint || String(shihabVideoIdHint || ""),
+        mehediAltIds: mehediFinalAlts,
+        mehediTitleHint: mehediTitleHint || ""
+      });
+    }
+    return shihabFinalGroup;
+  }
+
   // Walk JSON payloads without ever leaking Viewer/Page/User IDs or sibling Story captions across different videos!
-  function shihabWalkJsonForMediaMetadata(mehediRootJson) {
+  function shihabWalkJsonForMediaMetadata(mehediRootJson, shihabSharedBudget) {
     if (!mehediRootJson || typeof mehediRootJson !== "object") return;
 
     if (mehediRootJson.streamingData && mehediRootJson.videoDetails) {
       mehediInspectYouTubePlayerResponse(mehediRootJson);
     }
 
+    const shihabBudget = shihabSharedBudget || { visited: 0, max: 80000 };
     const shihabStack = [{
       shihabNode: mehediRootJson,
       mehediParentCtx: {
@@ -1283,11 +1523,12 @@
         mehediParentCaption: ""
       }
     }];
-    let mehediVisited = 0;
+    let mehediLocalVisited = 0;
 
-    while (shihabStack.length > 0 && mehediVisited < 25000) {
+    while (shihabStack.length > 0 && shihabBudget.visited < shihabBudget.max) {
       const mehediFrame = shihabStack.pop();
-      mehediVisited++;
+      shihabBudget.visited++;
+      mehediLocalVisited++;
       const shihabNode = mehediFrame && mehediFrame.shihabNode;
       let shihabInherited = mehediFrame ? mehediFrame.mehediParentCtx : {};
       if (!shihabNode || typeof shihabNode !== "object") continue;
@@ -1304,14 +1545,24 @@
         continue;
       }
 
-      // Reset inherited story context at each distinct FeedUnit / Story / Post / Tweet boundary so sibling posts never bleed!
+      // Reset inherited story context ONLY at true outer FeedUnit / Story / Post / Tweet boundaries
+      // (NEVER reset on inner StoryAttachment / CometFeedStoryVideoAttachment / Style / Renderer wrappers,
+      // which sit between a Facebook Home Feed Story's caption/actors and its nested Video node!)
       const mehediTypeName = String(shihabNode.__typename || "");
       const shihabIsTweetBoundary =
         mehediTypeName === "Tweet" ||
         mehediTypeName === "TweetWithVisibilityResults" ||
         (typeof shihabNode.rest_id === "string" && /^\d{10,}$/.test(shihabNode.rest_id) && shihabNode.legacy && typeof shihabNode.legacy === "object");
+      const mehediIsSubStoryWrapper = /Attachment|Style|Renderer|Section|Strategy|Wrapper|Context|Footer|Header|Overlay|Action|Indicator/i.test(mehediTypeName);
+      const shihabIsOuterFeedStoryBoundary =
+        !mehediIsSubStoryWrapper &&
+        (mehediTypeName === "Story" ||
+         mehediTypeName === "FBShortsStory" ||
+         mehediTypeName === "Post" ||
+         mehediTypeName === "Viewer" ||
+         /FeedUnit$|NewsFeedEdge$|TimelineUnit$|Timeline$/i.test(mehediTypeName));
 
-      if ((/FeedUnit|Story|Timeline|Post|Tweet/i.test(mehediTypeName) || shihabIsTweetBoundary) && mehediVisited > 1) {
+      if ((shihabIsOuterFeedStoryBoundary || shihabIsTweetBoundary) && mehediLocalVisited > 1) {
         shihabInherited = {
           shihabStoryVideoId: "",
           shihabTweetRestId: "",
@@ -1331,8 +1582,9 @@
       const shihabTweetRestId = mehediLocalTweetId || shihabInherited.shihabTweetRestId || "";
 
       const mehediLocalCode = String(shihabNode.code || shihabNode.shortcode || "");
-      const shihabDirectVideoId = shihabNode.video_id
-        ? String(shihabNode.video_id)
+      const shihabExplicitVidField = shihabNode.video_id || shihabNode.video_fbid || shihabNode.videoFBID || shihabNode.videoFbid || "";
+      const shihabDirectVideoId = shihabExplicitVidField
+        ? String(shihabExplicitVidField)
         : (shihabIsGenuineVideoNode(shihabNode) && (shihabNode.pk || shihabNode.id || shihabNode.id_str)
             ? String(shihabNode.pk || shihabNode.id || shihabNode.id_str)
             : "");
@@ -1411,19 +1663,22 @@
 
       // 1) Instagram / Facebook DASH XML manifest string + Facebook Comet dash_manifests array (allocated lazily)
       let shihabDashXmlList = null;
-      if (typeof shihabNode.video_dash_manifest === "string" && shihabNode.video_dash_manifest.includes("<MPD")) {
-        (shihabDashXmlList || (shihabDashXmlList = [])).push(shihabNode.video_dash_manifest);
-      }
-      if (typeof shihabNode.dash_manifest === "string" && shihabNode.dash_manifest.includes("<MPD")) {
-        (shihabDashXmlList || (shihabDashXmlList = [])).push(shihabNode.dash_manifest);
+      for (const mehediXmlKey of ["video_dash_manifest", "dash_manifest", "dash_manifest_xml", "dash_manifest_xml_string", "manifest_xml"]) {
+        if (typeof shihabNode[mehediXmlKey] === "string" && shihabNode[mehediXmlKey].includes("<MPD")) {
+          (shihabDashXmlList || (shihabDashXmlList = [])).push(shihabNode[mehediXmlKey]);
+        }
       }
       if (shihabNode.dash_info && typeof shihabNode.dash_info.video_dash_manifest === "string" && shihabNode.dash_info.video_dash_manifest.includes("<MPD")) {
         (shihabDashXmlList || (shihabDashXmlList = [])).push(shihabNode.dash_info.video_dash_manifest);
       }
       if (Array.isArray(shihabNode.dash_manifests)) {
         for (const mehediDmEntry of shihabNode.dash_manifests) {
-          if (mehediDmEntry && typeof mehediDmEntry.manifest_xml === "string" && mehediDmEntry.manifest_xml.includes("<MPD")) {
-            (shihabDashXmlList || (shihabDashXmlList = [])).push(mehediDmEntry.manifest_xml);
+          if (!mehediDmEntry) continue;
+          const shihabDmXml = typeof mehediDmEntry === "string"
+            ? mehediDmEntry
+            : (mehediDmEntry.manifest_xml || mehediDmEntry.dash_manifest_xml || mehediDmEntry.dash_manifest_xml_string || mehediDmEntry.xml || "");
+          if (typeof shihabDmXml === "string" && shihabDmXml.includes("<MPD")) {
+            (shihabDashXmlList || (shihabDashXmlList = [])).push(shihabDmXml);
           }
         }
       }
@@ -1434,6 +1689,19 @@
           const shihabGrp = shihabParseDashMpdXml(mehediXmlItem, shihabVideoAssetId, mehediCombinedTitle, mehediShortcode, location.href, shihabDashAlts);
           if (shihabGrp && !mehediMpdResolvedGroup) mehediMpdResolvedGroup = shihabGrp;
         }
+      }
+
+      // 1b) Facebook Comet prefetched DASH representations (extensions.all_video_dash_prefetch_representations[*].representations)
+      if (Array.isArray(shihabNode.representations) && shihabNode.representations.length > 0 && shihabNode.representations[0] && (shihabNode.representations[0].base_url || shihabNode.representations[0].url)) {
+        const mehediPrefGrp = shihabEmitFbPrefetchRepresentations(
+          shihabNode.representations,
+          shihabVideoAssetId,
+          mehediCombinedTitle,
+          mehediShortcode,
+          shihabGetNodeAltIds(),
+          mehediNodeDurationSec
+        );
+        if (mehediPrefGrp && !mehediMpdResolvedGroup) mehediMpdResolvedGroup = mehediPrefGrp;
       }
 
       // 2) Instagram progressive video_versions array
@@ -1483,6 +1751,7 @@
           for (const shihabProgEntry of mehediProgList) {
             shihabProgEntry.shihabGroupKey = shihabFinalIgGroup;
             shihabProgEntry.mehediAltIds = mehediIgAltArray;
+            mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabProgEntry.shihabUrl, shihabFinalIgGroup, 400);
           }
           shihabPostToContentBridge("mehedi_manifest_streams", {
             shihabStreams: mehediProgList,
@@ -1540,7 +1809,9 @@
 
       if (Array.isArray(shihabNode.progressive_urls)) {
         for (const mehediProgObj of shihabNode.progressive_urls) {
-          const shihabProgRaw = mehediProgObj && typeof mehediProgObj.progressive_url === "string" ? mehediProgObj.progressive_url : "";
+          const shihabProgRaw = mehediProgObj && typeof (mehediProgObj.progressive_url || mehediProgObj.url || mehediProgObj.uri) === "string"
+            ? (mehediProgObj.progressive_url || mehediProgObj.url || mehediProgObj.uri)
+            : "";
           if (!shihabProgRaw.startsWith("http")) continue;
           const mehediCleanProg = mehediNormalizeHookMediaUrl(shihabProgRaw);
           if (!mehediCleanProg) continue;
@@ -1555,15 +1826,25 @@
           if (!mehediFbEfgGroup && shihabProgEfg.mehediCanonicalGroup) {
             mehediFbEfgGroup = shihabProgEfg.mehediCanonicalGroup;
           }
-          const mehediQualStr = String((mehediProgObj.metadata && mehediProgObj.metadata.quality) || "").toUpperCase();
+          const mehediQualStr = String((mehediProgObj.metadata && mehediProgObj.metadata.quality) || mehediProgObj.quality || "").toUpperCase();
+          const shihabOwnW = Number(mehediProgObj.width || (mehediProgObj.metadata && mehediProgObj.metadata.width) || 0);
+          const mehediOwnH = Number(mehediProgObj.height || (mehediProgObj.metadata && mehediProgObj.metadata.height) || 0);
+          const shihabProgW = mehediQualStr === "SD" ? shihabOwnW : (shihabOwnW || mehediFbOrigW || 0);
+          const mehediProgH = mehediQualStr === "SD" ? mehediOwnH : (mehediOwnH || shihabFbOrigH || 0);
+          const shihabQualP = mehediQualStr.match(/\d{3,4}P/i);
+          const shihabProgRes = shihabQualP
+            ? shihabQualP[0].toLowerCase()
+            : (mehediQualStr === "SD"
+                ? (mehediHeightToStandardLabel(shihabOwnW, mehediOwnH) || "480p")
+                : (mehediQualStr === "HD" ? "720p" : (mehediHeightToStandardLabel(shihabProgW, mehediProgH) || "480p")));
           shihabFbFound.push({
             shihabUrl: mehediCleanProg,
             mehediMimeType: "video/mp4",
             shihabCodecs: "avc1,mp4a",
             mehediTrackRole: "progressive",
-            shihabWidth: mehediFbOrigW,
-            mehediHeight: shihabFbOrigH,
-            shihabResolution: mehediQualStr === "HD" ? "720p" : "480p",
+            shihabWidth: shihabProgW,
+            mehediHeight: mehediProgH,
+            shihabResolution: shihabProgRes,
             mehediBandwidth: 0,
             shihabSizeBytes: -1,
             mehediDurationSec: mehediNodeDurationSec > 0 ? mehediNodeDurationSec : 0,
@@ -1587,6 +1868,8 @@
         for (const shihabFbItem of shihabFbFound) {
           shihabFbItem.shihabGroupKey = shihabFinalFbGroup;
           shihabFbItem.mehediAltIds = mehediFbAltArray;
+          mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabFbItem.shihabUrl, shihabFinalFbGroup, 400);
+          mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabExtractUrlPathKey(shihabFbItem.shihabUrl), shihabFinalFbGroup, 400);
         }
         shihabPostToContentBridge("mehedi_manifest_streams", {
           shihabStreams: shihabFbFound,
@@ -1976,21 +2259,86 @@
       const shihabKeys = Object.keys(shihabNode);
       for (let mehediK = 0; mehediK < shihabKeys.length; mehediK++) {
         const shihabKeyName = shihabKeys[mehediK];
-        if (shihabKeyName === "extensions" || shihabKeyName === "viewer") continue;
+        if (SHIHAB_JSON_SKIP_BLOAT_KEYS.has(shihabKeyName)) continue;
         const shihabChild = shihabNode[shihabKeyName];
-        if (shihabChild && typeof shihabChild === "object") {
+        if (!shihabChild || typeof shihabChild !== "object") continue;
+        // Walk `viewer` (Facebook Home Feed `data.viewer.news_feed.edges` lives here!) with a fresh context so logged-in viewer actor never leaks
+        if (shihabKeyName === "viewer") {
           shihabStack.push({
             shihabNode: shihabChild,
-            mehediParentCtx: mehediNextParentCtx
+            mehediParentCtx: {
+              shihabStoryVideoId: "",
+              shihabTweetRestId: "",
+              mehediParentCode: "",
+              shihabParentUser: "",
+              mehediParentCaption: ""
+            }
           });
+          continue;
         }
+        // In `extensions`, ONLY enter media prefetch/manifest subtrees (skipping Relay JS/CSS resource maps)
+        if (shihabKeyName === "extensions") {
+          const shihabExtPrefetch = shihabChild.all_video_dash_prefetch_representations;
+          if (shihabExtPrefetch && typeof shihabExtPrefetch === "object") {
+            shihabStack.push({
+              shihabNode: shihabExtPrefetch,
+              mehediParentCtx: {
+                shihabStoryVideoId: "",
+                shihabTweetRestId: "",
+                mehediParentCode: "",
+                shihabParentUser: "",
+                mehediParentCaption: ""
+              }
+            });
+          }
+          continue;
+        }
+        shihabStack.push({
+          shihabNode: shihabChild,
+          mehediParentCtx: mehediNextParentCtx
+        });
       }
     }
   }
 
+  function shihabTextHasMediaKeywords(shihabSample, shihabStrictSsr) {
+    if (!shihabSample || shihabSample.length < 16) return false;
+    if (
+      shihabSample.includes("video_dash_manifest") ||
+      shihabSample.includes("dash_manifest") ||
+      shihabSample.includes("manifest_xml") ||
+      shihabSample.includes("progressive_urls") ||
+      shihabSample.includes("video_versions") ||
+      shihabSample.includes("streamingData") ||
+      shihabSample.includes("browser_native_hd_url") ||
+      shihabSample.includes("browser_native_sd_url") ||
+      shihabSample.includes("playable_url") ||
+      shihabSample.includes("hd_src") ||
+      shihabSample.includes("sd_src") ||
+      shihabSample.includes("all_video_dash_prefetch_representations") ||
+      shihabSample.includes("videoDeliveryResponseFragment") ||
+      shihabSample.includes("videoDeliveryResponseResult") ||
+      shihabSample.includes("video_delivery_legacy_fields") ||
+      shihabSample.includes("hls_playlist_uri") ||
+      shihabSample.includes("video_info") ||
+      shihabSample.includes("progressiveStreams") ||
+      shihabSample.includes("adaptiveStreams") ||
+      shihabSample.includes("bitrateInfo") ||
+      shihabSample.includes("playAddr") ||
+      shihabSample.includes("downloadAddr") ||
+      shihabSample.includes(".m3u8") ||
+      (SHIHAB_IS_META_HOST && shihabSample.includes("\"representations\"") && shihabSample.includes("\"base_url\""))
+    ) {
+      return true;
+    }
+    if (!shihabStrictSsr) {
+      return (shihabSample.includes("\"progressive\"") || shihabSample.includes("\"hls\"")) && shihabSample.includes("http");
+    }
+    return false;
+  }
+
   function mehediInspectTextBodyIfManifest(shihabText, mehediSourceUrl, shihabContentType) {
-    if (!shihabText || shihabText.length < 20 || shihabText.length > 6 * 1024 * 1024) return;
-    const mehediCt = String(shihabContentType || "").toLowerCase();
+    if (!shihabText || shihabText.length < 20 || shihabText.length > 8 * 1024 * 1024) return;
     const shihabTrim = shihabText.trimStart();
 
     if (shihabTrim.startsWith("#EXTM3U")) {
@@ -2003,46 +2351,33 @@
       return;
     }
 
-    // Require a fast video/platform keyword pre-check before JSON.parse + 25k walk so unrelated API JSON never burns main-thread CPU
-    const mehediHasMediaKeywords =
-      shihabTrim.includes("video_dash_manifest") ||
-      shihabTrim.includes("dash_manifests") ||
-      shihabTrim.includes("manifest_xml") ||
-      shihabTrim.includes("progressive_urls") ||
-      shihabTrim.includes("video_versions") ||
-      shihabTrim.includes("streamingData") ||
-      shihabTrim.includes("browser_native_hd_url") ||
-      shihabTrim.includes("playable_url") ||
-      shihabTrim.includes("video_info") ||
-      shihabTrim.includes("progressiveStreams") ||
-      shihabTrim.includes("adaptiveStreams") ||
-      shihabTrim.includes("bitrateInfo") ||
-      shihabTrim.includes("playAddr") ||
-      shihabTrim.includes("downloadAddr") ||
-      shihabTrim.includes("\"progressive\"") ||
-      shihabTrim.includes("\"hls\"") ||
-      shihabTrim.includes(".m3u8");
-
-    if (!mehediHasMediaKeywords) return;
+    // Require a fast video/platform keyword pre-check before JSON.parse so unrelated API JSON never burns main-thread CPU
+    if (!shihabTextHasMediaKeywords(shihabTrim, false)) return;
 
     const mehediCleanedJson = shihabTrim.startsWith("for (;;);") ? shihabTrim.slice(9).trimStart() : shihabTrim;
     if (mehediCleanedJson.startsWith("{") || mehediCleanedJson.startsWith("[")) {
-      try {
-        const shihabParsed = JSON.parse(mehediCleanedJson);
-        shihabWalkJsonForMediaMetadata(shihabParsed);
-        return;
-      } catch (_) {
-        // Facebook /api/graphql/ frequently streams newline-delimited JSON objects (NDJSON)
-        if (mehediCleanedJson.includes("\n")) {
-          const shihabLines = mehediCleanedJson.split(/\r?\n/);
-          for (let mehediIdx = 0; mehediIdx < shihabLines.length && mehediIdx < 80; mehediIdx++) {
-            let shihabLine = shihabLines[mehediIdx].trim();
-            if (shihabLine.startsWith("for (;;);")) shihabLine = shihabLine.slice(9).trim();
-            if (shihabLine.length > 25 && (shihabLine.startsWith("{") || shihabLine.startsWith("["))) {
-              try {
-                shihabWalkJsonForMediaMetadata(JSON.parse(shihabLine));
-              } catch (_) {}
-            }
+      const shihabSharedBudget = { visited: 0, max: 80000 };
+      const shihabLooksLikeMetaNdjson =
+        SHIHAB_IS_META_HOST &&
+        mehediCleanedJson.includes("\n") &&
+        /\/graphql\b/i.test(String(mehediSourceUrl || ""));
+      if (!shihabLooksLikeMetaNdjson) {
+        try {
+          const shihabParsed = JSON.parse(mehediCleanedJson);
+          shihabWalkJsonForMediaMetadata(shihabParsed, shihabSharedBudget);
+          return;
+        } catch (_) {}
+      }
+      // Facebook /api/graphql/ streams newline-delimited JSON objects (Relay @defer/@stream NDJSON) — share ONE 80k node budget across all lines!
+      if (mehediCleanedJson.includes("\n")) {
+        const shihabLines = mehediCleanedJson.split(/\r?\n/);
+        for (let mehediIdx = 0; mehediIdx < shihabLines.length && mehediIdx < 400 && shihabSharedBudget.visited < shihabSharedBudget.max; mehediIdx++) {
+          let shihabLine = shihabLines[mehediIdx].trim();
+          if (shihabLine.startsWith("for (;;);")) shihabLine = shihabLine.slice(9).trim();
+          if (shihabLine.length > 25 && (shihabLine.startsWith("{") || shihabLine.startsWith("[")) && shihabTextHasMediaKeywords(shihabLine, false)) {
+            try {
+              shihabWalkJsonForMediaMetadata(JSON.parse(shihabLine), shihabSharedBudget);
+            } catch (_) {}
           }
         }
       }
@@ -2198,10 +2533,11 @@
         }
       }
 
-      // B) React Fiber (__reactFiber$ / __reactInternalInstance$) directly attached to shihabVideoEl (Facebook, Instagram, X, TikTok, Reddit)
+      // B) React Fiber (__reactFiber$ / __reactInternalInstance$ / __reactProps$) attached to shihabVideoEl (Facebook Comet, Instagram, X, TikTok, Reddit)
       let mehediStartNode = shihabVideoEl;
       let shihabFiber = null;
-      for (let mehediUp = 0; mehediStartNode && mehediUp < 4 && !shihabFiber; mehediUp++) {
+      let mehediDirectReactPropsFallback = null;
+      for (let mehediUp = 0; mehediStartNode && mehediUp < 6 && !shihabFiber; mehediUp++) {
         const shihabOwnKeys = Object.keys(mehediStartNode);
         for (let mehediK = 0; mehediK < shihabOwnKeys.length; mehediK++) {
           const shihabPropName = shihabOwnKeys[mehediK];
@@ -2209,175 +2545,409 @@
             shihabFiber = mehediStartNode[shihabPropName];
             break;
           }
+          if (!mehediDirectReactPropsFallback && shihabPropName.startsWith("__reactProps$")) {
+            mehediDirectReactPropsFallback = mehediStartNode[shihabPropName];
+          }
         }
         mehediStartNode = mehediStartNode.parentElement;
       }
 
-      let shihabFiberDepth = 0;
-      while (shihabFiber && shihabFiberDepth < 30) {
-        shihabFiberDepth++;
-        const mehediProps = shihabFiber.memoizedProps || shihabFiber.pendingProps;
-        if (mehediProps && typeof mehediProps === "object") {
-          const shihabCandidateBags = [
-            mehediProps,
-            mehediProps.video,
-            mehediProps.media,
-            mehediProps.tweet,
-            mehediProps.source,
-            mehediProps.videoData,
-            mehediProps.playerData,
-            mehediProps.playerState,
-            mehediProps.clip,
-            mehediProps.item,
-            mehediProps.videoDeliveryResponseResult
-          ];
+      const shihabFiberProgEmitMap = new Map();
+      let mehediFirstIdHitDepth = -1;
+      let shihabFoundMediaPayloadInFiber = false;
+      let shihabDirectVidIdFromFiber = "";
+      const shihabFiberVisitedObjs = new WeakSet();
 
-          for (const mehediBag of shihabCandidateBags) {
-            if (!mehediBag || typeof mehediBag !== "object") continue;
+      const mehediInspectFiberBag = (mehediBag) => {
+        if (!mehediBag || typeof mehediBag !== "object" || shihabFiberVisitedObjs.has(mehediBag)) return;
+        shihabFiberVisitedObjs.add(mehediBag);
 
-            // X / Twitter tweet IDs directly on Tweet-shaped React props (NEVER use conversation_id_str or ancestor User rest_id!)
-            const mehediIsTweetShapedBag = Boolean(
-              mehediBag.__typename === "Tweet" ||
-              mehediBag.tweetId ||
-              mehediBag.statusId ||
-              mehediBag.full_text ||
-              mehediBag.video_info ||
-              mehediBag.extended_entities ||
-              (mehediBag.legacy && typeof mehediBag.legacy === "object" && (mehediBag.legacy.full_text || mehediBag.legacy.extended_entities))
-            );
-            if (mehediIsTweetShapedBag) {
-              for (const shihabTwField of ["rest_id", "tweetId", "statusId"]) {
-                if (mehediBag[shihabTwField] && /^\d{10,}$/.test(String(mehediBag[shihabTwField]))) {
-                  const mehediTwStr = String(mehediBag[shihabTwField]);
-                  mehediAltIds.add(mehediTwStr);
-                  mehediAltIds.add(`tw:${mehediTwStr}`);
-                  if (shihabGroupKeys.size === 0 && (location.hostname.includes("x.com") || location.hostname.includes("twitter.com"))) {
-                    shihabGroupKeys.add(`tw:${mehediTwStr}`);
-                  }
-                }
+        // X / Twitter tweet IDs directly on Tweet-shaped React props (NEVER use conversation_id_str or ancestor User rest_id!)
+        const mehediIsTweetShapedBag = Boolean(
+          mehediBag.__typename === "Tweet" ||
+          mehediBag.tweetId ||
+          mehediBag.statusId ||
+          mehediBag.full_text ||
+          mehediBag.video_info ||
+          mehediBag.extended_entities ||
+          (mehediBag.legacy && typeof mehediBag.legacy === "object" && (mehediBag.legacy.full_text || mehediBag.legacy.extended_entities))
+        );
+        if (mehediIsTweetShapedBag) {
+          for (const shihabTwField of ["rest_id", "tweetId", "statusId"]) {
+            if (mehediBag[shihabTwField] && /^\d{10,}$/.test(String(mehediBag[shihabTwField]))) {
+              const mehediTwStr = String(mehediBag[shihabTwField]);
+              mehediAltIds.add(mehediTwStr);
+              mehediAltIds.add(`tw:${mehediTwStr}`);
+              if (shihabGroupKeys.size === 0 && (location.hostname.includes("x.com") || location.hostname.includes("twitter.com"))) {
+                shihabGroupKeys.add(`tw:${mehediTwStr}`);
               }
             }
-            if (mehediBag.video_info && Array.isArray(mehediBag.video_info.variants)) {
-              for (const shihabTv of mehediBag.video_info.variants) {
-                if (shihabTv && typeof shihabTv.url === "string" && shihabTv.url.startsWith("http")) {
-                  const mehediNormTv = mehediNormalizeHookMediaUrl(shihabTv.url);
-                  if (mehediNormTv) {
-                    shihabBoundUrls.add(mehediNormTv);
-                    const shihabMappedTw = shihabMediaUrlToGroupKey.get(mehediNormTv) || shihabMediaUrlToGroupKey.get(shihabExtractUrlPathKey(mehediNormTv));
-                    if (shihabMappedTw) shihabGroupKeys.add(shihabMappedTw);
-                  }
-                }
-              }
-            }
-
-            // Direct IDs on this exact video player's React props
-            for (const shihabIdField of ["xpv_asset_id", "xpvAssetId"]) {
-              if (mehediBag[shihabIdField] && /^\d{5,}$/.test(String(mehediBag[shihabIdField]))) {
-                const mehediXpvStr = String(mehediBag[shihabIdField]);
-                shihabGroupKeys.add(`asset:${mehediXpvStr}`);
-                mehediAltIds.add(mehediXpvStr);
-                mehediAltIds.add(`asset:${mehediXpvStr}`);
-              }
-            }
-            for (const mehediVidField of ["video_id", "videoId", "playable_id", "mediaId"]) {
-              if (mehediBag[mehediVidField] && /^\d{5,}$/.test(String(mehediBag[mehediVidField]))) {
-                const shihabVidStr = String(mehediBag[mehediVidField]);
-                mehediAltIds.add(shihabVidStr);
-                mehediAltIds.add(`vid:${shihabVidStr}`);
-                if (shihabGroupKeys.size === 0) shihabGroupKeys.add(`vid:${shihabVidStr}`);
-              }
-            }
-            for (const shihabCodeField of ["shortcode", "code"]) {
-              if (typeof mehediBag[shihabCodeField] === "string" && mehediBag[shihabCodeField].length >= 5) {
-                mehediAltIds.add(mehediBag[shihabCodeField]);
-              }
-            }
-
-            if (!mehediTitleHint) {
-              if (typeof mehediBag.videoTitle === "string" && mehediBag.videoTitle.trim()) {
-                mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.videoTitle);
-              } else if (mehediBag.caption && typeof mehediBag.caption.text === "string") {
-                mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.caption.text);
-              } else if (mehediBag.message && typeof mehediBag.message.text === "string") {
-                mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.message.text);
-              }
-            }
-
-            // Direct DASH XML manifests on this exact video player's React props
-            const shihabXmlCandidates = [];
-            for (const mehediXmlField of ["dash_manifest", "dashManifest", "dashManifestXml", "video_dash_manifest", "videoDashManifest", "manifest_xml"]) {
-              if (typeof mehediBag[mehediXmlField] === "string" && mehediBag[mehediXmlField].includes("<MPD")) {
-                shihabXmlCandidates.push(mehediBag[mehediXmlField]);
-              }
-            }
-            if (Array.isArray(mehediBag.dash_manifests)) {
-              for (const shihabDm of mehediBag.dash_manifests) {
-                if (shihabDm && typeof shihabDm.manifest_xml === "string" && shihabDm.manifest_xml.includes("<MPD")) {
-                  shihabXmlCandidates.push(shihabDm.manifest_xml);
-                }
-              }
-            }
-            for (const mehediXmlStr of shihabXmlCandidates) {
-              const shihabParsedGrp = shihabParseDashMpdXml(mehediXmlStr, "", mehediTitleHint, "", location.href, Array.from(mehediAltIds));
-              if (shihabParsedGrp) {
-                shihabGroupKeys.add(shihabParsedGrp);
-                mehediAltIds.add(shihabParsedGrp);
-              }
-            }
-
-            // Direct progressive URLs on this exact video player's React props
-            for (const shihabUrlProp of ["hdSrc", "sdSrc", "hd_src", "sd_src", "browser_native_hd_url", "browser_native_sd_url", "playable_url", "playableUrl", "playable_url_quality_hd", "src"]) {
-              const mehediRawU = mehediBag[shihabUrlProp];
-              if (typeof mehediRawU === "string" && mehediRawU.startsWith("http")) {
-                const shihabNormU = mehediNormalizeHookMediaUrl(mehediRawU);
-                if (shihabNormU) {
-                  shihabBoundUrls.add(shihabNormU);
-                  const mehediUInfo = mehediExtractEfgIds(shihabNormU);
-                  if (mehediUInfo.mehediCanonicalGroup) shihabGroupKeys.add(mehediUInfo.mehediCanonicalGroup);
-                  for (const shihabA of mehediUInfo.shihabAltIds) mehediAltIds.add(shihabA);
-                }
-              }
-            }
-            if (Array.isArray(mehediBag.progressive_urls)) {
-              for (const mehediPo of mehediBag.progressive_urls) {
-                if (mehediPo && typeof mehediPo.progressive_url === "string" && mehediPo.progressive_url.startsWith("http")) {
-                  const shihabNormPo = mehediNormalizeHookMediaUrl(mehediPo.progressive_url);
-                  if (shihabNormPo) {
-                    shihabBoundUrls.add(shihabNormPo);
-                    const mehediPoInfo = mehediExtractEfgIds(shihabNormPo);
-                    if (mehediPoInfo.mehediCanonicalGroup) shihabGroupKeys.add(mehediPoInfo.mehediCanonicalGroup);
-                    for (const shihabA of mehediPoInfo.shihabAltIds) mehediAltIds.add(shihabA);
-                  }
-                }
-              }
-            }
-            if (Array.isArray(mehediBag.video_versions)) {
-              for (const shihabVv of mehediBag.video_versions) {
-                if (shihabVv && typeof shihabVv.url === "string" && shihabVv.url.startsWith("http")) {
-                  const mehediNormVv = mehediNormalizeHookMediaUrl(shihabVv.url);
-                  if (mehediNormVv) {
-                    shihabBoundUrls.add(mehediNormVv);
-                    const shihabVvInfo = mehediExtractEfgIds(mehediNormVv);
-                    if (shihabVvInfo.mehediCanonicalGroup) shihabGroupKeys.add(shihabVvInfo.mehediCanonicalGroup);
-                    for (const mehediA of shihabVvInfo.shihabAltIds) mehediAltIds.add(mehediA);
-                  }
-                }
-              }
-            }
-          }
-
-          // Stop climbing as soon as we resolved this specific player's video identity so we NEVER touch feed list ancestors!
-          if (shihabGroupKeys.size > 0 || shihabBoundUrls.size > 0 || mehediAltIds.size > 0) {
-            break;
           }
         }
+        if (mehediBag.video_info && Array.isArray(mehediBag.video_info.variants)) {
+          for (const shihabTv of mehediBag.video_info.variants) {
+            if (shihabTv && typeof shihabTv.url === "string" && shihabTv.url.startsWith("http")) {
+              const mehediNormTv = mehediNormalizeHookMediaUrl(shihabTv.url);
+              if (mehediNormTv) {
+                shihabBoundUrls.add(mehediNormTv);
+                shihabFoundMediaPayloadInFiber = true;
+                const shihabMappedTw = shihabMediaUrlToGroupKey.get(mehediNormTv) || shihabMediaUrlToGroupKey.get(shihabExtractUrlPathKey(mehediNormTv));
+                if (shihabMappedTw) shihabGroupKeys.add(shihabMappedTw);
+              }
+            }
+          }
+        }
+
+        // Direct IDs on this exact video player's React props
+        for (const shihabIdField of ["xpv_asset_id", "xpvAssetId", "xpv_asset_override_id"]) {
+          if (mehediBag[shihabIdField] && /^\d{5,}$/.test(String(mehediBag[shihabIdField]))) {
+            const mehediXpvStr = String(mehediBag[shihabIdField]);
+            shihabGroupKeys.add(`asset:${mehediXpvStr}`);
+            mehediAltIds.add(mehediXpvStr);
+            mehediAltIds.add(`asset:${mehediXpvStr}`);
+          }
+        }
+        for (const mehediVidField of ["video_id", "videoId", "videoFBID", "videoFbid", "video_fbid", "playable_id", "mediaId", "media_id"]) {
+          if (mehediBag[mehediVidField] && /^\d{5,}$/.test(String(mehediBag[mehediVidField]))) {
+            const shihabVidStr = String(mehediBag[mehediVidField]);
+            if (!shihabDirectVidIdFromFiber) shihabDirectVidIdFromFiber = shihabVidStr;
+            mehediAltIds.add(shihabVidStr);
+            mehediAltIds.add(`vid:${shihabVidStr}`);
+            if (shihabGroupKeys.size === 0) shihabGroupKeys.add(`vid:${shihabVidStr}`);
+          }
+        }
+        const shihabIsVideoLikeFiberBag = Boolean(
+          shihabIsGenuineVideoNode(mehediBag) || mehediBag.dashManifest || mehediBag.hdSrc || mehediBag.sdSrc || mehediBag.implementations
+        );
+        if (shihabIsVideoLikeFiberBag) {
+          for (const shihabFallbackIdKey of ["fbid", "id"]) {
+            if (mehediBag[shihabFallbackIdKey] && /^\d{8,}$/.test(String(mehediBag[shihabFallbackIdKey]))) {
+              const shihabBagIdStr = String(mehediBag[shihabFallbackIdKey]);
+              if (!shihabDirectVidIdFromFiber) shihabDirectVidIdFromFiber = shihabBagIdStr;
+              mehediAltIds.add(shihabBagIdStr);
+              mehediAltIds.add(`vid:${shihabBagIdStr}`);
+              if (shihabGroupKeys.size === 0) shihabGroupKeys.add(`vid:${shihabBagIdStr}`);
+            }
+          }
+        }
+        if (typeof mehediBag.shortcode === "string" && mehediBag.shortcode.length >= 5) {
+          mehediAltIds.add(mehediBag.shortcode);
+        } else if (
+          typeof mehediBag.code === "string" &&
+          mehediBag.code.length >= 5 &&
+          (shihabIsVideoLikeFiberBag || mehediBag.media_type === 2 || location.hostname.includes("instagram.com"))
+        ) {
+          mehediAltIds.add(mehediBag.code);
+        }
+
+        if (!mehediTitleHint) {
+          if (typeof mehediBag.videoTitle === "string" && mehediBag.videoTitle.trim()) {
+            mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.videoTitle);
+          } else if (mehediBag.caption && typeof mehediBag.caption.text === "string") {
+            mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.caption.text);
+          } else if (mehediBag.message && typeof mehediBag.message.text === "string") {
+            mehediTitleHint = mehediStripHookTranslationSuffix(mehediBag.message.text);
+          }
+        }
+
+        // Direct DASH XML manifests on this exact video player's React props
+        const shihabXmlCandidates = [];
+        for (const mehediXmlField of ["dash_manifest", "dashManifest", "dashManifestXml", "dashManifestXmlString", "dash_manifest_xml", "dash_manifest_xml_string", "video_dash_manifest", "videoDashManifest", "manifest_xml"]) {
+          if (typeof mehediBag[mehediXmlField] === "string" && mehediBag[mehediXmlField].includes("<MPD")) {
+            shihabXmlCandidates.push(mehediBag[mehediXmlField]);
+          }
+        }
+        for (const shihabDmArr of [mehediBag.dash_manifests, mehediBag.dashManifests]) {
+          if (!Array.isArray(shihabDmArr)) continue;
+          for (const shihabDm of shihabDmArr) {
+            const mehediDmStr = typeof shihabDm === "string"
+              ? shihabDm
+              : (shihabDm && (shihabDm.manifest_xml || shihabDm.dash_manifest_xml || shihabDm.manifestXml || shihabDm.xml));
+            if (typeof mehediDmStr === "string" && mehediDmStr.includes("<MPD")) {
+              shihabXmlCandidates.push(mehediDmStr);
+            }
+          }
+        }
+        for (const mehediXmlStr of shihabXmlCandidates) {
+          const shihabParsedGrp = shihabParseDashMpdXml(mehediXmlStr, shihabDirectVidIdFromFiber, mehediTitleHint, "", location.href, Array.from(mehediAltIds));
+          if (shihabParsedGrp) {
+            shihabGroupKeys.add(shihabParsedGrp);
+            mehediAltIds.add(shihabParsedGrp);
+            shihabFoundMediaPayloadInFiber = true;
+          }
+        }
+
+        if (Array.isArray(mehediBag.representations) && mehediBag.representations.length > 0 && mehediBag.representations[0] && (mehediBag.representations[0].base_url || mehediBag.representations[0].url)) {
+          const mehediRepGrp = shihabEmitFbPrefetchRepresentations(mehediBag.representations, shihabDirectVidIdFromFiber, mehediTitleHint, "", Array.from(mehediAltIds), 0);
+          if (mehediRepGrp) {
+            shihabGroupKeys.add(mehediRepGrp);
+            mehediAltIds.add(mehediRepGrp);
+            shihabFoundMediaPayloadInFiber = true;
+          }
+        }
+
+        const mehediAddFiberProgUrl = (shihabRawU, mehediResHint, shihabFromGenericSrc) => {
+          if (typeof shihabRawU !== "string" || !shihabRawU.startsWith("http")) return;
+          const shihabNormU = mehediNormalizeHookMediaUrl(shihabRawU);
+          if (!shihabNormU) return;
+          if (!shihabLooksLikeMediaSliceUrl(shihabNormU, "")) return;
+          // Reject raw DASH manifests and raw segment chunks from progressive Fiber emission
+          if (/\.(mpd|m4s|ts|cmfv|cmfa)(\?|#|$)/i.test(shihabNormU)) return;
+          shihabBoundUrls.add(shihabNormU);
+          shihabFoundMediaPayloadInFiber = true;
+          const mehediUInfo = mehediExtractEfgIds(shihabNormU);
+          if (mehediUInfo.mehediCanonicalGroup) shihabGroupKeys.add(mehediUInfo.mehediCanonicalGroup);
+          for (const shihabA of mehediUInfo.shihabAltIds) mehediAltIds.add(shihabA);
+          const shihabIsHlsU = /\.m3u8(\?|#|$)|\/hls[-_]?manifest\b/i.test(shihabNormU);
+          const shihabIsWebmU = /\.webm(\?|#|$)/i.test(shihabNormU);
+          const mehediExplicitProg = !shihabFromGenericSrc && !shihabIsHlsU;
+          if (!shihabFiberProgEmitMap.has(shihabNormU)) {
+            shihabFiberProgEmitMap.set(shihabNormU, {
+              shihabUrl: shihabNormU,
+              shihabResolution: mehediResHint || "",
+              mehediMimeType: shihabIsHlsU ? "application/vnd.apple.mpegurl" : (shihabIsWebmU ? "video/webm" : "video/mp4"),
+              shihabExt: shihabIsHlsU ? "m3u8" : (shihabIsWebmU ? "webm" : "mp4"),
+              mehediTrackRole: mehediExplicitProg ? "progressive" : "",
+              shihabSkipBinaryProbe: shihabIsHlsU,
+              shihabWidth: Number(mehediBag.original_width || mehediBag.width || 0) || 0,
+              mehediHeight: Number(mehediBag.original_height || mehediBag.height || 0) || 0
+            });
+          }
+        };
+
+        // Direct progressive URLs on this exact video player's React props
+        const mehediFiberUrlSpecs = [
+          ["hdSrc", "720p"], ["hd_src", "720p"], ["hd_src_no_ratelimit", "720p"],
+          ["browser_native_hd_url", "720p"], ["browserNativeHdUrl", "720p"],
+          ["playable_url_quality_hd", "720p"], ["playableUrlQualityHd", "720p"],
+          ["sdSrc", "480p"], ["sd_src", "480p"], ["sd_src_no_ratelimit", "480p"],
+          ["browser_native_sd_url", "480p"], ["browserNativeSdUrl", "480p"],
+          ["playable_url", "480p"], ["playableUrl", "480p"]
+        ];
+        for (let i = 0; i < mehediFiberUrlSpecs.length; i++) {
+          mehediAddFiberProgUrl(mehediBag[mehediFiberUrlSpecs[i][0]], mehediFiberUrlSpecs[i][1], false);
+        }
+        // Only accept generic `src` when it is genuinely a video/media URL (NEVER poster/icon/avatar images or DASH .mpd!)
+        if (typeof mehediBag.src === "string") {
+          mehediAddFiberProgUrl(mehediBag.src, "", true);
+        }
+        for (const shihabProgArr of [mehediBag.progressive_urls, mehediBag.progressiveUrls]) {
+          if (!Array.isArray(shihabProgArr)) continue;
+          for (const mehediPo of shihabProgArr) {
+            if (!mehediPo || typeof mehediPo !== "object") continue;
+            const shihabPoUrl = mehediPo.progressive_url || mehediPo.progressiveUrl || mehediPo.url || mehediPo.uri || "";
+            const mehediPoQ = String((mehediPo.metadata && mehediPo.metadata.quality) || mehediPo.quality || "").toUpperCase();
+            mehediAddFiberProgUrl(shihabPoUrl, mehediPoQ === "HD" ? "720p" : (mehediPoQ === "SD" ? "480p" : ""), false);
+          }
+        }
+        if (Array.isArray(mehediBag.video_versions)) {
+          for (const shihabVv of mehediBag.video_versions) {
+            if (shihabVv && typeof shihabVv.url === "string") {
+              mehediAddFiberProgUrl(shihabVv.url, mehediHeightToStandardLabel(shihabVv.width, shihabVv.height), false);
+            }
+          }
+        }
+      };
+
+      const shihabCollectCandidateBagsFromProps = (mehediPropsObj) => {
+        const shihabOut = [];
+        if (!mehediPropsObj || typeof mehediPropsObj !== "object") return shihabOut;
+        const mehediQueue = [
+          mehediPropsObj,
+          mehediPropsObj.value,
+          mehediPropsObj.video,
+          mehediPropsObj.media,
+          mehediPropsObj.tweet,
+          mehediPropsObj.source,
+          mehediPropsObj.videoData,
+          mehediPropsObj.playerData,
+          mehediPropsObj.playerState,
+          mehediPropsObj.clip,
+          mehediPropsObj.item,
+          mehediPropsObj.data,
+          mehediPropsObj.story,
+          mehediPropsObj.attachment,
+          mehediPropsObj.reel,
+          mehediPropsObj.videoDeliveryResponseFragment,
+          mehediPropsObj.videoDeliveryResponseResult,
+          mehediPropsObj.video_delivery_legacy_fields,
+          mehediPropsObj.coreVideoPlayerMetaData,
+          mehediPropsObj.videoPlayerPassiveViewabilityInfo
+        ];
+        for (let i = 0; i < mehediQueue.length; i++) {
+          const shihabB = mehediQueue[i];
+          if (!shihabB || typeof shihabB !== "object") continue;
+          shihabOut.push(shihabB);
+          if (shihabB.videoDeliveryResponseFragment && typeof shihabB.videoDeliveryResponseFragment === "object") {
+            shihabOut.push(shihabB.videoDeliveryResponseFragment);
+            if (shihabB.videoDeliveryResponseFragment.videoDeliveryResponseResult) {
+              shihabOut.push(shihabB.videoDeliveryResponseFragment.videoDeliveryResponseResult);
+            }
+          }
+          if (shihabB.videoDeliveryResponseResult && typeof shihabB.videoDeliveryResponseResult === "object") {
+            shihabOut.push(shihabB.videoDeliveryResponseResult);
+          }
+          if (shihabB.video_delivery_legacy_fields && typeof shihabB.video_delivery_legacy_fields === "object") {
+            shihabOut.push(shihabB.video_delivery_legacy_fields);
+          }
+          if (Array.isArray(shihabB.implementations)) {
+            for (let j = 0; j < shihabB.implementations.length && j < 8; j++) {
+              const shihabImpl = shihabB.implementations[j];
+              if (shihabImpl && typeof shihabImpl === "object") {
+                shihabOut.push(shihabImpl);
+                if (shihabImpl.data && typeof shihabImpl.data === "object") {
+                  shihabOut.push(shihabImpl.data);
+                }
+              }
+            }
+          }
+        }
+        return shihabOut;
+      };
+
+      if (!shihabFiber && mehediDirectReactPropsFallback && typeof mehediDirectReactPropsFallback === "object") {
+        try {
+          for (const shihabFallbackBag of shihabCollectCandidateBagsFromProps(mehediDirectReactPropsFallback)) {
+            mehediInspectFiberBag(shihabFallbackBag);
+          }
+        } catch (_) {}
+      }
+
+      let shihabFiberDepth = 0;
+      while (shihabFiber && shihabFiberDepth < 65) {
+        shihabFiberDepth++;
+        let shihabStopAfterThisHop = false;
+        try {
+          const mehediProps = shihabFiber.memoizedProps || shihabFiber.pendingProps;
+          // Stop climbing immediately if we hit a multi-post feed container so we NEVER bleed into sibling posts!
+          if (mehediProps && typeof mehediProps === "object") {
+            if (
+              (Array.isArray(mehediProps.edges) && mehediProps.edges.length > 1) ||
+              (mehediProps.data && Array.isArray(mehediProps.data.edges) && mehediProps.data.edges.length > 1) ||
+              (Array.isArray(mehediProps.feedUnits) && mehediProps.feedUnits.length > 1) ||
+              Boolean(mehediProps.news_feed)
+            ) {
+              break;
+            }
+            const shihabAlreadyHadIdentity = shihabGroupKeys.size > 0 || shihabBoundUrls.size > 0 || mehediAltIds.size > 0;
+            // Once this video's identity is already found, stop BEFORE entering an enclosing Story/Tweet/Attachment boundary (prevents quoted-tweet / comment-video bleed!)
+            if (
+              shihabAlreadyHadIdentity &&
+              (mehediProps.tweet || mehediProps.story || (mehediProps.__typename && /^(?:Story|Tweet|FBShortsStory)$/i.test(String(mehediProps.__typename))))
+            ) {
+              break;
+            }
+            const shihabCandidateBags = shihabCollectCandidateBagsFromProps(mehediProps);
+            for (let mehediBi = 0; mehediBi < shihabCandidateBags.length; mehediBi++) {
+              try {
+                mehediInspectFiberBag(shihabCandidateBags[mehediBi]);
+              } catch (_) {}
+            }
+          }
+
+          // Also inspect React hooks / refs (`memoizedState`) on video-player fibers on Meta hosts (safely skipping Window/DOM nodes!)
+          if (SHIHAB_IS_META_HOST && shihabFiber.memoizedState && typeof shihabFiber.memoizedState === "object") {
+            let shihabHookNode = shihabFiber.memoizedState;
+            let mehediHookSteps = 0;
+            while (shihabHookNode && mehediHookSteps < 16) {
+              mehediHookSteps++;
+              try {
+                const shihabHookVal = shihabHookNode.memoizedState;
+                if (shihabHookVal && typeof shihabHookVal === "object") {
+                  const mehediHookTarget = (shihabHookVal.current && typeof shihabHookVal.current === "object") ? shihabHookVal.current : shihabHookVal;
+                  // Skip DOM nodes and Window/cross-origin frame objects before touching properties
+                  const shihabIsDomOrWin = Boolean(
+                    mehediHookTarget === window ||
+                    mehediHookTarget.window === mehediHookTarget ||
+                    typeof mehediHookTarget.nodeType === "number"
+                  );
+                  if (
+                    !shihabIsDomOrWin &&
+                    (mehediHookTarget.videoFBID || mehediHookTarget.videoId || mehediHookTarget.video_id ||
+                     mehediHookTarget.xpv_asset_id || mehediHookTarget.dashManifest || mehediHookTarget.dash_manifest ||
+                     mehediHookTarget.hdSrc || mehediHookTarget.sdSrc || mehediHookTarget.implementations ||
+                     mehediHookTarget.videoDeliveryResponseFragment)
+                  ) {
+                    for (const shihabHb of shihabCollectCandidateBagsFromProps(mehediHookTarget)) {
+                      mehediInspectFiberBag(shihabHb);
+                    }
+                  }
+                }
+              } catch (_) {}
+              shihabHookNode = shihabHookNode.next;
+            }
+          }
+        } catch (_) {}
+
+        const shihabHasAnyIdentityNow = shihabGroupKeys.size > 0 || shihabBoundUrls.size > 0 || mehediAltIds.size > 0;
+        if (shihabHasAnyIdentityNow && mehediFirstIdHitDepth < 0) {
+          mehediFirstIdHitDepth = shihabFiberDepth;
+        }
+        // Stop once we have actual media payload/asset group OR climbed 8 hops past the first ID hit (never touching sibling feed ancestors)
+        if (shihabStopAfterThisHop || (shihabFoundMediaPayloadInFiber && (shihabGroupKeys.size > 0 || mehediAltIds.size > 0))) {
+          break;
+        }
+        if (mehediFirstIdHitDepth > 0 && (shihabFiberDepth - mehediFirstIdHitDepth) >= 8) {
+          break;
+        }
         shihabFiber = shihabFiber.return;
+      }
+
+      // Emit Fiber-discovered streams via mehedi_manifest_streams so PAUSED Home Feed videos immediately show qualities!
+      if (shihabFiberProgEmitMap.size > 0) {
+        const shihabFiberAssetGrp = Array.from(shihabGroupKeys).find((g) => g.startsWith("asset:")) || "";
+        const shihabFiberAnyGrp = Array.from(shihabGroupKeys)[0] || "";
+        const shihabFiberVidAlt = shihabDirectVidIdFromFiber || "";
+        const shihabFirstFiberUrl = shihabFiberProgEmitMap.keys().next().value || "";
+        const mehediFiberFinalGrp =
+          shihabFiberAssetGrp ||
+          shihabFiberAnyGrp ||
+          (shihabFiberVidAlt ? `vid:${shihabFiberVidAlt}` : "") ||
+          `fb:${shihabFnv1aStringHash(shihabFirstFiberUrl.split("?")[0])}`;
+        shihabGroupKeys.add(mehediFiberFinalGrp);
+        mehediAltIds.add(mehediFiberFinalGrp);
+        const mehediFiberAltArr = Array.from(mehediAltIds);
+        const shihabFiberEmitList = [];
+        for (const mehediFItem of shihabFiberProgEmitMap.values()) {
+          mehediSetBoundedMap(shihabMediaUrlToGroupKey, mehediFItem.shihabUrl, mehediFiberFinalGrp, SHIHAB_MAX_MEDIA_URL_GROUP_MAP);
+          mehediSetBoundedMap(shihabMediaUrlToGroupKey, shihabExtractUrlPathKey(mehediFItem.shihabUrl), mehediFiberFinalGrp, SHIHAB_MAX_MEDIA_URL_GROUP_MAP);
+          shihabFiberEmitList.push({
+            shihabUrl: mehediFItem.shihabUrl,
+            mehediMimeType: mehediFItem.mehediMimeType || "video/mp4",
+            shihabExt: mehediFItem.shihabExt || "mp4",
+            shihabCodecs: mehediFItem.mehediTrackRole === "progressive" ? "avc1,mp4a" : "",
+            mehediTrackRole: mehediFItem.mehediTrackRole || "",
+            shihabWidth: mehediFItem.shihabWidth || 0,
+            mehediHeight: mehediFItem.mehediHeight || 0,
+            shihabResolution: mehediFItem.shihabResolution || mehediHeightToStandardLabel(mehediFItem.shihabWidth, mehediFItem.mehediHeight),
+            mehediBandwidth: 0,
+            shihabSizeBytes: -1,
+            mehediDurationSec: Number(shihabVideoEl.duration) > 0 && Number.isFinite(shihabVideoEl.duration) ? shihabVideoEl.duration : 0,
+            shihabGroupKey: mehediFiberFinalGrp,
+            mehediShortcode: shihabFiberVidAlt,
+            mehediAltIds: mehediFiberAltArr,
+            shihabSkipBinaryProbe: Boolean(mehediFItem.shihabSkipBinaryProbe),
+            shihabTitleHint: mehediTitleHint || ""
+          });
+        }
+        const shihabFiberSig = `fiber:${mehediFiberFinalGrp}:${shihabFiberEmitList.length}`;
+        if (!mehediEmittedManifestKeys.has(shihabFiberSig)) {
+          shihabMarkEmittedManifestKey(shihabFiberSig);
+          shihabPostToContentBridge("mehedi_manifest_streams", {
+            shihabStreams: shihabFiberEmitList,
+            mehediGroupKey: mehediFiberFinalGrp,
+            shihabShortcode: shihabFiberVidAlt,
+            mehediAltIds: mehediFiberAltArr,
+            mehediTitleHint: mehediTitleHint || ""
+          });
+        }
       }
     } catch (_) {}
 
     if (shihabGroupKeys.size > 0 || mehediAltIds.size > 0 || shihabBoundUrls.size > 0 || mehediTitleHint) {
       shihabPostToContentBridge("shihab_video_element_identity", {
         shihabVidUid: mehediVidUid,
+        shihabBoundSrc: shihabVideoEl.currentSrc || shihabVideoEl.src || "",
         mehediGroupKeys: Array.from(shihabGroupKeys),
         shihabAltIds: Array.from(mehediAltIds),
         mehediBoundUrls: Array.from(shihabBoundUrls),
@@ -2422,6 +2992,7 @@
                   const shihabKnownGrp = shihabMediaUrlToGroupKey.get(shihabNormSrc) || shihabMediaUrlToGroupKey.get(shihabExtractUrlPathKey(shihabNormSrc)) || "";
                   shihabPostToContentBridge("shihab_video_element_identity", {
                     shihabVidUid: mehediUid,
+                    shihabBoundSrc: shihabNormSrc,
                     mehediGroupKeys: shihabKnownGrp ? [shihabKnownGrp] : [],
                     shihabAltIds: [],
                     mehediBoundUrls: [shihabNormSrc],
@@ -2450,7 +3021,17 @@
                   shihabHasMediaSource = true;
                 }
                 const mehediUid = shihabEnsureVideoUidOnElement(this);
-                if (mehediUid) shihabMediaSourceToVideoUid.set(mehediObj, mehediUid);
+                if (mehediUid) {
+                  shihabMediaSourceToVideoUid.set(mehediObj, mehediUid);
+                  shihabPostToContentBridge("shihab_video_element_identity", {
+                    shihabVidUid: mehediUid,
+                    shihabResetIdentity: true,
+                    mehediGroupKeys: [],
+                    shihabAltIds: [],
+                    mehediBoundUrls: [],
+                    shihabTitleHint: ""
+                  });
+                }
               }
             } catch (_) {}
             return shihabSrcObjDesc.set.call(this, mehediObj);
@@ -2611,7 +3192,7 @@
             }
           }
           try { shihabReader.cancel().catch(() => {}); } catch (_) {}
-          if (shihabTotal >= 20 && shihabTotal <= mehediMaxBytes + 65536) {
+          if (shihabTotal >= 20) {
             const shihabJoined = new Uint8Array(shihabTotal);
             let mehediOff = 0;
             for (const shihabP of mehediParts) {
@@ -2619,7 +3200,16 @@
               mehediOff += shihabP.byteLength;
             }
             const mehediDecoded = SHIHAB_UTF8_DECODER.decode(shihabJoined);
-            shihabOnText(mehediDecoded);
+            const shihabHitByteCap = Boolean(!mehediRes || !mehediRes.done || shihabTotal > mehediMaxBytes || mehediDecoded.length > mehediMaxBytes);
+            if (!shihabHitByteCap) {
+              shihabOnText(mehediDecoded);
+            } else {
+              // Salvage completed NDJSON lines strictly within mehediMaxBytes so truncated trailing JSON never discards earlier feed videos!
+              const shihabLastNl = mehediDecoded.lastIndexOf("\n", Math.min(mehediMaxBytes, mehediDecoded.length));
+              if (shihabLastNl > 20) {
+                shihabOnText(mehediDecoded.slice(0, shihabLastNl));
+              }
+            }
           }
         }).catch(() => {
           try { shihabReader.cancel().catch(() => {}); } catch (_) {}
@@ -2689,7 +3279,7 @@
               if (
                 !shihabIsExplicitManifest &&
                 !mehediLowerCt.startsWith("text/") &&
-                shihabHasMediaSource &&
+                (shihabHasMediaSource || SHIHAB_IS_META_HOST) &&
                 shihabCanIndexMediaUrlForMse(mehediFinalUrl, mehediLowerCt)
               ) {
                 try {
@@ -2743,8 +3333,9 @@
               /(m3u8|m3u|hls|manifest|playlist|master|index|chunklist|stream|video|media)/i.test(mehediFinalUrl);
 
             if (shihabIsExplicitManifest || mehediIsJsonOrXml) {
-              if (shihabClHdr <= 0 || shihabClHdr <= 4 * 1024 * 1024) {
-                mehediReadBoundedTextFromFetchResp(shihabResp.clone(), shihabIsExplicitManifest ? 524288 : 4 * 1024 * 1024, false, (mehediBodyText) => {
+              const shihabMaxJsonBytes = SHIHAB_IS_META_HOST ? (8 * 1024 * 1024) : (4 * 1024 * 1024);
+              if (shihabClHdr <= 0 || shihabClHdr <= shihabMaxJsonBytes) {
+                mehediReadBoundedTextFromFetchResp(shihabResp.clone(), shihabIsExplicitManifest ? 524288 : shihabMaxJsonBytes, false, (mehediBodyText) => {
                   mehediInspectTextBodyIfManifest(mehediBodyText, mehediFinalUrl, mehediLowerCt);
                 });
               }
@@ -2784,7 +3375,7 @@
             if (shihabLooksLikeMediaSliceUrl(mehediFinalUrl, mehediLowerCt)) {
               mehediRememberFetchedSlice(mehediFinalUrl, mehediLowerCt);
               if (
-                shihabHasMediaSource &&
+                (shihabHasMediaSource || SHIHAB_IS_META_HOST) &&
                 this.responseType === "arraybuffer" &&
                 this.response instanceof ArrayBuffer &&
                 this.response.byteLength >= 28 &&
@@ -2897,21 +3488,9 @@
         if (shihabScript.__mehediScanned) continue;
         shihabScript.__mehediScanned = true;
         const mehediRaw = shihabScript.textContent || "";
-        if (mehediRaw.length <= 40 || mehediRaw.length >= 6 * 1024 * 1024) continue;
+        if (mehediRaw.length <= 40 || mehediRaw.length >= 8 * 1024 * 1024) continue;
         const shihabHasContentUrl = mehediRaw.includes("contentUrl");
-        const shihabHasPlatformJson =
-          mehediRaw.includes("video_dash_manifest") ||
-          mehediRaw.includes("dash_manifests") ||
-          mehediRaw.includes("manifest_xml") ||
-          mehediRaw.includes("progressive_urls") ||
-          mehediRaw.includes("video_versions") ||
-          mehediRaw.includes("browser_native_hd_url") ||
-          mehediRaw.includes("playable_url") ||
-          mehediRaw.includes("progressiveStreams") ||
-          mehediRaw.includes("adaptiveStreams") ||
-          mehediRaw.includes("bitrateInfo") ||
-          mehediRaw.includes("playAddr") ||
-          mehediRaw.includes("video_info");
+        const shihabHasPlatformJson = shihabTextHasMediaKeywords(mehediRaw, !SHIHAB_IS_KNOWN_VIDEO_PLATFORM_HOST);
 
         if (!shihabHasContentUrl && !shihabHasPlatformJson) continue;
 
@@ -2932,6 +3511,39 @@
           mehediInspectTextBodyIfManifest(mehediRaw, location.href, "application/json");
         }
       }
+    } catch (_) {}
+  }
+
+  let shihabLateSsrTimerId = null;
+  function shihabInstallMetaLateSsrObserver() {
+    if (!SHIHAB_IS_META_HOST || typeof MutationObserver !== "function") return;
+    try {
+      const mehediSsrObs = new MutationObserver((shihabMuts) => {
+        let shihabFoundNewJsonScript = false;
+        for (let i = 0; i < shihabMuts.length && !shihabFoundNewJsonScript; i++) {
+          const shihabAdded = shihabMuts[i] && shihabMuts[i].addedNodes;
+          if (!shihabAdded) continue;
+          for (let j = 0; j < shihabAdded.length; j++) {
+            const mehediN = shihabAdded[j];
+            if (mehediN && mehediN.nodeType === 1 && mehediN.tagName === "SCRIPT" && mehediN.getAttribute && mehediN.getAttribute("type") === "application/json" && !mehediN.__mehediScanned) {
+              shihabFoundNewJsonScript = true;
+              break;
+            }
+          }
+        }
+        if (shihabFoundNewJsonScript && !shihabLateSsrTimerId) {
+          shihabLateSsrTimerId = setTimeout(() => {
+            shihabLateSsrTimerId = null;
+            shihabScanSsrJsonScripts();
+          }, 220);
+        }
+      });
+      // Observe ONLY direct children of head/body (subtree: false) and auto-disconnect after 20s so infinite feed scrolling has ZERO observer cost!
+      if (document.head) mehediSsrObs.observe(document.head, { childList: true, subtree: false });
+      if (document.body) mehediSsrObs.observe(document.body, { childList: true, subtree: false });
+      setTimeout(() => {
+        try { mehediSsrObs.disconnect(); } catch (_) {}
+      }, 20000);
     } catch (_) {}
   }
 
@@ -3017,9 +3629,13 @@
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => shihabScanInitialDomPayloads(false), { once: true });
+    document.addEventListener("DOMContentLoaded", () => {
+      shihabScanInitialDomPayloads(false);
+      shihabInstallMetaLateSsrObserver();
+    }, { once: true });
   } else {
     shihabScanInitialDomPayloads(false);
+    shihabInstallMetaLateSsrObserver();
   }
   window.addEventListener("yt-navigate-finish", () => {
     mehediLastKnownHookHref = location.href;
@@ -3049,11 +3665,12 @@
       }
       if (shihabEv.data.__shihabMehediContentPing === true) {
         const shihabSafeOrigin = shihabGetSafePostOrigin();
-        // On initial sync, replay buffered manifests & exact MSE blob bindings ONLY (do NOT reset __mehediScanned or re-walk SSR scripts a second time!)
-        if (shihabEv.data.shihabIsInitialSync === true) {
+        const mehediShouldReplay = shihabEv.data.shihabReplayBuffered !== false;
+        // Replay buffered network manifests & exact MSE blob bindings (essential for initial sync AND ↻ re-track on paginated Home Feed!)
+        if (mehediShouldReplay) {
           for (const shihabPayload of mehediRecentManifestPayloads) {
             try {
-              window.postMessage({ __shihabMehediPageHook: true, mehediKind: "mehedi_manifest_streams", shihabPayload }, shihabSafeOrigin);
+              window.postMessage({ __shihabMehediPageHook: true, mehediKind: "mehedi_manifest_streams", shihabPayload: Object.assign({}, shihabPayload, { shihabIsReplay: true }) }, shihabSafeOrigin);
             } catch (_) {}
           }
           for (const mehediBindPayload of shihabRecentBlobBindings.values()) {
@@ -3062,6 +3679,8 @@
               window.postMessage({ __shihabMehediPageHook: true, mehediKind: "shihab_mse_blob_binding", shihabPayload: mehediBindPayload }, shihabSafeOrigin);
             } catch (_) {}
           }
+        }
+        if (shihabEv.data.shihabIsInitialSync === true) {
           return;
         }
         mehediEmittedManifestKeys.clear();
