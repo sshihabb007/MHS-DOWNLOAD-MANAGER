@@ -10,6 +10,7 @@ mhs-win32.workspace = true
 mhs-storage.workspace = true
 mhs-engine.workspace = true
 mhs-app.workspace = true
+mhs-net.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 axum.workspace = true
@@ -35,4 +36,3 @@ chrono.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true
-mhs-net.workspace = true

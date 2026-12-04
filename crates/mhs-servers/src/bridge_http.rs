@@ -488,7 +488,7 @@ async fn bind_non_inheritable_listener(
     })))
 }
 
-fn try_bind_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr, isize)> {
+pub(crate) fn try_bind_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr, isize)> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_no_inherit(true)?;
     let _ = disable_handle_inheritance(sock.as_raw_socket() as isize);
@@ -504,14 +504,14 @@ fn try_bind_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr, 
     Ok((listener, local_addr, raw_socket))
 }
 
-struct TimeoutWriteStream<S> {
+pub(crate) struct TimeoutWriteStream<S> {
     inner: S,
     write_timeout: Duration,
     write_timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> TimeoutWriteStream<S> {
-    fn new(inner: S, write_timeout: Duration) -> Self {
+    pub(crate) fn new(inner: S, write_timeout: Duration) -> Self {
         Self {
             inner,
             write_timeout,
@@ -812,7 +812,7 @@ async fn handle_bridge_request(
     resp
 }
 
-fn total_header_bytes(req: &Request<Incoming>) -> usize {
+pub(crate) fn total_header_bytes(req: &Request<Incoming>) -> usize {
     let mut total = req.method().as_str().len() + req.uri().to_string().len() + 14;
     for (name, val) in req.headers() {
         total = total.saturating_add(name.as_str().len() + val.as_bytes().len() + 4);
@@ -820,13 +820,13 @@ fn total_header_bytes(req: &Request<Incoming>) -> usize {
     total
 }
 
-fn has_control_or_line_break(value: &str) -> bool {
+pub(crate) fn has_control_or_line_break(value: &str) -> bool {
     value
         .chars()
         .any(|ch| (ch as u32) < 0x20 || ch as u32 == 0x7F)
 }
 
-fn is_valid_loopback_host_headers(headers: &HeaderMap) -> bool {
+pub(crate) fn is_valid_loopback_host_headers(headers: &HeaderMap) -> bool {
     let mut iter = headers.get_all(HOST).iter();
     let Some(first) = iter.next() else {
         return false;
@@ -881,7 +881,7 @@ fn is_loopback_host_header(host_header: &str) -> bool {
         || host_only.eq_ignore_ascii_case("::1")
 }
 
-fn is_valid_port_suffix(suffix: &str) -> bool {
+pub(crate) fn is_valid_port_suffix(suffix: &str) -> bool {
     let Some(port_str) = suffix.strip_prefix(':') else {
         return false;
     };
@@ -896,14 +896,14 @@ enum OriginVerdict {
     Rejected,
 }
 
-fn chrome_origin_regex() -> &'static Regex {
+pub(crate) fn chrome_origin_regex() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
     RX.get_or_init(|| {
         Regex::new(r"(?i)^chrome-extension://([a-p]{32})$").expect("valid chrome origin regex")
     })
 }
 
-fn firefox_origin_regex() -> &'static Regex {
+pub(crate) fn firefox_origin_regex() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
     RX.get_or_init(|| {
         Regex::new(
@@ -1115,7 +1115,7 @@ fn is_valid_bridge_token(kernel: &AppKernel, provided: Option<&str>) -> bool {
     candidate.len() == expected.len() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
 }
 
-fn parse_content_length_header(headers: &HeaderMap) -> Result<Option<usize>, ()> {
+pub(crate) fn parse_content_length_header(headers: &HeaderMap) -> Result<Option<usize>, ()> {
     let mut parsed_len: Option<usize> = None;
     for val in headers.get_all(CONTENT_LENGTH) {
         let s = val.to_str().map_err(|_| ())?.trim();
@@ -1131,13 +1131,13 @@ fn parse_content_length_header(headers: &HeaderMap) -> Result<Option<usize>, ()>
     Ok(parsed_len)
 }
 
-enum BodyReadError {
+pub(crate) enum BodyReadError {
     TooLarge,
     Truncated,
     TimedOut,
 }
 
-async fn read_bounded_incoming_body(
+pub(crate) async fn read_bounded_incoming_body(
     mut body: Incoming,
     declared_len: Option<usize>,
     max_bytes: usize,
@@ -1174,7 +1174,7 @@ async fn read_bounded_incoming_body(
     Ok(Bytes::from(buf))
 }
 
-async fn futures_util_poll_frame(
+pub(crate) async fn futures_util_poll_frame(
     body: &mut Incoming,
 ) -> Option<Result<Frame<Bytes>, hyper::Error>> {
     std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
@@ -1265,7 +1265,7 @@ fn apply_mandatory_headers(
     }
 }
 
-fn serialize_json_or_fallback<T: Serialize>(value: &T) -> Bytes {
+pub(crate) fn serialize_json_or_fallback<T: Serialize>(value: &T) -> Bytes {
     match serde_json::to_vec(value) {
         Ok(bytes) => Bytes::from(bytes),
         Err(_) => Bytes::from_static(br#"{"ok":false,"message":"Serialization failure"}"#),
@@ -1280,7 +1280,7 @@ fn json_value_reply(status: StatusCode, value: &serde_json::Value) -> axum::resp
     (status, serialize_json_or_fallback(value)).into_response()
 }
 
-fn parse_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let trimmed = strip_utf8_bom(bytes);
     let text = std::str::from_utf8(trimmed).ok()?.trim();
     if text.is_empty() {

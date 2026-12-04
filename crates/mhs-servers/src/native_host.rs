@@ -367,7 +367,7 @@ fn post_local_json(
     }
 }
 
-fn http_loopback_request(
+pub(crate) fn http_loopback_request(
     port: u16,
     method: &str,
     path_and_query: &str,
