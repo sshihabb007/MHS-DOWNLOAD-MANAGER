@@ -1,32 +1,35 @@
 //! Win32 UI Automation (`IRawElementProviderSimple`) accessibility tree & metadata bridge.
 
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, HWND, VARIANT_BOOL};
+use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, S_OK, VARIANT_BOOL};
 use windows::Win32::System::Variant::{
     InitVariantFromDoubleArray, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR,
     VT_I4,
 };
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, IRawElementProviderSimple_Impl, IRawElementProviderSimple_Vtbl,
-    ProviderOptions, ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId,
-    UIA_HeaderItemControlTypeId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    IRawElementProviderSimple, IRawElementProviderSimple_Vtbl, ProviderOptions,
+    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, ToggleState_Indeterminate,
+    ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
     UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
     UiaHostProviderFromHwnd,
 };
-use windows::core::{BSTR, Error as WinError, IUnknown, Result as WinResult};
+use windows::core::{BSTR, HRESULT, Interface, Result as WinResult};
 
-use super::{RectF, SingleComBox, SingleComImpl, into_com_interface};
+use super::{
+    RectF, SingleComImpl, com_catch_hr, deref_com_box, into_com_interface, iunknown_vtable,
+};
 
 /// Semantic UI Automation control types mapped directly onto Win32 `UIA_*ControlTypeId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,46 +171,43 @@ impl UiaTreeSnapshot {
 pub struct UiaNodeProvider {
     info: UiaNodeInfo,
     hwnd: HWND,
+    is_root: bool,
 }
 
 impl UiaNodeProvider {
-    pub fn new(info: UiaNodeInfo, hwnd: HWND) -> Self {
-        Self { info, hwnd }
+    /// Creates a root window-hosted UIA provider associated with `hwnd`.
+    pub fn new_root(hwnd: HWND, info: UiaNodeInfo) -> Self {
+        Self {
+            info,
+            hwnd,
+            is_root: true,
+        }
+    }
+
+    /// Creates a child widget UIA provider (`HostRawElementProvider` yields `S_OK` + `NULL`).
+    pub fn new_child(info: UiaNodeInfo) -> Self {
+        Self {
+            info,
+            hwnd: HWND::default(),
+            is_root: false,
+        }
     }
 
     pub fn info(&self) -> &UiaNodeInfo {
         &self.info
     }
 
+    #[inline]
+    pub fn is_root(&self) -> bool {
+        self.is_root
+    }
+
     pub fn into_interface(self) -> IRawElementProviderSimple {
         into_com_interface(self)
     }
-}
 
-impl From<UiaNodeProvider> for IRawElementProviderSimple {
-    fn from(provider: UiaNodeProvider) -> Self {
-        provider.into_interface()
-    }
-}
-
-impl SingleComImpl<IRawElementProviderSimple> for UiaNodeProvider {
-    const VTABLE: &'static IRawElementProviderSimple_Vtbl =
-        &IRawElementProviderSimple_Vtbl::new::<SingleComBox<IRawElementProviderSimple, Self>, 0>();
-}
-
-impl IRawElementProviderSimple_Impl for SingleComBox<IRawElementProviderSimple, UiaNodeProvider> {
-    fn ProviderOptions(&self) -> WinResult<ProviderOptions> {
-        Ok(ProviderOptions(
-            ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0,
-        ))
-    }
-
-    fn GetPatternProvider(&self, _patternid: UIA_PATTERN_ID) -> WinResult<IUnknown> {
-        Err(WinError::from(E_NOINTERFACE))
-    }
-
-    fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> WinResult<VARIANT> {
-        let info = &self.inner.info;
+    fn get_property_value(&self, propertyid: UIA_PROPERTY_ID) -> WinResult<VARIANT> {
+        let info = &self.info;
         let var = if propertyid == UIA_ControlTypePropertyId {
             variant_from_i32(info.control_type.as_uia_id().0)
         } else if propertyid == UIA_NamePropertyId {
@@ -243,13 +243,143 @@ impl IRawElementProviderSimple_Impl for SingleComBox<IRawElementProviderSimple, 
         };
         Ok(var)
     }
+}
 
-    fn HostRawElementProvider(&self) -> WinResult<IRawElementProviderSimple> {
-        if self.inner.hwnd.is_invalid() {
-            return Err(WinError::from(E_NOTIMPL));
-        }
-        unsafe { UiaHostProviderFromHwnd(self.inner.hwnd) }
+impl From<UiaNodeProvider> for IRawElementProviderSimple {
+    fn from(provider: UiaNodeProvider) -> Self {
+        provider.into_interface()
     }
+}
+
+unsafe extern "system" fn uia_provider_options(
+    this: *mut c_void,
+    pretval: *mut ProviderOptions,
+) -> HRESULT {
+    if pretval.is_null() {
+        return E_POINTER;
+    }
+    let Some(_box_ref) =
+        (unsafe { deref_com_box::<IRawElementProviderSimple, UiaNodeProvider>(this) })
+    else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            let opts = ProviderOptions(
+                ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0,
+            );
+            unsafe {
+                *pretval = opts;
+            }
+            S_OK
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn uia_get_pattern_provider(
+    this: *mut c_void,
+    _patternid: UIA_PATTERN_ID,
+    pretval: *mut *mut c_void,
+) -> HRESULT {
+    if pretval.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pretval = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(
+        || {
+            unsafe {
+                *pretval = std::ptr::null_mut();
+            }
+            S_OK
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn uia_get_property_value(
+    this: *mut c_void,
+    propertyid: UIA_PROPERTY_ID,
+    pretval: *mut VARIANT,
+) -> HRESULT {
+    if pretval.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        std::ptr::write(pretval, VARIANT::default());
+    }
+    let Some(box_ref) =
+        (unsafe { deref_com_box::<IRawElementProviderSimple, UiaNodeProvider>(this) })
+    else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || match box_ref.inner.get_property_value(propertyid) {
+            Ok(var) => {
+                unsafe {
+                    std::ptr::write(pretval, var);
+                }
+                S_OK
+            }
+            Err(err) => err.code(),
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn uia_host_raw_element_provider(
+    this: *mut c_void,
+    pretval: *mut *mut c_void,
+) -> HRESULT {
+    if pretval.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pretval = std::ptr::null_mut();
+    }
+    let Some(box_ref) =
+        (unsafe { deref_com_box::<IRawElementProviderSimple, UiaNodeProvider>(this) })
+    else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            if !box_ref.inner.is_root {
+                unsafe {
+                    *pretval = std::ptr::null_mut();
+                }
+                return S_OK;
+            }
+            if box_ref.inner.hwnd.is_invalid() {
+                return E_NOTIMPL;
+            }
+            match unsafe { UiaHostProviderFromHwnd(box_ref.inner.hwnd) } {
+                Ok(host) => {
+                    unsafe {
+                        *pretval = host.into_raw();
+                    }
+                    S_OK
+                }
+                Err(err) => err.code(),
+            }
+        },
+        E_UNEXPECTED,
+    )
+}
+
+impl SingleComImpl<IRawElementProviderSimple> for UiaNodeProvider {
+    const VTABLE: &'static IRawElementProviderSimple_Vtbl = &IRawElementProviderSimple_Vtbl {
+        base__: iunknown_vtable::<IRawElementProviderSimple, Self>(),
+        ProviderOptions: uia_provider_options,
+        GetPatternProvider: uia_get_pattern_provider,
+        GetPropertyValue: uia_get_property_value,
+        HostRawElementProvider: uia_host_raw_element_provider,
+    };
 }
 
 fn variant_from_i32(val: i32) -> VARIANT {

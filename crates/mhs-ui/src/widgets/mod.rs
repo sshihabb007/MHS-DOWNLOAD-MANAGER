@@ -15,7 +15,7 @@ use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use mhs_core::error::{MhsError, MhsResult};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, E_UNEXPECTED, S_OK};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
@@ -24,7 +24,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1Brush,
     ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
 };
-use windows::core::{ComObject, ComObjectInner, GUID, HRESULT, IUnknown, IUnknownImpl, Interface};
+use windows::core::{
+    ComObject, ComObjectInner, GUID, HRESULT, IUnknown, IUnknown_Vtbl, IUnknownImpl, Interface,
+};
 
 use crate::d2d_device::{BrushCache, RawVec2, to_d2d_vec2};
 use crate::font_cache::{FontCache, TextAlignment, TextStyle};
@@ -48,9 +50,9 @@ pub use text_input::{
 pub use uia::{UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState, UiaTreeSnapshot};
 pub use virtual_grid::{
     DragDropOutcome, DroppedTarget, GridColumn, GridColumnId, GridDropTarget, GridHitTarget,
-    GridKeyModifiers, GridNavKey, VirtualGrid, build_cf_hdrop_payload, extract_dropped_targets,
-    extract_dropped_targets_from_paths, extract_dropped_targets_from_text, parse_cf_hdrop_bytes,
-    start_file_drag_out,
+    GridKeyModifiers, GridNavKey, VirtualGrid, build_cf_hdrop_payload, create_hdrop_data_object,
+    extract_dropped_targets, extract_dropped_targets_from_paths, extract_dropped_targets_from_text,
+    parse_cf_hdrop_bytes, start_file_drag_out,
 };
 
 /// 2D DIP point for retained draw commands.
@@ -803,6 +805,98 @@ fn build_path_geometry(
     Ok(path)
 }
 
+/// Runs `f` across an `extern "system"` COM FFI boundary, converting any Rust panic into `panic_hr`.
+#[inline]
+pub(crate) fn com_catch_hr(f: impl FnOnce() -> HRESULT, panic_hr: HRESULT) -> HRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(hr) => hr,
+        Err(_) => panic_hr,
+    }
+}
+
+/// Runs `f` across an `extern "system"` COM FFI boundary returning `u32`, returning `0` on panic.
+#[inline]
+pub(crate) fn com_catch_u32(f: impl FnOnce() -> u32) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(0)
+}
+
+/// Null-checks and borrows `this` as `&SingleComBox<I, T>` inside an `extern "system"` COM thunk.
+///
+/// # Safety
+/// When non-null, `this` must point to an active `SingleComBox<I, T>` allocation.
+#[inline]
+pub(crate) unsafe fn deref_com_box<'a, I: Interface + 'static, T: SingleComImpl<I>>(
+    this: *mut c_void,
+) -> Option<&'a SingleComBox<I, T>>
+where
+    I::Vtable: 'static,
+{
+    if this.is_null() {
+        None
+    } else {
+        Some(unsafe { &*(this.cast::<SingleComBox<I, T>>()) })
+    }
+}
+
+/// Builds an [`IUnknown_Vtbl`] whose `QueryInterface`, `AddRef`, and `Release` thunks validate
+/// non-null `this`/`iid`/`interface` pointers and catch panics before crossing the COM ABI.
+pub(crate) const fn iunknown_vtable<I: Interface + 'static, T: SingleComImpl<I>>() -> IUnknown_Vtbl
+where
+    I::Vtable: 'static,
+{
+    unsafe extern "system" fn query_interface<I: Interface + 'static, T: SingleComImpl<I>>(
+        this: *mut c_void,
+        iid: *const GUID,
+        interface: *mut *mut c_void,
+    ) -> HRESULT
+    where
+        I::Vtable: 'static,
+    {
+        if !interface.is_null() {
+            unsafe {
+                *interface = std::ptr::null_mut();
+            }
+        }
+        if interface.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        let Some(box_ref) = (unsafe { deref_com_box::<I, T>(this) }) else {
+            return E_POINTER;
+        };
+        unsafe { box_ref.QueryInterface(iid, interface) }
+    }
+
+    unsafe extern "system" fn add_ref<I: Interface + 'static, T: SingleComImpl<I>>(
+        this: *mut c_void,
+    ) -> u32
+    where
+        I::Vtable: 'static,
+    {
+        let Some(box_ref) = (unsafe { deref_com_box::<I, T>(this) }) else {
+            return 0;
+        };
+        box_ref.AddRef()
+    }
+
+    unsafe extern "system" fn release<I: Interface + 'static, T: SingleComImpl<I>>(
+        this: *mut c_void,
+    ) -> u32
+    where
+        I::Vtable: 'static,
+    {
+        if this.is_null() {
+            return 0;
+        }
+        unsafe { SingleComBox::<I, T>::Release(this.cast()) }
+    }
+
+    IUnknown_Vtbl {
+        QueryInterface: query_interface::<I, T>,
+        AddRef: add_ref::<I, T>,
+        Release: release::<I, T>,
+    }
+}
+
 /// Shared single-interface COM object wrapper avoiding proc-macro extern crate requirements.
 pub(crate) trait SingleComImpl<I: Interface>: Sized + 'static
 where
@@ -843,38 +937,50 @@ where
     }
 
     unsafe fn QueryInterface(&self, iid: *const GUID, interface: *mut *mut c_void) -> HRESULT {
-        if interface.is_null() {
-            return E_POINTER;
-        }
-        let target = unsafe { *iid };
-        if target == IUnknown::IID || target == I::IID {
-            unsafe {
-                *interface = (self as *const Self).cast_mut().cast();
-            }
-            self.AddRef();
-            S_OK
-        } else {
+        if !interface.is_null() {
             unsafe {
                 *interface = std::ptr::null_mut();
             }
-            E_NOINTERFACE
         }
+        if interface.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        com_catch_hr(
+            || {
+                let target = unsafe { *iid };
+                if target == IUnknown::IID || target == I::IID {
+                    unsafe {
+                        *interface = (self as *const Self).cast_mut().cast();
+                    }
+                    self.AddRef();
+                    S_OK
+                } else {
+                    E_NOINTERFACE
+                }
+            },
+            E_UNEXPECTED,
+        )
     }
 
     #[inline]
     fn AddRef(&self) -> u32 {
-        (self.count.fetch_add(1, Ordering::Relaxed) + 1) as u32
+        com_catch_u32(|| (self.count.fetch_add(1, Ordering::Relaxed) + 1) as u32)
     }
 
     unsafe fn Release(self_: *mut Self) -> u32 {
-        let remaining = unsafe { (*self_).count.fetch_sub(1, Ordering::Release) - 1 };
-        if remaining == 0 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            unsafe {
-                drop(Box::from_raw(self_));
-            }
+        if self_.is_null() {
+            return 0;
         }
-        remaining as u32
+        com_catch_u32(|| {
+            let remaining = unsafe { (*self_).count.fetch_sub(1, Ordering::Release) - 1 };
+            if remaining == 0 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                unsafe {
+                    drop(Box::from_raw(self_));
+                }
+            }
+            remaining as u32
+        })
     }
 
     #[inline]
@@ -886,10 +992,15 @@ where
         if value.is_null() {
             return E_POINTER;
         }
-        unsafe {
-            *value = 0;
-        }
-        S_OK
+        com_catch_hr(
+            || {
+                unsafe {
+                    *value = 0;
+                }
+                S_OK
+            },
+            E_UNEXPECTED,
+        )
     }
 
     fn to_object(&self) -> ComObject<Self::Impl>

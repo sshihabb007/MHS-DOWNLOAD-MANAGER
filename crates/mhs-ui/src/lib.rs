@@ -32,5 +32,5 @@ pub use widgets::{
     SidebarFilterId, SidebarHit, Slider, SpeedSparkline, SpeedUnit, TabItem, TabNavKey, TabStrip,
     TaffyLayoutEngine, TextDrawStyle, TextInput, TextInputKey, TextRange, ThemeColor,
     TransfersSidebar, UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState,
-    UiaTreeSnapshot, VirtualGrid, Win32Clipboard, render_draw_list,
+    UiaTreeSnapshot, VirtualGrid, Win32Clipboard, create_hdrop_data_object, render_draw_list,
 };

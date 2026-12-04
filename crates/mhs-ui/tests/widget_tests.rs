@@ -1,4 +1,6 @@
+use std::ffi::c_void;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use mhs_core::models::{DownloadStatus, SegmentChunk};
 use mhs_storage::ThemeRegistry;
@@ -17,21 +19,32 @@ use mhs_ui::widgets::uia::{
 };
 use mhs_ui::widgets::virtual_grid::{
     DroppedTarget, GridColumnId, GridDropTarget, GridHitTarget, GridKeyModifiers, GridNavKey,
-    VirtualGrid, build_cf_hdrop_payload, extract_dropped_targets_from_paths,
-    extract_dropped_targets_from_text, parse_cf_hdrop_bytes,
+    VirtualGrid, build_cf_hdrop_payload, create_hdrop_data_object,
+    extract_dropped_targets_from_paths, extract_dropped_targets_from_text, parse_cf_hdrop_bytes,
 };
 use mhs_ui::widgets::{DrawCommand, DrawList, RectF, render_draw_list};
 use mhs_ui::{
     BrushCache, ChromeWindow, ChromeWindowConfig, ColorToken, D2dDeviceManager, DownloadRowView,
     FontCache, QueueSummaryView, ThemePaletteRuntime, UiSnapshot,
 };
+use windows::Win32::Foundation::{
+    DATA_S_SAMEFORMATETC, E_FAIL, E_INVALIDARG, E_POINTER, POINTL, S_FALSE, S_OK,
+};
+use windows::Win32::System::Com::{
+    DATADIR_GET, DVASPECT_CONTENT, DVTARGETDEVICE, FORMATETC, TYMED_HGLOBAL,
+};
+use windows::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget,
+};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Variant::{VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VariantClear};
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, ToggleState_On, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_NamePropertyId,
+    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_NamePropertyId, UIA_PATTERN_ID,
     UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
 };
+use windows::core::{IUnknown, Interface};
 
 fn make_row(idx: usize) -> DownloadRowView {
     let status = match idx % 6 {
@@ -965,15 +978,38 @@ fn render_draw_list_live_d2d_warp_and_uia_provider() {
         Some("chk_auto")
     );
 
-    let btn_provider: IRawElementProviderSimple = UiaNodeProvider::new(
+    let btn_provider: IRawElementProviderSimple = UiaNodeProvider::new_root(
+        win.hwnd(),
         tree.find_by_automation_id("ribbon_add_url")
             .expect("node")
             .clone(),
-        win.hwnd(),
     )
     .into();
 
     unsafe {
+        // Root provider HostRawElementProvider resolves via UiaHostProviderFromHwnd;
+        // GetPatternProvider returns S_OK + null when pattern is unsupported.
+        let host = btn_provider
+            .HostRawElementProvider()
+            .expect("root provider must resolve HWND host");
+        assert!(!host.as_raw().is_null());
+
+        let mut null_pat: *mut c_void = std::ptr::dangling_mut();
+        let hr_pat = (btn_provider.vtable().GetPatternProvider)(
+            btn_provider.as_raw(),
+            UIA_PATTERN_ID(10000),
+            &mut null_pat,
+        );
+        assert_eq!(hr_pat, S_OK);
+        assert!(null_pat.is_null());
+
+        let hr_pat_null_out = (btn_provider.vtable().GetPatternProvider)(
+            btn_provider.as_raw(),
+            UIA_PATTERN_ID(10000),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr_pat_null_out, E_POINTER);
+
         let mut ct_var = btn_provider
             .GetPropertyValue(UIA_ControlTypePropertyId)
             .expect("ControlType");
@@ -1028,14 +1064,20 @@ fn render_draw_list_live_d2d_warp_and_uia_provider() {
         let _ = VariantClear(&mut rect_var);
     }
 
-    let chk_provider: IRawElementProviderSimple = UiaNodeProvider::new(
+    let chk_provider: IRawElementProviderSimple = UiaNodeProvider::new_child(
         tree.find_by_automation_id("chk_auto")
             .expect("chk node")
             .clone(),
-        win.hwnd(),
     )
     .into();
     unsafe {
+        // Child provider HostRawElementProvider MUST yield S_OK + NULL (not E_NOTIMPL / host hwnd).
+        let mut child_host: *mut c_void = std::ptr::dangling_mut();
+        let hr_host =
+            (chk_provider.vtable().HostRawElementProvider)(chk_provider.as_raw(), &mut child_host);
+        assert_eq!(hr_host, S_OK);
+        assert!(child_host.is_null());
+
         let mut ct_var = chk_provider
             .GetPropertyValue(UIA_ControlTypePropertyId)
             .expect("CheckBox ControlType");
@@ -1052,4 +1094,258 @@ fn render_draw_list_live_d2d_warp_and_uia_provider() {
         assert_eq!(tog_var.Anonymous.Anonymous.Anonymous.lVal, ToggleState_On.0);
         let _ = VariantClear(&mut tog_var);
     }
+}
+
+#[test]
+fn com_vtables_null_guards_enum_canonical_and_panic_catch() {
+    let data_obj = create_hdrop_data_object(&[Path::new("C:\\Downloads\\ubuntu-26.04.iso")])
+        .expect("CF_HDROP IDataObject");
+
+    unsafe {
+        // QueryInterface with null IID must return E_POINTER and zero non-null out pointer
+        let mut qi_out: *mut c_void = std::ptr::dangling_mut();
+        let hr_null_iid = (data_obj.vtable().base__.QueryInterface)(
+            data_obj.as_raw(),
+            std::ptr::null(),
+            &mut qi_out,
+        );
+        assert_eq!(hr_null_iid, E_POINTER);
+        assert!(qi_out.is_null());
+
+        let hr_null_out = (data_obj.vtable().base__.QueryInterface)(
+            data_obj.as_raw(),
+            &windows::Win32::System::Com::IDataObject::IID,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr_null_out, E_POINTER);
+
+        let mut unk_out: *mut c_void = std::ptr::null_mut();
+        let hr_unk = (data_obj.vtable().base__.QueryInterface)(
+            data_obj.as_raw(),
+            &IUnknown::IID,
+            &mut unk_out,
+        );
+        assert_eq!(hr_unk, S_OK);
+        assert!(!unk_out.is_null());
+        drop(IUnknown::from_raw(unk_out));
+
+        // GetCanonicalFormatEtc: null pformatetcout -> E_POINTER; non-null copies input & clears ptd
+        let mut fake_ptd = DVTARGETDEVICE::default();
+        let fmt_in = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: &mut fake_ptd,
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let hr_canon_null = (data_obj.vtable().GetCanonicalFormatEtc)(
+            data_obj.as_raw(),
+            &fmt_in,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr_canon_null, E_POINTER);
+
+        let mut fmt_out: FORMATETC = std::mem::zeroed();
+        let hr_canon =
+            (data_obj.vtable().GetCanonicalFormatEtc)(data_obj.as_raw(), &fmt_in, &mut fmt_out);
+        assert_eq!(hr_canon, DATA_S_SAMEFORMATETC);
+        assert_eq!(fmt_out.cfFormat, CF_HDROP.0);
+        assert_eq!(fmt_out.dwAspect, DVASPECT_CONTENT.0);
+        assert!(fmt_out.ptd.is_null());
+
+        // Null out-params on EnumFormatEtc / GetData -> E_POINTER
+        assert_eq!(
+            (data_obj.vtable().EnumFormatEtc)(
+                data_obj.as_raw(),
+                DATADIR_GET.0 as u32,
+                std::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+        assert_eq!(
+            (data_obj.vtable().GetData)(data_obj.as_raw(), &fmt_in, std::ptr::null_mut()),
+            E_POINTER
+        );
+
+        // IEnumFORMATETC::Next strict COM semantics
+        let enum_fmt = data_obj
+            .EnumFormatEtc(DATADIR_GET.0 as u32)
+            .expect("EnumFormatEtc");
+        let mut yielded: FORMATETC = std::mem::zeroed();
+        let mut fetched = 99u32;
+
+        // celt == 0 zeroes *pceltfetched and returns S_OK without consuming the element
+        let hr_zero = (enum_fmt.vtable().Next)(enum_fmt.as_raw(), 0, &mut yielded, &mut fetched);
+        assert_eq!(hr_zero, S_OK);
+        assert_eq!(fetched, 0);
+
+        // null rgelt -> E_POINTER
+        let hr_null_rgelt =
+            (enum_fmt.vtable().Next)(enum_fmt.as_raw(), 1, std::ptr::null_mut(), &mut fetched);
+        assert_eq!(hr_null_rgelt, E_POINTER);
+
+        // celt > 1 with null pceltfetched -> E_INVALIDARG
+        let hr_invalid =
+            (enum_fmt.vtable().Next)(enum_fmt.as_raw(), 2, &mut yielded, std::ptr::null_mut());
+        assert_eq!(hr_invalid, E_INVALIDARG);
+
+        // Valid single-item fetch still succeeds after celt == 0 / invalid calls
+        let hr_one = (enum_fmt.vtable().Next)(enum_fmt.as_raw(), 1, &mut yielded, &mut fetched);
+        assert_eq!(hr_one, S_OK);
+        assert_eq!(fetched, 1);
+        assert_eq!(yielded.cfFormat, CF_HDROP.0);
+
+        let hr_eof = (enum_fmt.vtable().Next)(enum_fmt.as_raw(), 1, &mut yielded, &mut fetched);
+        assert_eq!(hr_eof, S_FALSE);
+        assert_eq!(fetched, 0);
+
+        // GridDropTarget::Drop catches panics inside callback instead of aborting across FFI
+        let panicking_drop: IDropTarget = GridDropTarget::new(Arc::new(|_targets| {
+            panic!("simulated panic in drop callback");
+        }))
+        .into();
+
+        let mut drop_effect = DROPEFFECT_COPY;
+        let hr_panic = (panicking_drop.vtable().Drop)(
+            panicking_drop.as_raw(),
+            data_obj.as_raw(),
+            MODIFIERKEYS_FLAGS(0),
+            POINTL { x: 16, y: 16 },
+            &mut drop_effect,
+        );
+        assert_eq!(hr_panic, E_FAIL);
+        assert_eq!(drop_effect, DROPEFFECT_NONE);
+
+        // Null pdweffect on Drop -> E_POINTER
+        let hr_drop_null = (panicking_drop.vtable().Drop)(
+            panicking_drop.as_raw(),
+            data_obj.as_raw(),
+            MODIFIERKEYS_FLAGS(0),
+            POINTL { x: 16, y: 16 },
+            std::ptr::null_mut(),
+        );
+        assert_eq!(hr_drop_null, E_POINTER);
+
+        // Normal Drop callback still works cleanly
+        let received: Arc<Mutex<Vec<DroppedTarget>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_clone = Arc::clone(&received);
+        let ok_drop: IDropTarget = GridDropTarget::new(Arc::new(move |targets| {
+            *recv_clone.lock().expect("lock") = targets;
+        }))
+        .into();
+        let mut ok_effect = DROPEFFECT(0);
+        let hr_ok = (ok_drop.vtable().Drop)(
+            ok_drop.as_raw(),
+            data_obj.as_raw(),
+            MODIFIERKEYS_FLAGS(0),
+            POINTL { x: 16, y: 16 },
+            &mut ok_effect,
+        );
+        assert_eq!(hr_ok, S_OK);
+        assert_eq!(ok_effect, DROPEFFECT_COPY);
+        assert_eq!(received.lock().expect("lock").len(), 1);
+    }
+}
+
+#[test]
+fn virtual_grid_clamps_scroll_when_rows_shrink_and_become_empty() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let viewport = RectF::new(0.0, 0.0, 1280.0, 720.0);
+    let rows_100k: Vec<DownloadRowView> = (0..100_000).map(make_row).collect();
+    let rows_5: Vec<DownloadRowView> = (0..5).map(make_row).collect();
+
+    let mut grid = VirtualGrid::new();
+    grid.sync_rows(&rows_100k);
+    grid.set_scroll_offset_y(10_000.0 * grid.row_height(), rows_100k.len(), viewport);
+    assert!(grid.scroll_offset_y() > 300_000.0);
+
+    // Filtering 100k rows down to 5 must clamp scroll_offset_y cleanly
+    grid.sync_rows(&rows_5);
+    assert_eq!(grid.scroll_offset_y(), 0.0);
+
+    let mut draw_list = DrawList::new();
+    grid.build_draw_list(&rows_5, viewport, &palette, &mut draw_list);
+    assert_eq!(grid.last_rendered_range(), 0..5);
+    assert!(draw_list.contains_text(&rows_5[0].file_name));
+    assert!(draw_list.contains_text(&rows_5[4].file_name));
+
+    // Hit-testing row 0 in viewport must succeed even if scroll had grown past 5 rows earlier
+    assert_eq!(
+        grid.hit_test(
+            120.0,
+            viewport.y + grid.header_height() + 10.0,
+            viewport,
+            rows_5.len(),
+        ),
+        Some(GridHitTarget::Row(0))
+    );
+
+    // Even if scroll was artificially large from a tiny viewport, expanding viewport clamps cleanly
+    let tiny_viewport = RectF::new(0.0, 0.0, 1280.0, grid.header_height() + 40.0);
+    grid.set_scroll_offset_y(100.0, rows_5.len(), tiny_viewport);
+    assert!(grid.scroll_offset_y() > 0.0);
+    // hit_test on large viewport uses clamped scroll even before build_draw_list
+    assert_eq!(
+        grid.hit_test(
+            120.0,
+            viewport.y + grid.header_height() + 10.0,
+            viewport,
+            rows_5.len(),
+        ),
+        Some(GridHitTarget::Row(0))
+    );
+    draw_list.clear();
+    grid.build_draw_list(&rows_5, viewport, &palette, &mut draw_list);
+    assert_eq!(grid.scroll_offset_y(), 0.0);
+    assert_eq!(grid.last_rendered_range(), 0..5);
+
+    // Shrinking rows to 0 clears selection & resets scroll offset to 0.0
+    grid.select_all(rows_5.len());
+    assert_eq!(grid.selected_count(), 5);
+    grid.sync_rows(&[]);
+    assert_eq!(grid.selected_count(), 0);
+    assert_eq!(grid.scroll_offset_y(), 0.0);
+    draw_list.clear();
+    grid.build_draw_list(&[], viewport, &palette, &mut draw_list);
+    assert_eq!(grid.last_rendered_range(), 0..0);
+    assert_eq!(
+        grid.hit_test(120.0, viewport.y + grid.header_height() + 10.0, viewport, 0),
+        None
+    );
+}
+
+#[test]
+fn tab_strip_preserves_dpi_scale_on_click_and_navigation() {
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 150);
+    assert!((palette.scale_factor() - 1.5).abs() < 1e-4);
+    let bounds = RectF::new(0.0, 0.0, 640.0, 36.0);
+    let mut tabs = TabStrip::new(vec![
+        TabItem::new("status", "Download status"),
+        TabItem::new("peers", "Peers"),
+        TabItem::new("trackers", "Trackers"),
+    ]);
+
+    let mut draw_list = DrawList::new();
+    tabs.build_draw_list(bounds, &palette, &mut draw_list)
+        .expect("tab strip 1.5x build");
+    assert!((tabs.last_scale() - 1.5).abs() < 1e-4);
+    let rects_before = tabs.tab_rects().to_vec();
+
+    // Click center of second tab
+    let second_center = rects_before[1].center();
+    assert_eq!(
+        tabs.click(second_center.x, second_center.y, bounds),
+        Some(1)
+    );
+    assert_eq!(tabs.selected_index(), 1);
+    assert!((tabs.last_scale() - 1.5).abs() < 1e-4);
+    assert_eq!(tabs.tab_rects(), rects_before.as_slice());
+
+    // Keyboard navigation preserves scale too
+    assert!(tabs.handle_key(TabNavKey::Right, bounds));
+    assert_eq!(tabs.selected_index(), 2);
+    assert!((tabs.last_scale() - 1.5).abs() < 1e-4);
+    assert_eq!(tabs.tab_rects(), rects_before.as_slice());
 }

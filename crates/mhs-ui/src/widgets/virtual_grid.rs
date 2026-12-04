@@ -1,6 +1,7 @@
 //! 100k-row O(visible) `VirtualGrid` with 8 v1.2.4 columns, sort/resize/multi-select, and OLE Drag & Drop.
 
 use std::cmp::Ordering;
+use std::ffi::c_void;
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
@@ -14,32 +15,32 @@ use mhs_core::path_safety::is_unc_or_device_path;
 use mhs_core::ssrf::validate_external_uri;
 use taffy::{Dimension, FlexDirection, NodeId, Style};
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
+    DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    DV_E_FORMATETC, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED,
     HGLOBAL, POINT, POINTL, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
-    IDataObject_Vtbl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumFORMATETC_Vtbl, IEnumSTATDATA,
-    STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IDataObject, IDataObject_Vtbl, IEnumFORMATETC,
+    IEnumFORMATETC_Vtbl, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
     CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
-    DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl, IDropSource_Vtbl, IDropTarget,
-    IDropTarget_Impl, IDropTarget_Vtbl, ReleaseStgMedium,
+    DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Vtbl, IDropTarget, IDropTarget_Vtbl,
+    ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::DROPFILES;
-use windows::core::{Error as WinError, HRESULT, Ref, Result as WinResult};
+use windows::core::{BOOL, HRESULT, Interface};
 
 use super::layout::TaffyLayoutEngine;
 use super::sparkline::{SpeedUnit, write_formatted_speed};
 use super::uia::{UiaControlType, UiaNodeInfo};
 use super::{
-    DrawList, PointF, RectF, SingleComBox, SingleComImpl, TextDrawStyle, ThemeColor,
-    into_com_interface,
+    DrawList, PointF, RectF, SingleComImpl, TextDrawStyle, ThemeColor, com_catch_hr, deref_com_box,
+    into_com_interface, iunknown_vtable,
 };
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
@@ -160,6 +161,7 @@ pub struct VirtualGrid {
     body_rect: RectF,
     layout_dirty: bool,
     last_viewport: Option<(RectF, u32)>,
+    last_viewport_height: f32,
 }
 
 impl Default for VirtualGrid {
@@ -264,6 +266,7 @@ impl VirtualGrid {
             body_rect: RectF::default(),
             layout_dirty: true,
             last_viewport: None,
+            last_viewport_height: 0.0,
         }
     }
 
@@ -345,8 +348,8 @@ impl VirtualGrid {
         self.set_column_width(idx, next)
     }
 
-    /// Rebuilds the reusable `sort_order` index array and resizes selection bitvec ONLY when rows
-    /// or sort order change — never called on scroll/paint frames.
+    /// Rebuilds the reusable `sort_order` index array, resizes selection bitvec, and clamps
+    /// `scroll_offset_y` ONLY when rows or sort order change — never called on scroll/paint frames.
     pub fn sync_rows(&mut self, rows: &[DownloadRowView]) {
         self.sort_order.clear();
         self.sort_order.extend(0..rows.len());
@@ -362,6 +365,19 @@ impl VirtualGrid {
             self.selected_count = 0;
             self.anchor_visual_row = None;
             self.focused_visual_row = None;
+        }
+        if self.hovered_visual_row.is_some_and(|r| r >= rows.len()) {
+            self.hovered_visual_row = None;
+        }
+        if rows.is_empty() || !self.scroll_offset_y.is_finite() {
+            self.scroll_offset_y = 0.0;
+        } else if self.last_viewport_height > 0.0 {
+            let body_h = (self.last_viewport_height - self.header_height).max(0.0);
+            let max_scroll = ((rows.len() as f32) * self.row_height - body_h).max(0.0);
+            self.scroll_offset_y = self.scroll_offset_y.clamp(0.0, max_scroll);
+        } else {
+            let max_content = (rows.len() as f32) * self.row_height;
+            self.scroll_offset_y = self.scroll_offset_y.clamp(0.0, max_content);
         }
     }
 
@@ -397,6 +413,7 @@ impl VirtualGrid {
 
     #[inline]
     pub fn set_scroll_offset_y(&mut self, y: f32, total_rows: usize, viewport: RectF) {
+        self.last_viewport_height = viewport.height;
         let safe = if y.is_finite() { y } else { 0.0 };
         self.scroll_offset_y = safe.clamp(0.0, self.max_scroll_y(total_rows, viewport));
     }
@@ -413,7 +430,13 @@ impl VirtualGrid {
             return 0..0;
         }
         let body_h = (viewport.height - self.header_height).max(0.0);
-        let first = (self.scroll_offset_y / self.row_height).floor().max(0.0) as usize;
+        let max_scroll = self.max_scroll_y(total_rows, viewport);
+        let clamped_scroll = if self.scroll_offset_y.is_finite() {
+            self.scroll_offset_y.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let first = (clamped_scroll / self.row_height).floor().max(0.0) as usize;
         let first = first.min(total_rows.saturating_sub(1));
         let vis_count = (body_h / self.row_height).ceil().max(1.0) as usize;
         let end = (first + vis_count + OVERSCAN_ROWS).min(total_rows);
@@ -593,7 +616,16 @@ impl VirtualGrid {
             return None;
         }
 
-        let rel_y = (y - (viewport.y + self.header_height)) + self.scroll_offset_y;
+        if total_rows == 0 || self.row_height <= 0.0 {
+            return None;
+        }
+        let clamped_scroll = if self.scroll_offset_y.is_finite() {
+            self.scroll_offset_y
+                .clamp(0.0, self.max_scroll_y(total_rows, viewport))
+        } else {
+            0.0
+        };
+        let rel_y = (y - (viewport.y + self.header_height)) + clamped_scroll;
         if rel_y < 0.0 {
             return None;
         }
@@ -769,6 +801,7 @@ impl VirtualGrid {
             return;
         }
 
+        self.set_scroll_offset_y(self.scroll_offset_y, rows.len(), viewport);
         let range = self.visible_range(rows.len(), viewport);
         self.last_rendered_range = range.clone();
 
@@ -1477,62 +1510,123 @@ struct SingleFormatEnum {
     yielded: std::sync::atomic::AtomicBool,
 }
 
-impl SingleComImpl<IEnumFORMATETC> for SingleFormatEnum {
-    const VTABLE: &'static IEnumFORMATETC_Vtbl =
-        &IEnumFORMATETC_Vtbl::new::<SingleComBox<IEnumFORMATETC, Self>, 0>();
+unsafe extern "system" fn enum_fmt_next(
+    this: *mut c_void,
+    celt: u32,
+    rgelt: *mut FORMATETC,
+    pceltfetched: *mut u32,
+) -> HRESULT {
+    if !pceltfetched.is_null() {
+        unsafe {
+            *pceltfetched = 0;
+        }
+    }
+    if rgelt.is_null() {
+        return E_POINTER;
+    }
+    if celt > 1 && pceltfetched.is_null() {
+        return E_INVALIDARG;
+    }
+    if celt == 0 {
+        return S_OK;
+    }
+    let Some(box_ref) = (unsafe { deref_com_box::<IEnumFORMATETC, SingleFormatEnum>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            let already = box_ref
+                .inner
+                .yielded
+                .swap(true, std::sync::atomic::Ordering::AcqRel);
+            if already {
+                return S_FALSE;
+            }
+            unsafe {
+                std::ptr::write(rgelt, box_ref.inner.format);
+                if !pceltfetched.is_null() {
+                    *pceltfetched = 1;
+                }
+            }
+            if celt == 1 { S_OK } else { S_FALSE }
+        },
+        E_UNEXPECTED,
+    )
 }
 
-impl IEnumFORMATETC_Impl for SingleComBox<IEnumFORMATETC, SingleFormatEnum> {
-    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
-        if celt == 0 || rgelt.is_null() {
-            return S_FALSE;
-        }
-        let already = self
-            .inner
-            .yielded
-            .swap(true, std::sync::atomic::Ordering::AcqRel);
-        if already {
-            if !pceltfetched.is_null() {
-                unsafe { *pceltfetched = 0 };
-            }
-            return S_FALSE;
-        }
-        unsafe {
-            *rgelt = self.inner.format;
-            if !pceltfetched.is_null() {
-                *pceltfetched = 1;
-            }
-        }
-        if celt == 1 { S_OK } else { S_FALSE }
-    }
-
-    fn Skip(&self, celt: u32) -> WinResult<()> {
-        if celt > 0 {
-            self.inner
-                .yielded
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(())
-    }
-
-    fn Reset(&self) -> WinResult<()> {
-        self.inner
-            .yielded
-            .store(false, std::sync::atomic::Ordering::Release);
-        Ok(())
-    }
-
-    fn Clone(&self) -> WinResult<IEnumFORMATETC> {
-        let copy = SingleFormatEnum {
-            format: self.inner.format,
-            yielded: std::sync::atomic::AtomicBool::new(
-                self.inner
+unsafe extern "system" fn enum_fmt_skip(this: *mut c_void, celt: u32) -> HRESULT {
+    let Some(box_ref) = (unsafe { deref_com_box::<IEnumFORMATETC, SingleFormatEnum>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            if celt > 0 {
+                box_ref
+                    .inner
                     .yielded
-                    .load(std::sync::atomic::Ordering::Acquire),
-            ),
-        };
-        Ok(into_com_interface(copy))
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            S_OK
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn enum_fmt_reset(this: *mut c_void) -> HRESULT {
+    let Some(box_ref) = (unsafe { deref_com_box::<IEnumFORMATETC, SingleFormatEnum>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            box_ref
+                .inner
+                .yielded
+                .store(false, std::sync::atomic::Ordering::Release);
+            S_OK
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn enum_fmt_clone(this: *mut c_void, ppenum: *mut *mut c_void) -> HRESULT {
+    if ppenum.is_null() {
+        return E_POINTER;
     }
+    unsafe {
+        *ppenum = std::ptr::null_mut();
+    }
+    let Some(box_ref) = (unsafe { deref_com_box::<IEnumFORMATETC, SingleFormatEnum>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            let copy = SingleFormatEnum {
+                format: box_ref.inner.format,
+                yielded: std::sync::atomic::AtomicBool::new(
+                    box_ref
+                        .inner
+                        .yielded
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ),
+            };
+            let iface: IEnumFORMATETC = into_com_interface(copy);
+            unsafe {
+                *ppenum = iface.into_raw();
+            }
+            S_OK
+        },
+        E_UNEXPECTED,
+    )
+}
+
+impl SingleComImpl<IEnumFORMATETC> for SingleFormatEnum {
+    const VTABLE: &'static IEnumFORMATETC_Vtbl = &IEnumFORMATETC_Vtbl {
+        base__: iunknown_vtable::<IEnumFORMATETC, Self>(),
+        Next: enum_fmt_next,
+        Skip: enum_fmt_skip,
+        Reset: enum_fmt_reset,
+        Clone: enum_fmt_clone,
+    };
 }
 
 struct HdropDataObject {
@@ -1561,122 +1655,252 @@ impl HdropDataObject {
     }
 }
 
-impl SingleComImpl<IDataObject> for HdropDataObject {
-    const VTABLE: &'static IDataObject_Vtbl =
-        &IDataObject_Vtbl::new::<SingleComBox<IDataObject, Self>, 0>();
+unsafe extern "system" fn data_obj_get_data(
+    this: *mut c_void,
+    pformatetcin: *const FORMATETC,
+    pmedium: *mut STGMEDIUM,
+) -> HRESULT {
+    if pmedium.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        std::ptr::write(pmedium, std::mem::zeroed());
+    }
+    let Some(box_ref) = (unsafe { deref_com_box::<IDataObject, HdropDataObject>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            if !HdropDataObject::matches(pformatetcin) {
+                return DV_E_FORMATETC;
+            }
+            match alloc_hglobal_bytes(&box_ref.inner.payload) {
+                Ok(hglobal) => {
+                    unsafe {
+                        std::ptr::write(
+                            pmedium,
+                            STGMEDIUM {
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                                u: STGMEDIUM_0 { hGlobal: hglobal },
+                                pUnkForRelease: ManuallyDrop::new(None),
+                            },
+                        );
+                    }
+                    S_OK
+                }
+                Err(_) => E_OUTOFMEMORY,
+            }
+        },
+        E_UNEXPECTED,
+    )
 }
 
-impl IDataObject_Impl for SingleComBox<IDataObject, HdropDataObject> {
-    fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
-        if !HdropDataObject::matches(pformatetcin) {
-            return Err(WinError::from(DV_E_FORMATETC));
-        }
-        let hglobal = alloc_hglobal_bytes(&self.inner.payload)
-            .map_err(|_| WinError::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
-        Ok(STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: hglobal },
-            pUnkForRelease: ManuallyDrop::new(None),
-        })
+unsafe extern "system" fn data_obj_get_data_here(
+    this: *mut c_void,
+    _pformatetc: *const FORMATETC,
+    pmedium: *mut STGMEDIUM,
+) -> HRESULT {
+    if pmedium.is_null() || this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(|| E_NOTIMPL, E_UNEXPECTED)
+}
 
-    fn GetDataHere(
-        &self,
-        _pformatetc: *const FORMATETC,
-        _pmedium: *mut STGMEDIUM,
-    ) -> WinResult<()> {
-        Err(WinError::from(E_NOTIMPL))
+unsafe extern "system" fn data_obj_query_get_data(
+    this: *mut c_void,
+    pformatetc: *const FORMATETC,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(
+        || {
+            if HdropDataObject::matches(pformatetc) {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        },
+        E_UNEXPECTED,
+    )
+}
 
-    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
-        if HdropDataObject::matches(pformatetc) {
+unsafe extern "system" fn data_obj_get_canonical_format_etc(
+    this: *mut c_void,
+    pformatectin: *const FORMATETC,
+    pformatetcout: *mut FORMATETC,
+) -> HRESULT {
+    if pformatetcout.is_null() || this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(
+        || {
+            unsafe {
+                if !pformatectin.is_null() {
+                    std::ptr::write(pformatetcout, *pformatectin);
+                } else {
+                    std::ptr::write(pformatetcout, std::mem::zeroed());
+                }
+                (*pformatetcout).ptd = std::ptr::null_mut();
+            }
+            DATA_S_SAMEFORMATETC
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn data_obj_set_data(
+    this: *mut c_void,
+    _pformatetc: *const FORMATETC,
+    _pmedium: *const STGMEDIUM,
+    _frelease: BOOL,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(|| E_NOTIMPL, E_UNEXPECTED)
+}
+
+unsafe extern "system" fn data_obj_enum_format_etc(
+    this: *mut c_void,
+    dwdirection: u32,
+    ppenumformatetc: *mut *mut c_void,
+) -> HRESULT {
+    if ppenumformatetc.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *ppenumformatetc = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(
+        || {
+            if dwdirection != DATADIR_GET.0 as u32 {
+                return E_NOTIMPL;
+            }
+            let enumerator: IEnumFORMATETC = into_com_interface(SingleFormatEnum {
+                format: HdropDataObject::expected_format(),
+                yielded: std::sync::atomic::AtomicBool::new(false),
+            });
+            unsafe {
+                *ppenumformatetc = enumerator.into_raw();
+            }
             S_OK
-        } else {
-            DV_E_FORMATETC
+        },
+        E_UNEXPECTED,
+    )
+}
+
+unsafe extern "system" fn data_obj_dadvise(
+    this: *mut c_void,
+    _pformatetc: *const FORMATETC,
+    _advf: u32,
+    _padvsink: *mut c_void,
+    pdwconnection: *mut u32,
+) -> HRESULT {
+    if !pdwconnection.is_null() {
+        unsafe {
+            *pdwconnection = 0;
         }
     }
-
-    fn GetCanonicalFormatEtc(
-        &self,
-        _pformatectin: *const FORMATETC,
-        pformatetcout: *mut FORMATETC,
-    ) -> HRESULT {
-        if !pformatetcout.is_null() {
-            unsafe { (*pformatetcout).ptd = std::ptr::null_mut() };
-        }
-        windows::Win32::Foundation::DATA_S_SAMEFORMATETC
+    if pdwconnection.is_null() || this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(|| E_NOTIMPL, E_UNEXPECTED)
+}
 
-    fn SetData(
-        &self,
-        _pformatetc: *const FORMATETC,
-        _pmedium: *const STGMEDIUM,
-        _frelease: windows::core::BOOL,
-    ) -> WinResult<()> {
-        Err(WinError::from(E_NOTIMPL))
+unsafe extern "system" fn data_obj_dunadvise(this: *mut c_void, _dwconnection: u32) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(|| E_NOTIMPL, E_UNEXPECTED)
+}
 
-    fn EnumFormatEtc(&self, dwdirection: u32) -> WinResult<IEnumFORMATETC> {
-        if dwdirection != DATADIR_GET.0 as u32 {
-            return Err(WinError::from(E_NOTIMPL));
-        }
-        let enumerator = SingleFormatEnum {
-            format: HdropDataObject::expected_format(),
-            yielded: std::sync::atomic::AtomicBool::new(false),
-        };
-        Ok(into_com_interface(enumerator))
+unsafe extern "system" fn data_obj_enum_dadvise(
+    this: *mut c_void,
+    ppenumadvise: *mut *mut c_void,
+) -> HRESULT {
+    if ppenumadvise.is_null() {
+        return E_POINTER;
     }
+    unsafe {
+        *ppenumadvise = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(|| E_NOTIMPL, E_UNEXPECTED)
+}
 
-    fn DAdvise(
-        &self,
-        _pformatetc: *const FORMATETC,
-        _advf: u32,
-        _padvsink: Ref<'_, IAdviseSink>,
-    ) -> WinResult<u32> {
-        Err(WinError::from(E_NOTIMPL))
-    }
+impl SingleComImpl<IDataObject> for HdropDataObject {
+    const VTABLE: &'static IDataObject_Vtbl = &IDataObject_Vtbl {
+        base__: iunknown_vtable::<IDataObject, Self>(),
+        GetData: data_obj_get_data,
+        GetDataHere: data_obj_get_data_here,
+        QueryGetData: data_obj_query_get_data,
+        GetCanonicalFormatEtc: data_obj_get_canonical_format_etc,
+        SetData: data_obj_set_data,
+        EnumFormatEtc: data_obj_enum_format_etc,
+        DAdvise: data_obj_dadvise,
+        DUnadvise: data_obj_dunadvise,
+        EnumDAdvise: data_obj_enum_dadvise,
+    };
+}
 
-    fn DUnadvise(&self, _dwconnection: u32) -> WinResult<()> {
-        Err(WinError::from(E_NOTIMPL))
-    }
-
-    fn EnumDAdvise(&self) -> WinResult<IEnumSTATDATA> {
-        Err(WinError::from(E_NOTIMPL))
-    }
+/// Constructs a COM `IDataObject` carrying a validated `CF_HDROP` payload for `paths`.
+pub fn create_hdrop_data_object(paths: &[&Path]) -> MhsResult<IDataObject> {
+    let payload = build_cf_hdrop_payload(paths)?;
+    Ok(into_com_interface(HdropDataObject { payload }))
 }
 
 struct GridDropSource;
 
-impl SingleComImpl<IDropSource> for GridDropSource {
-    const VTABLE: &'static IDropSource_Vtbl =
-        &IDropSource_Vtbl::new::<SingleComBox<IDropSource, Self>, 0>();
+unsafe extern "system" fn drop_source_query_continue_drag(
+    this: *mut c_void,
+    fescapepressed: BOOL,
+    grfkeystate: MODIFIERKEYS_FLAGS,
+) -> HRESULT {
+    if this.is_null() {
+        return DRAGDROP_S_CANCEL;
+    }
+    com_catch_hr(
+        || {
+            const MK_LBUTTON_FLAG: u32 = 0x0001;
+            if fescapepressed.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if (grfkeystate.0 & MK_LBUTTON_FLAG) == 0 {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        },
+        DRAGDROP_S_CANCEL,
+    )
 }
 
-impl IDropSource_Impl for SingleComBox<IDropSource, GridDropSource> {
-    fn QueryContinueDrag(
-        &self,
-        fescapepressed: windows::core::BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
-    ) -> HRESULT {
-        const MK_LBUTTON_FLAG: u32 = 0x0001;
-        if fescapepressed.as_bool() {
-            DRAGDROP_S_CANCEL
-        } else if (grfkeystate.0 & MK_LBUTTON_FLAG) == 0 {
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
-        }
+unsafe extern "system" fn drop_source_give_feedback(
+    this: *mut c_void,
+    _dweffect: DROPEFFECT,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(|| DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL)
+}
 
-    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
-        DRAGDROP_S_USEDEFAULTCURSORS
-    }
+impl SingleComImpl<IDropSource> for GridDropSource {
+    const VTABLE: &'static IDropSource_Vtbl = &IDropSource_Vtbl {
+        base__: iunknown_vtable::<IDropSource, Self>(),
+        QueryContinueDrag: drop_source_query_continue_drag,
+        GiveFeedback: drop_source_give_feedback,
+    };
 }
 
 /// Starts a synchronous Win32 OLE `DoDragDrop` `CF_HDROP` drag-out session for completed local files.
 pub fn start_file_drag_out(paths: &[&Path]) -> MhsResult<DragDropOutcome> {
-    let payload = build_cf_hdrop_payload(paths)?;
-    let data_obj: IDataObject = into_com_interface(HdropDataObject { payload });
+    let data_obj = create_hdrop_data_object(paths)?;
     let drop_source: IDropSource = into_com_interface(GridDropSource);
     let mut out_effect = DROPEFFECT_NONE;
 
@@ -1732,24 +1956,34 @@ impl From<GridDropTarget> for IDropTarget {
     }
 }
 
-impl SingleComImpl<IDropTarget> for GridDropTarget {
-    const VTABLE: &'static IDropTarget_Vtbl =
-        &IDropTarget_Vtbl::new::<SingleComBox<IDropTarget, Self>, 0>();
+unsafe fn extract_targets_from_raw_data_obj(pdataobj: *mut c_void) -> Vec<DroppedTarget> {
+    if pdataobj.is_null() {
+        return Vec::new();
+    }
+    // Borrow COM pointer without altering its reference count.
+    let borrowed = ManuallyDrop::new(unsafe { IDataObject::from_raw(pdataobj) });
+    unsafe { extract_dropped_targets(&borrowed) }.unwrap_or_default()
 }
 
-impl IDropTarget_Impl for SingleComBox<IDropTarget, GridDropTarget> {
-    fn DragEnter(
-        &self,
-        pdataobj: Ref<'_, IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
-        pdweffect: *mut DROPEFFECT,
-    ) -> WinResult<()> {
-        let valid = pdataobj
-            .as_ref()
-            .and_then(|obj| unsafe { extract_dropped_targets(obj) }.ok())
-            .is_some_and(|v| !v.is_empty());
-        if !pdweffect.is_null() {
+unsafe extern "system" fn drop_target_drag_enter(
+    this: *mut c_void,
+    pdataobj: *mut c_void,
+    _grfkeystate: MODIFIERKEYS_FLAGS,
+    _pt: POINTL,
+    pdweffect: *mut DROPEFFECT,
+) -> HRESULT {
+    if pdweffect.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pdweffect = DROPEFFECT_NONE;
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(
+        || {
+            let valid = !unsafe { extract_targets_from_raw_data_obj(pdataobj) }.is_empty();
             unsafe {
                 *pdweffect = if valid {
                     DROPEFFECT_COPY
@@ -1757,51 +1991,82 @@ impl IDropTarget_Impl for SingleComBox<IDropTarget, GridDropTarget> {
                     DROPEFFECT_NONE
                 };
             }
-        }
-        Ok(())
-    }
+            S_OK
+        },
+        E_FAIL,
+    )
+}
 
-    fn DragOver(
-        &self,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
-        pdweffect: *mut DROPEFFECT,
-    ) -> WinResult<()> {
-        if !pdweffect.is_null() {
+unsafe extern "system" fn drop_target_drag_over(
+    this: *mut c_void,
+    _grfkeystate: MODIFIERKEYS_FLAGS,
+    _pt: POINTL,
+    pdweffect: *mut DROPEFFECT,
+) -> HRESULT {
+    if pdweffect.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pdweffect = DROPEFFECT_NONE;
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hr(
+        || {
             unsafe {
                 *pdweffect = DROPEFFECT_COPY;
             }
-        }
-        Ok(())
-    }
+            S_OK
+        },
+        E_FAIL,
+    )
+}
 
-    fn DragLeave(&self) -> WinResult<()> {
-        Ok(())
+unsafe extern "system" fn drop_target_drag_leave(this: *mut c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
     }
+    com_catch_hr(|| S_OK, E_FAIL)
+}
 
-    fn Drop(
-        &self,
-        pdataobj: Ref<'_, IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
-        _pt: &POINTL,
-        pdweffect: *mut DROPEFFECT,
-    ) -> WinResult<()> {
-        let targets = pdataobj
-            .as_ref()
-            .and_then(|obj| unsafe { extract_dropped_targets(obj) }.ok())
-            .unwrap_or_default();
-        if !pdweffect.is_null() {
-            unsafe {
-                *pdweffect = if targets.is_empty() {
-                    DROPEFFECT_NONE
-                } else {
-                    DROPEFFECT_COPY
-                };
+unsafe extern "system" fn drop_target_drop(
+    this: *mut c_void,
+    pdataobj: *mut c_void,
+    _grfkeystate: MODIFIERKEYS_FLAGS,
+    _pt: POINTL,
+    pdweffect: *mut DROPEFFECT,
+) -> HRESULT {
+    if pdweffect.is_null() {
+        return E_POINTER;
+    }
+    unsafe {
+        *pdweffect = DROPEFFECT_NONE;
+    }
+    let Some(box_ref) = (unsafe { deref_com_box::<IDropTarget, GridDropTarget>(this) }) else {
+        return E_POINTER;
+    };
+    com_catch_hr(
+        || {
+            let targets = unsafe { extract_targets_from_raw_data_obj(pdataobj) };
+            if !targets.is_empty() {
+                (box_ref.inner.on_drop)(targets);
+                unsafe {
+                    *pdweffect = DROPEFFECT_COPY;
+                }
             }
-        }
-        if !targets.is_empty() {
-            (self.inner.on_drop)(targets);
-        }
-        Ok(())
-    }
+            S_OK
+        },
+        E_FAIL,
+    )
+}
+
+impl SingleComImpl<IDropTarget> for GridDropTarget {
+    const VTABLE: &'static IDropTarget_Vtbl = &IDropTarget_Vtbl {
+        base__: iunknown_vtable::<IDropTarget, Self>(),
+        DragEnter: drop_target_drag_enter,
+        DragOver: drop_target_drag_over,
+        DragLeave: drop_target_drag_leave,
+        Drop: drop_target_drop,
+    };
 }

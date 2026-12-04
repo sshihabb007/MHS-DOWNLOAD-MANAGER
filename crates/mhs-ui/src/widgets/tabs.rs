@@ -65,6 +65,7 @@ pub struct TabStrip {
     viewport_rect: RectF,
     hitboxes: Vec<Hitbox<TabHit>>,
     last_layout_bounds: Option<(RectF, u32)>,
+    last_scale: f32,
 }
 
 impl TabStrip {
@@ -83,6 +84,7 @@ impl TabStrip {
             viewport_rect: RectF::default(),
             hitboxes: Vec::new(),
             last_layout_bounds: None,
+            last_scale: 1.0,
         }
     }
 
@@ -111,13 +113,24 @@ impl TabStrip {
         self.overflowing
     }
 
+    #[inline]
+    pub fn last_scale(&self) -> f32 {
+        self.last_scale
+    }
+
     pub fn set_hovered_index(&mut self, index: Option<usize>) {
         self.hovered_index = index.filter(|&i| i < self.tabs.len());
     }
 
     /// Computes single-row `taffy` tab rectangles without ever wrapping or reordering tabs.
     pub fn layout(&mut self, bounds: RectF, scale: f32) -> MhsResult<()> {
-        let scale_key = (scale * 1000.0).round() as u32;
+        let safe_scale = if scale.is_finite() && scale > 0.05 {
+            scale
+        } else {
+            1.0
+        };
+        let scale_key = (safe_scale * 1000.0).round() as u32;
+        self.last_scale = safe_scale;
         if self.last_layout_bounds == Some((bounds, scale_key))
             && self.tab_rects.len() == self.tabs.len()
         {
@@ -176,7 +189,7 @@ impl TabStrip {
             natural_root,
             bounds.x,
             bounds.y,
-            scale,
+            safe_scale,
             &mut self.tab_rects,
         )?;
 
@@ -286,7 +299,7 @@ impl TabStrip {
 
     /// Processes a mouse click at `(x, y)`, returning the newly selected tab index if a tab was clicked.
     pub fn click(&mut self, x: f32, y: f32, bounds: RectF) -> Option<usize> {
-        let _ = self.layout(bounds, 1.0);
+        let _ = self.layout(bounds, self.last_scale);
         match hit_test(&self.hitboxes, x, y)? {
             TabHit::ScrollLeft => {
                 self.scroll_offset_x = (self.scroll_offset_x - 80.0).clamp(0.0, self.max_scroll());
@@ -306,7 +319,7 @@ impl TabStrip {
     }
 
     fn ensure_selected_visible(&mut self, bounds: RectF) {
-        let _ = self.layout(bounds, 1.0);
+        let _ = self.layout(bounds, self.last_scale);
         if !self.overflowing {
             self.scroll_offset_x = 0.0;
             return;
