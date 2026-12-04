@@ -168,6 +168,15 @@ pub fn parse_ebml_index(path: &Path) -> MhsResult<ParsedEbmlStream> {
 
 /// Indexes an `A_OPUS` WebM file's `OpusHead` CodecPrivate and frame byte offsets with zero payload RAM.
 pub fn extract_webm_opus_frames(webm_path: &Path) -> MhsResult<WebmOpusIndex> {
+    extract_webm_opus_frames_opt(webm_path)?.ok_or_else(|| {
+        MhsError::MuxerError(format!(
+            "WebM audio track in {} is not Opus",
+            webm_path.display()
+        ))
+    })
+}
+
+pub(crate) fn extract_webm_opus_frames_opt(webm_path: &Path) -> MhsResult<Option<WebmOpusIndex>> {
     ensure_safe_path(webm_path)?;
     let mut file = File::open(webm_path)?;
     let file_len = file.metadata()?.len();
@@ -188,22 +197,19 @@ pub fn extract_webm_opus_frames(webm_path: &Path) -> MhsResult<WebmOpusIndex> {
     })?;
 
     if !audio.codec_id.to_ascii_uppercase().contains("OPUS") {
-        return Err(MhsError::MuxerError(format!(
-            "WebM audio track codec '{}' is not Opus",
-            audio.codec_id
-        )));
+        return Ok(None);
     }
 
     let codec_private = audio.codec_private.unwrap_or_default();
     let sample_rate_hz = audio.sample_rate_hz.unwrap_or(48_000.0);
     let channels = audio.channels.unwrap_or(2);
 
-    Ok(WebmOpusIndex {
+    Ok(Some(WebmOpusIndex {
         codec_private,
         sample_rate_hz,
         channels,
         frames: parsed.frames,
-    })
+    }))
 }
 
 /// Muxes separate WebM video and WebM audio streams into a single interleaved `.webm` with zero payload buffering.

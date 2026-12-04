@@ -2,6 +2,7 @@
 
 pub mod detect;
 pub mod ebml;
+pub mod isobmff;
 
 use std::path::Path;
 
@@ -14,6 +15,11 @@ pub use ebml::{
     MAX_MUXER_SAMPLES_PER_TRACK, MAX_WEBM_INFO_BYTES, MAX_WEBM_TRACKS_BYTES, ParsedEbmlStream,
     STREAM_COPY_BUFFER_BYTES, WebmOpusIndex, extract_webm_opus_frames, mux_webm_video_and_audio,
     mux_webm_video_with_mp4_aac_to_mkv, parse_ebml_index,
+};
+pub use isobmff::{
+    IsoParsedMedia, IsoParsedTrack, IsoSampleRecord, MAX_METADATA_BUFFER_BYTES,
+    MAX_PENDING_MOOF_TOTAL_BYTES, MuxOutcome, MuxStrategy, mux_isobmff_to_faststart_mp4,
+    mux_media_auto, mux_mp4_video_with_webm_opus_to_mp4, parse_isobmff_tracks,
 };
 
 pub(crate) fn map_win32(err: Win32Error) -> MhsError {
