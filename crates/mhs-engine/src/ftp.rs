@@ -44,6 +44,7 @@ pub const MAX_FTP_CONNECTIONS: usize = 8;
 
 const FTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const FTP_QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FTP_REPLY_LINES: usize = 256;
 const MAX_FTP_REPLY_LINE_BYTES: usize = 8 * 1024;
 
@@ -375,27 +376,42 @@ impl FtpDownloader {
             && total_bytes >= MIN_FTP_MULTI_SEGMENT_BYTES
             && desired_conns > 1
         {
-            let pf = self
-                .disk_pool
-                .open_or_create(
-                    part_path.clone(),
-                    Some(total_bytes),
-                    cfg.enable_sparse_files,
-                )
-                .await?;
+            let segments_valid = is_valid_contiguous_ftp_segments(&item.segments, total_bytes)
+                && item.segments.len() == desired_conns;
+            let max_resumed_end = item
+                .segments
+                .iter()
+                .filter(|s| s.downloaded_bytes > 0)
+                .filter_map(|s| {
+                    u64::try_from(s.start_byte)
+                        .ok()
+                        .zip(u64::try_from(s.downloaded_bytes).ok())
+                        .and_then(|(st, dl)| st.checked_add(dl))
+                })
+                .max()
+                .unwrap_or(0);
+            let pre_open_len = std::fs::symlink_metadata(&part_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            let resumable = segments_valid
+                && max_resumed_end > 0
+                && pre_open_len.is_some_and(|len| len >= max_resumed_end);
 
-            let segments_valid = item.segments.len() == desired_conns
-                && item
-                    .segments
-                    .last()
-                    .is_some_and(|s| s.end_byte == (total_bytes as i64).saturating_sub(1))
-                && item.segments.iter().all(|s| {
-                    s.start_byte >= 0
-                        && s.end_byte >= s.start_byte
-                        && s.downloaded_bytes >= 0
-                        && s.start_byte.saturating_add(s.downloaded_bytes) <= s.end_byte + 1
-                });
-            if !segments_valid {
+            let pf = if resumable {
+                let opened = self
+                    .disk_pool
+                    .open_or_create(
+                        part_path.clone(),
+                        Some(total_bytes),
+                        cfg.enable_sparse_files,
+                    )
+                    .await?;
+                if pre_open_len != Some(total_bytes) {
+                    self.disk_pool.set_len(opened.clone(), total_bytes).await?;
+                }
+                opened
+            } else {
                 item.segments.clear();
                 let mut base_span = ((total_bytes / desired_conns as u64) + 4095) & !4095;
                 if base_span == 0
@@ -421,7 +437,14 @@ impl FtpDownloader {
                     });
                     cursor = seg_end + 1;
                 }
-            }
+                let opened = self
+                    .disk_pool
+                    .open_or_create(part_path.clone(), Some(0), cfg.enable_sparse_files)
+                    .await?;
+                self.disk_pool.set_len(opened.clone(), 0).await?;
+                self.disk_pool.set_len(opened.clone(), total_bytes).await?;
+                opened
+            };
 
             item.set_status(
                 DownloadStatus::Downloading,
@@ -694,7 +717,7 @@ impl FtpDownloader {
                     .await?;
             }
             drop(data_stream);
-            let _ = ctrl.finish_retr_reply(&cancel).await;
+            ctrl.finish_retr_reply(&cancel).await?;
             let _ = ctrl.quit().await;
 
             if let Some(expected_total) = total_opt
@@ -840,7 +863,9 @@ impl FtpControlSession {
         let local_ip = tcp.local_addr()?.ip();
 
         let stream = if tls_mode == FtpTlsMode::Implicit {
-            FtpStream::Tls(Box::new(upgrade_to_tls(tcp, &host, custom_ca_cert).await?))
+            FtpStream::Tls(Box::new(
+                upgrade_to_tls(tcp, &host, custom_ca_cert, cancel).await?,
+            ))
         } else {
             FtpStream::Plain(tcp)
         };
@@ -871,7 +896,8 @@ impl FtpControlSession {
                 ))));
             }
             let inner = sess.reader.into_inner().into_plain()?;
-            let tls = upgrade_to_tls(inner, &sess.host, sess.custom_ca_cert.as_ref()).await?;
+            let tls =
+                upgrade_to_tls(inner, &sess.host, sess.custom_ca_cert.as_ref(), cancel).await?;
             sess.reader = BufReader::new(FtpStream::Tls(Box::new(tls)));
         }
 
@@ -993,7 +1019,8 @@ impl FtpControlSession {
             }
             if self.tls_mode != FtpTlsMode::Plain {
                 let tls =
-                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref()).await?;
+                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref(), cancel)
+                        .await?;
                 Ok(FtpStream::Tls(Box::new(tls)))
             } else {
                 Ok(FtpStream::Plain(data_tcp))
@@ -1037,7 +1064,8 @@ impl FtpControlSession {
             }
             if self.tls_mode != FtpTlsMode::Plain {
                 let tls =
-                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref()).await?;
+                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref(), cancel)
+                        .await?;
                 Ok(FtpStream::Tls(Box::new(tls)))
             } else {
                 Ok(FtpStream::Plain(data_tcp))
@@ -1149,8 +1177,11 @@ impl FtpControlSession {
     }
 
     async fn quit(&mut self) -> MhsResult<()> {
-        let _ = self.reader.get_mut().write_all(b"QUIT\r\n").await;
-        let _ = self.reader.get_mut().flush().await;
+        let _ = tokio::time::timeout(FTP_QUIT_TIMEOUT, async {
+            self.reader.get_mut().write_all(b"QUIT\r\n").await?;
+            self.reader.get_mut().flush().await
+        })
+        .await;
         Ok(())
     }
 
@@ -1160,11 +1191,13 @@ impl FtpControlSession {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(MhsError::Cancelled),
-            res = tokio::time::timeout(FTP_IO_TIMEOUT, self.reader.get_mut().write_all(line.as_bytes())) => {
+            res = tokio::time::timeout(FTP_IO_TIMEOUT, async {
+                self.reader.get_mut().write_all(line.as_bytes()).await?;
+                self.reader.get_mut().flush().await
+            }) => {
                 res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP command write timed out")))??
             }
         }
-        let _ = self.reader.get_mut().flush().await;
         self.read_reply(cancel).await
     }
 
@@ -1181,11 +1214,15 @@ impl FtpControlSession {
                     "FTP reply exceeded maximum line count",
                 )));
             }
-            let mut raw_line = String::new();
+            let mut line_buf = Vec::new();
+            let mut limited = (&mut self.reader).take((MAX_FTP_REPLY_LINE_BYTES + 1) as u64);
             let n = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(MhsError::Cancelled),
-                res = tokio::time::timeout(FTP_IO_TIMEOUT, self.reader.read_line(&mut raw_line)) => {
+                res = tokio::time::timeout(
+                    FTP_IO_TIMEOUT,
+                    limited.read_until(b'\n', &mut line_buf),
+                ) => {
                     res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP reply read timed out")))??
                 }
             };
@@ -1195,12 +1232,13 @@ impl FtpControlSession {
                     "FTP server closed control connection",
                 )));
             }
-            if raw_line.len() > MAX_FTP_REPLY_LINE_BYTES {
+            if line_buf.len() > MAX_FTP_REPLY_LINE_BYTES {
                 return Err(MhsError::Io(io::Error::new(
                     ErrorKind::InvalidData,
                     "FTP reply line exceeded 8 KiB cap",
                 )));
             }
+            let raw_line = String::from_utf8_lossy(&line_buf);
             let trimmed = raw_line.trim_end_matches(['\r', '\n']);
             let bytes = trimmed.as_bytes();
 
@@ -1235,6 +1273,11 @@ impl FtpControlSession {
             if bytes.len() >= 4 && bytes[3] == b'-' {
                 expected_code = Some(code_bytes);
                 body.push_str(trimmed[4..].trim());
+            } else if bytes.len() >= 4 && bytes[3] != b' ' {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("malformed FTP reply line: {trimmed:?}"),
+                )));
             } else {
                 let text = if bytes.len() > 4 {
                     trimmed[4..].trim().to_string()
@@ -1247,10 +1290,34 @@ impl FtpControlSession {
     }
 }
 
+fn is_valid_contiguous_ftp_segments(segments: &[SegmentChunk], total_bytes: u64) -> bool {
+    if segments.is_empty() || total_bytes == 0 {
+        return false;
+    }
+    let mut expected_start = 0u64;
+    for seg in segments {
+        let Ok(st) = u64::try_from(seg.start_byte) else {
+            return false;
+        };
+        let Ok(en) = u64::try_from(seg.end_byte) else {
+            return false;
+        };
+        let Ok(dl) = u64::try_from(seg.downloaded_bytes) else {
+            return false;
+        };
+        if st != expected_start || en < st || st.saturating_add(dl) > en.saturating_add(1) {
+            return false;
+        }
+        expected_start = en.saturating_add(1);
+    }
+    expected_start == total_bytes
+}
+
 async fn upgrade_to_tls(
     stream: TcpStream,
     host: &str,
     custom_ca_cert: Option<&native_tls::Certificate>,
+    cancel: &CancellationToken,
 ) -> MhsResult<TlsStream<TcpStream>> {
     let mut builder = native_tls::TlsConnector::builder();
     if let Some(cert) = custom_ca_cert {
@@ -1260,10 +1327,17 @@ async fn upgrade_to_tls(
         .build()
         .map_err(|e| MhsError::Internal(format!("SChannel TLS builder failed: {e}")))?;
     let connector = tokio_native_tls::TlsConnector::from(native);
-    connector
-        .connect(host, stream)
-        .await
-        .map_err(|e| MhsError::Io(io::Error::other(format!("FTPS TLS handshake failed: {e}"))))
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(MhsError::Cancelled),
+        res = tokio::time::timeout(FTP_CONNECT_TIMEOUT, connector.connect(host, stream)) => {
+            match res {
+                Ok(Ok(tls)) => Ok(tls),
+                Ok(Err(e)) => Err(MhsError::Io(io::Error::other(format!("FTPS TLS handshake failed: {e}")))),
+                Err(_) => Err(MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTPS TLS handshake timed out"))),
+            }
+        }
+    }
 }
 
 fn resolve_ftp_credentials(

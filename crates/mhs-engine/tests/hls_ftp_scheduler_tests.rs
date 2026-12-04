@@ -10,7 +10,7 @@ use axum::response::Response;
 use axum::routing::get;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use mhs_core::error::MhsError;
-use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
+use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
 use mhs_core::secret::SecretString;
 use mhs_muxer::detect::{ContainerKind, inspect_media_file};
 use sha2::{Digest, Sha256};
@@ -1581,4 +1581,590 @@ async fn post_processor_drm_checksum_rename_motw_timestamp_mux_zip_and_av() {
         .expect("split volume defers cleanly without error");
     assert!(split_out.deferred_split_archive);
     assert!(split_out.extract_result.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 5. Round 1 Review Regressions: FTP, Overnight Scheduler, AV & PostProcessor
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ftp_round1_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk_pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let ftp = FtpDownloader::new(loopback_policy(AppConfig::default()), disk_pool);
+
+    // 1. Oversized FTP reply (> 8 KiB without '\n') rejected fail-closed without OOM
+    let oversized_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oversized_addr = oversized_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = oversized_listener.accept().await {
+            let chunk = vec![b'A'; 16 * 1024];
+            let _ = s.write_all(&chunk).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    let oversized_err = ftp
+        .probe_url(
+            &format!("ftp://{oversized_addr}/file.bin"),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("oversized FTP reply > 8 KiB must fail closed");
+    assert!(
+        matches!(oversized_err, MhsError::Io(_)),
+        "expected Io(InvalidData), got {oversized_err:?}"
+    );
+
+    // 2. Malformed UTF-8 byte boundary single-line FTP reply ("220é\r\n") rejected cleanly (no panic)
+    let bad_utf8_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_utf8_addr = bad_utf8_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = bad_utf8_listener.accept().await {
+            let _ = s.write_all("220\u{00e9}\r\n".as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    let bad_utf8_err = ftp
+        .probe_url(
+            &format!("ftp://{bad_utf8_addr}/file.bin"),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("malformed FTP single-line reply must be rejected without panic");
+    assert!(
+        matches!(bad_utf8_err, MhsError::Io(_)),
+        "expected Io(InvalidData), got {bad_utf8_err:?}"
+    );
+
+    // 3. Multi-segment FTP resume with deleted/truncated .mhs.part resets cleanly (no zero-fill corruption)
+    let payload_len = 600 * 1024usize;
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..payload_len)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 3)) & 0xFF) as u8)
+            .collect(),
+    );
+    let expected_sha = sha256_hex(&payload);
+    let (addr_resume, _) = start_mock_ftp_server(payload.clone(), false, None).await;
+    let mut resume_item = DownloadItem {
+        url: format!("ftp://{addr_resume}/resume.bin"),
+        file_name: "resume_missing_part.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        total_bytes: payload_len as i64,
+        max_connections: 2,
+        // Deliberately claim half of each segment was already written, while .mhs.part does NOT exist on disk!
+        segments: vec![
+            SegmentChunk {
+                segment_index: 1,
+                start_byte: 0,
+                end_byte: 303_103,
+                downloaded_bytes: 150_000,
+                ..Default::default()
+            },
+            SegmentChunk {
+                segment_index: 2,
+                start_byte: 303_104,
+                end_byte: (payload_len - 1) as i64,
+                downloaded_bytes: 150_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let resume_out = ftp
+        .download_item(&mut resume_item, CancellationToken::new(), None)
+        .await
+        .expect("missing .mhs.part should reset segments and complete cleanly");
+    assert_eq!(
+        std::fs::read(&resume_out.target_path).unwrap(),
+        *payload,
+        "deleted .mhs.part must not produce zero-filled bytes on resume"
+    );
+    assert_eq!(resume_out.sha256_hex, expected_sha);
+
+    // 3b. Truncated .mhs.part smaller than claimed resume bytes also resets cleanly
+    let trunc_part_path = tmp.path().join("resume_trunc.bin.mhs.part");
+    std::fs::write(&trunc_part_path, [0x11u8; 1024]).unwrap();
+    let mut trunc_item = DownloadItem {
+        url: format!("ftp://{addr_resume}/resume.bin"),
+        file_name: "resume_trunc.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        total_bytes: payload_len as i64,
+        max_connections: 2,
+        segments: vec![
+            SegmentChunk {
+                segment_index: 1,
+                start_byte: 0,
+                end_byte: 303_103,
+                downloaded_bytes: 50_000,
+                ..Default::default()
+            },
+            SegmentChunk {
+                segment_index: 2,
+                start_byte: 303_104,
+                end_byte: (payload_len - 1) as i64,
+                downloaded_bytes: 50_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let trunc_out = ftp
+        .download_item(&mut trunc_item, CancellationToken::new(), None)
+        .await
+        .expect("truncated .mhs.part should reset segments and complete cleanly");
+    assert_eq!(
+        std::fs::read(&trunc_out.target_path).unwrap(),
+        *payload,
+        "truncated .mhs.part must not leave stale/zero-filled bytes on resume"
+    );
+
+    // 4. Single-segment unknown-size RETR ending with 426 abort MUST fail closed (never promote truncated file)
+    let abort_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let abort_addr = abort_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((ctrl, _)) = abort_listener.accept().await {
+            let (r, mut w) = ctrl.into_split();
+            let mut reader = BufReader::new(r);
+            let _ = w.write_all(b"220 Mock Abort FTP\r\n").await;
+            let mut line = String::new();
+            let mut dl_opt: Option<TcpListener> = None;
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let cmd = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                match cmd.as_str() {
+                    "USER" => {
+                        let _ = w.write_all(b"331 OK\r\n").await;
+                    }
+                    "PASS" => {
+                        let _ = w.write_all(b"230 OK\r\n").await;
+                    }
+                    "TYPE" => {
+                        let _ = w.write_all(b"200 OK\r\n").await;
+                    }
+                    "SIZE" => {
+                        let _ = w.write_all(b"502 Unknown size\r\n").await;
+                    }
+                    "MDTM" => {
+                        let _ = w.write_all(b"502 No MDTM\r\n").await;
+                    }
+                    "EPSV" => {
+                        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let p = dl.local_addr().unwrap().port();
+                        dl_opt = Some(dl);
+                        let _ = w
+                            .write_all(
+                                format!("229 Extended Passive Mode (|||{p}|)\r\n").as_bytes(),
+                            )
+                            .await;
+                    }
+                    "RETR" => {
+                        let _ = w.write_all(b"150 Opening data\r\n").await;
+                        if let Some(dl) = dl_opt.take()
+                            && let Ok((mut ds, _)) = dl.accept().await
+                        {
+                            let _ = ds.write_all(b"partial truncated body").await;
+                            let _ = ds.shutdown().await;
+                        }
+                        let _ = w
+                            .write_all(b"426 Connection closed; transfer aborted.\r\n")
+                            .await;
+                    }
+                    "QUIT" => {
+                        let _ = w.write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                    _ => {
+                        let _ = w.write_all(b"500 Unknown\r\n").await;
+                    }
+                }
+            }
+        }
+    });
+    let mut abort_item = DownloadItem {
+        url: format!("ftp://{abort_addr}/truncated.bin"),
+        file_name: "truncated.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 1,
+        ..Default::default()
+    };
+    let abort_err = ftp
+        .download_item(&mut abort_item, CancellationToken::new(), None)
+        .await
+        .expect_err("FTP 426 after data close must fail closed");
+    assert!(matches!(abort_err, MhsError::Io(_)));
+    assert!(
+        !tmp.path().join("truncated.bin").exists(),
+        "aborted unknown-size FTP file must not be moved to final target"
+    );
+}
+
+#[test]
+fn scheduler_round1_regressions() {
+    // 1. Overnight schedule (23:00 -> 02:00, Mon..Fri) stops cleanly on Saturday 02:00,
+    //    and unpadded "2:30" matches 02:30.
+    let mut cfg = AppConfig {
+        queues: AppConfig::default_queues(),
+        ..Default::default()
+    };
+    cfg.queues[0].enable_scheduled_start = true;
+    cfg.queues[0].start_time_hhmm = "23:00".into();
+    cfg.queues[0].enable_scheduled_stop = true;
+    cfg.queues[0].stop_time_hhmm = "2:00".into(); // single-digit hour!
+    cfg.queues[0].active_days_csv = "Mon,Tue,Wed,Thu,Fri".into();
+
+    let mut items = vec![DownloadItem {
+        id: "night-1".into(),
+        queue_name: "Main".into(),
+        status_code: DownloadStatus::Queued.code(),
+        ..Default::default()
+    }];
+    let mut sched = QueueScheduler::new();
+
+    // Friday 2026-07-17 23:00 -> starts queue
+    let fri_2300_naive = NaiveDateTime::new(
+        NaiveDate::from_ymd_opt(2026, 7, 17).unwrap(),
+        NaiveTime::from_hms_opt(23, 0, 0).unwrap(),
+    );
+    let fri_2300: DateTime<Local> = Local.from_local_datetime(&fri_2300_naive).unwrap();
+    let t_start = sched.tick_at(&mut cfg, &mut items, fri_2300, fri_2300.with_timezone(&Utc));
+    assert_eq!(t_start.items_to_start, vec!["night-1".to_string()]);
+    assert!(sched.is_queue_running("Main Download Queue"));
+    sched.mark_item_active("night-1", &cfg);
+
+    // Saturday 2026-07-18 02:00 (Sat is NOT in active_days_csv, Fri was yesterday!) -> stops queue!
+    let sat_0200_naive = NaiveDateTime::new(
+        NaiveDate::from_ymd_opt(2026, 7, 18).unwrap(),
+        NaiveTime::from_hms_opt(2, 0, 0).unwrap(),
+    );
+    let sat_0200: DateTime<Local> = Local.from_local_datetime(&sat_0200_naive).unwrap();
+    let t_stop = sched.tick_at(&mut cfg, &mut items, sat_0200, sat_0200.with_timezone(&Utc));
+    assert_eq!(
+        t_stop.items_to_pause,
+        vec!["night-1".to_string()],
+        "overnight stop must trigger on Saturday 02:00 based on Friday start weekday"
+    );
+    assert!(!sched.is_queue_running("Main Download Queue"));
+    sched.mark_item_finished("night-1", &cfg);
+
+    // Unpadded start_time "2:30" matches 02:30 in wake calculator and tick_at, and multi-day dedupe works
+    cfg.queues[0].start_time_hhmm = "2:30".into();
+    cfg.queues[0].stop_time_hhmm = "04:00".into();
+    let tue_0229 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 14).unwrap(),
+            NaiveTime::from_hms_opt(2, 29, 0).unwrap(),
+        ))
+        .unwrap();
+    let wake = next_scheduled_wake_time(&cfg.queues, tue_0229).expect("wake expected for 2:30");
+    assert_eq!(
+        wake.format("%Y-%m-%d %H:%M").to_string(),
+        "2026-07-14 02:30"
+    );
+
+    let tue_0230 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 14).unwrap(),
+            NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
+        ))
+        .unwrap();
+    let wed_0230 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+            NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
+        ))
+        .unwrap();
+    let t_tue = sched.tick_at(&mut cfg, &mut items, tue_0230, tue_0230.with_timezone(&Utc));
+    assert_eq!(t_tue.items_to_start, vec!["night-1".to_string()]);
+    sched.stop_queue("Main", &items);
+    // Same HH:MM on the NEXT day MUST still fire because dedupe key includes yyyy-MM-dd
+    let t_wed = sched.tick_at(&mut cfg, &mut items, wed_0230, wed_0230.with_timezone(&Utc));
+    assert_eq!(t_wed.items_to_start, vec!["night-1".to_string()]);
+
+    // 2. One-shot date with BOTH enable_scheduled_start and enable_scheduled_stop preserves stop!
+    let mut once_cfg = AppConfig {
+        queues: AppConfig::default_queues(),
+        ..Default::default()
+    };
+    once_cfg.queues[0].enable_scheduled_start = true;
+    once_cfg.queues[0].start_time_hhmm = "02:30".into();
+    once_cfg.queues[0].enable_scheduled_stop = true;
+    once_cfg.queues[0].stop_time_hhmm = "04:00".into();
+    once_cfg.queues[0].once_at_date_yyyy_mm_dd = "2026-07-20".into();
+    once_cfg.queues[0].active_days_csv.clear();
+
+    let mut once_items = vec![DownloadItem {
+        id: "once-1".into(),
+        queue_name: "Main".into(),
+        status_code: DownloadStatus::Queued.code(),
+        ..Default::default()
+    }];
+    let mut once_sched = QueueScheduler::new();
+    let mon_0230 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(),
+            NaiveTime::from_hms_opt(2, 30, 0).unwrap(),
+        ))
+        .unwrap();
+    let mon_0400 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 20).unwrap(),
+            NaiveTime::from_hms_opt(4, 0, 0).unwrap(),
+        ))
+        .unwrap();
+
+    let s1 = once_sched.tick_at(
+        &mut once_cfg,
+        &mut once_items,
+        mon_0230,
+        mon_0230.with_timezone(&Utc),
+    );
+    assert_eq!(s1.items_to_start, vec!["once-1".to_string()]);
+    assert!(!once_cfg.queues[0].enable_scheduled_start);
+    assert!(once_cfg.queues[0].once_at_date_yyyy_mm_dd.is_empty());
+    once_sched.mark_item_active("once-1", &once_cfg);
+
+    let s2 = once_sched.tick_at(
+        &mut once_cfg,
+        &mut once_items,
+        mon_0400,
+        mon_0400.with_timezone(&Utc),
+    );
+    assert_eq!(
+        s2.items_to_pause,
+        vec!["once-1".to_string()],
+        "one-shot scheduled stop must still fire after one-shot start cleared once_at_date"
+    );
+    assert!(!once_sched.is_queue_running("Main Download Queue"));
+
+    // 3. One-shot OVERNIGHT date (2026-07-24 23:00 -> 2026-07-25 02:00) preserves stop onto next calendar day!
+    let mut once_night_cfg = AppConfig {
+        queues: AppConfig::default_queues(),
+        ..Default::default()
+    };
+    once_night_cfg.queues[0].enable_scheduled_start = true;
+    once_night_cfg.queues[0].start_time_hhmm = "23:00".into();
+    once_night_cfg.queues[0].enable_scheduled_stop = true;
+    once_night_cfg.queues[0].stop_time_hhmm = "2:00".into();
+    once_night_cfg.queues[0].once_at_date_yyyy_mm_dd = "2026-07-24".into();
+    once_night_cfg.queues[0].active_days_csv.clear();
+
+    let mut once_night_items = vec![DownloadItem {
+        id: "once-night-1".into(),
+        queue_name: "Main".into(),
+        status_code: DownloadStatus::Queued.code(),
+        ..Default::default()
+    }];
+    let mut once_night_sched = QueueScheduler::new();
+    let jul24_2300 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 24).unwrap(),
+            NaiveTime::from_hms_opt(23, 0, 0).unwrap(),
+        ))
+        .unwrap();
+    let jul25_0200 = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 7, 25).unwrap(),
+            NaiveTime::from_hms_opt(2, 0, 0).unwrap(),
+        ))
+        .unwrap();
+    let on1 = once_night_sched.tick_at(
+        &mut once_night_cfg,
+        &mut once_night_items,
+        jul24_2300,
+        jul24_2300.with_timezone(&Utc),
+    );
+    assert_eq!(on1.items_to_start, vec!["once-night-1".to_string()]);
+    once_night_sched.mark_item_active("once-night-1", &once_night_cfg);
+    let on2 = once_night_sched.tick_at(
+        &mut once_night_cfg,
+        &mut once_night_items,
+        jul25_0200,
+        jul25_0200.with_timezone(&Utc),
+    );
+    assert_eq!(on2.items_to_pause, vec!["once-night-1".to_string()]);
+    assert!(!once_night_sched.is_queue_running("Main Download Queue"));
+}
+
+#[tokio::test]
+async fn post_processor_round1_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pp = DownloadPostProcessor::new(loopback_policy(AppConfig::default()));
+
+    let cmd_exe = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("System32").join("cmd.exe"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+
+    if cmd_exe.exists() {
+        // 1. AV scan runs BEFORE Stage 9 extraction + deletion, AND > 16 KiB stdout/stderr finishes fast without deadlock
+        let av_script = tmp.path().join("mock_av.cmd");
+        std::fs::write(
+            &av_script,
+            concat!(
+                "@echo off\r\n",
+                "if not exist \"%~1\" exit /b 9\r\n",
+                "for /L %%i in (1,1,400) do (\r\n",
+                "  echo AV_STDOUT_0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\r\n",
+                "  echo AV_STDERR_0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF 1>&2\r\n",
+                ")\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+
+        let av_zip_part = tmp.path().join("scanned.zip.mhs.part");
+        {
+            let f = std::fs::File::create(&av_zip_part).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("inside.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"clean zip data").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut av_zip_item = DownloadItem {
+            url: "https://cdn.example.com/scanned.zip".into(),
+            file_name: "scanned.zip".into(),
+            save_directory: tmp.path().to_string_lossy().into_owned(),
+            auto_extract: true,
+            ..Default::default()
+        };
+        let mut av_zip_cfg = AppConfig {
+            enable_virus_check: true,
+            virus_scanner_exe: cmd_exe.to_string_lossy().into_owned(),
+            virus_scanner_args: format!("/C call \"{}\" \"%1\"", av_script.display()),
+            delete_archive_after_extract: true,
+            ..Default::default()
+        };
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pp.process(
+                &mut av_zip_item,
+                &mut av_zip_cfg,
+                &av_zip_part,
+                &[],
+                CancellationToken::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("AV scanner writing >16 KiB stdout/stderr must NOT deadlock pipe")
+        .expect("AV scan BEFORE delete_archive_after_extract must succeed");
+
+        assert!(res.virus_scan_ran);
+        assert_eq!(res.virus_scan_exit_code, Some(0));
+        assert!(res.extract_result.is_some());
+        assert_eq!(av_zip_item.status(), DownloadStatus::Completed);
+        assert!(!tmp.path().join("scanned.zip").exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join("inside.txt")).unwrap(),
+            b"clean zip data"
+        );
+    }
+
+    // 2. Failing Zip-Slip / Checksum / AV scan MUST set DownloadStatus::Error (never Completed/Rebuilding)
+    let slip_part = tmp.path().join("slip_status.zip.mhs.part");
+    {
+        let f = std::fs::File::create(&slip_part).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("../escape_status.txt", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"bad").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut slip_item = DownloadItem {
+        url: "https://cdn.example.com/slip_status.zip".into(),
+        file_name: "slip_status.zip".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        auto_extract: true,
+        ..Default::default()
+    };
+    let mut plain_cfg = AppConfig::default();
+    let err = pp
+        .process(
+            &mut slip_item,
+            &mut plain_cfg,
+            &slip_part,
+            &[],
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("Zip-Slip must fail");
+    assert!(matches!(
+        err,
+        MhsError::PathUnsafe(_) | MhsError::ArchiveUnsafe(_)
+    ));
+    assert_eq!(
+        slip_item.status(),
+        DownloadStatus::Error,
+        "failed post-process must set DownloadStatus::Error, got {:?}",
+        slip_item.status()
+    );
+
+    // Non-archive AV failure (e.g. UNC path) after Stage 5b checksum also leaves DownloadStatus::Error (not Completed)
+    let av_fail_part = tmp.path().join("av_fail.bin.mhs.part");
+    std::fs::write(&av_fail_part, b"binary data").unwrap();
+    let mut av_fail_item = DownloadItem {
+        url: "https://cdn.example.com/av_fail.bin".into(),
+        file_name: "av_fail.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut unc_av_cfg = AppConfig {
+        enable_virus_check: true,
+        virus_scanner_exe: r"\\evil\share\av.exe".into(),
+        ..Default::default()
+    };
+    let _ = pp
+        .process(
+            &mut av_fail_item,
+            &mut unc_av_cfg,
+            &av_fail_part,
+            &[],
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("UNC AV scanner must fail");
+    assert_eq!(
+        av_fail_item.status(),
+        DownloadStatus::Error,
+        "failed AV stage must leave DownloadStatus::Error, not Completed"
+    );
+
+    // Checksum mismatch also leaves DownloadStatus::Error (not Completed/Rebuilding)
+    let bad_sum_part = tmp.path().join("bad_sum_status.bin.mhs.part");
+    std::fs::write(&bad_sum_part, b"mismatch data").unwrap();
+    let mut bad_sum_item = DownloadItem {
+        url: "https://cdn.example.com/bad_sum_status.bin".into(),
+        file_name: "bad_sum_status.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        expected_checksum: format!("sha256:{}", "f".repeat(64)),
+        ..Default::default()
+    };
+    let sum_err = pp
+        .process(
+            &mut bad_sum_item,
+            &mut plain_cfg,
+            &bad_sum_part,
+            &[],
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("checksum mismatch must fail");
+    assert!(matches!(sum_err, MhsError::ChecksumMismatch { .. }));
+    assert_eq!(bad_sum_item.status(), DownloadStatus::Error);
 }

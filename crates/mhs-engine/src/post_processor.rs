@@ -32,8 +32,8 @@ use zeroize::Zeroizing;
 
 use crate::hls::HlsDownloader;
 use crate::http_transfer::{
-    ProgressCallback, apply_completed_item_fields, apply_gcra_limit, build_item_request_spec,
-    finalize_move, is_googlevideo_url, sanitize_googlevideo_url,
+    ProgressCallback, apply_gcra_limit, build_item_request_spec, finalize_move, is_googlevideo_url,
+    sanitize_googlevideo_url,
 };
 use crate::{
     ScopedTempDir, compute_file_sha256_and_len, ensure_safe_save_dir, ensure_unique_file_path,
@@ -64,8 +64,8 @@ pub struct PostProcessOutcome {
 /// 5. Atomic move + SHA-256 + `ShihabExpectedChecksum` verification
 /// 6. NTFS `:Zone.Identifier` Mark-of-the-Web
 /// 7. Server `Last-Modified` / creation timestamp application
-/// 8. Safe archive auto-extract (split-volume deferral + MRU saved passwords)
-/// 9. Optional antivirus CLI scan (`ScopedJobObject`, strictly rooted non-UNC `.exe`, reparse check)
+/// 8. Optional antivirus CLI scan (`ScopedJobObject`, strictly rooted non-UNC `.exe`, reparse check, bounded pipe drain)
+/// 9. Safe archive auto-extract (split-volume deferral + MRU saved passwords)
 pub struct DownloadPostProcessor {
     hls_downloader: HlsDownloader,
     http_client: MhsHttpClient,
@@ -107,7 +107,44 @@ impl DownloadPostProcessor {
     }
 
     /// Executes all 9 post-processing stages on `primary_assembled_path` and updates `item`/`cfg`.
+    /// Sets `DownloadStatus::Completed` ONLY after all enabled stages succeed, and marks `DownloadStatus::Error`
+    /// (or `Paused` on cancellation) if any stage fails.
     pub async fn process(
+        &self,
+        item: &mut DownloadItem,
+        cfg: &mut AppConfig,
+        primary_assembled_path: &Path,
+        active_download_paths: &[PathBuf],
+        cancel: CancellationToken,
+        progress_cb: Option<ProgressCallback>,
+    ) -> MhsResult<PostProcessOutcome> {
+        match self
+            .process_inner(
+                item,
+                cfg,
+                primary_assembled_path,
+                active_download_paths,
+                cancel,
+                progress_cb,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                item.set_status(DownloadStatus::Completed, "Complete");
+                Ok(outcome)
+            }
+            Err(err) => {
+                if matches!(err, MhsError::Cancelled) {
+                    item.set_status(DownloadStatus::Paused, "Cancelled");
+                } else {
+                    item.set_status(DownloadStatus::Error, &err.to_string());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn process_inner(
         &self,
         item: &mut DownloadItem,
         cfg: &mut AppConfig,
@@ -248,10 +285,13 @@ impl DownloadPostProcessor {
             finalize_move(primary_assembled_path, &final_target_path)?;
         }
 
-        // Stage 5b: SHA-256 + `ShihabExpectedChecksum` verification
+        // Stage 5b: SHA-256 + `ShihabExpectedChecksum` verification (do NOT mark Completed yet)
         let (sha256_hex, final_bytes) = compute_file_sha256_and_len(&final_target_path)?;
-        let existing_segments = item.segments.clone();
-        apply_completed_item_fields(item, &sha256_hex, final_bytes, existing_segments);
+        let len_i64 = i64::try_from(final_bytes).unwrap_or(i64::MAX);
+        item.total_bytes = len_i64;
+        item.downloaded_bytes = len_i64;
+        item.sha256_hex = sha256_hex.clone();
+        item.part_file_path.clear();
 
         if !item.expected_checksum.trim().is_empty() {
             item.set_status(DownloadStatus::Rebuilding, "Verifying checksum...");
@@ -310,7 +350,17 @@ impl DownloadPostProcessor {
             }
         }
 
-        // Stage 8: Safe archive auto-extract
+        // Stage 8: Optional antivirus CLI scan inside `ScopedJobObject` (strictly BEFORE archive extraction)
+        let mut virus_scan_ran = false;
+        let mut virus_scan_exit_code: Option<u32> = None;
+        if cfg.enable_virus_check && !cfg.virus_scanner_exe.trim().is_empty() {
+            item.set_status(DownloadStatus::Rebuilding, "Scanning with antivirus...");
+            let code = self.run_antivirus_scan(cfg, &final_target_path).await?;
+            virus_scan_ran = true;
+            virus_scan_exit_code = Some(code);
+        }
+
+        // Stage 9: Safe archive auto-extract
         let mut extract_result: Option<ExtractResult> = None;
         let mut deferred_split_archive = false;
         if (item.auto_extract || cfg.auto_extract_archives)
@@ -364,17 +414,6 @@ impl DownloadPostProcessor {
                 }
             }
         }
-
-        // Stage 9: Optional antivirus CLI scan inside `ScopedJobObject`
-        let mut virus_scan_ran = false;
-        let mut virus_scan_exit_code: Option<u32> = None;
-        if cfg.enable_virus_check && !cfg.virus_scanner_exe.trim().is_empty() {
-            let code = self.run_antivirus_scan(cfg, &final_target_path).await?;
-            virus_scan_ran = true;
-            virus_scan_exit_code = Some(code);
-        }
-
-        item.set_status(DownloadStatus::Completed, "Complete");
 
         Ok(PostProcessOutcome {
             final_path: final_target_path,
@@ -601,20 +640,54 @@ impl DownloadPostProcessor {
             let mut child = job
                 .spawn_command_in_job(&full_scanner, &args, &[], None)
                 .map_err(map_win32)?;
-            match child.wait_timeout(AV_SCAN_TIMEOUT_MS).map_err(map_win32)? {
+            drop(child.take_stdin());
+            let stdout_drain = spawn_bounded_pipe_drain(child.take_stdout());
+            let stderr_drain = spawn_bounded_pipe_drain(child.take_stderr());
+            let wait_res = child.wait_timeout(AV_SCAN_TIMEOUT_MS).map_err(map_win32)?;
+            if wait_res.is_none() {
+                let _ = job.terminate(1);
+            }
+            finish_pipe_drain(stdout_drain);
+            finish_pipe_drain(stderr_drain);
+            match wait_res {
                 Some(code) => Ok(code),
-                None => {
-                    let _ = job.terminate(1);
-                    Err(MhsError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "antivirus scan timed out",
-                    )))
-                }
+                None => Err(MhsError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "antivirus scan timed out",
+                ))),
             }
         })
         .await
         .map_err(|e| MhsError::Internal(format!("antivirus scan task panicked: {e}")))?
     }
+}
+
+fn finish_pipe_drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>) {
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
+
+fn spawn_bounded_pipe_drain(pipe: Option<File>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut reader = pipe?;
+    Some(std::thread::spawn(move || {
+        use std::io::Read as _;
+        const MAX_PIPE_CAPTURE_BYTES: usize = 64 * 1024;
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_PIPE_CAPTURE_BYTES {
+                        let room = MAX_PIPE_CAPTURE_BYTES - captured.len();
+                        captured.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        captured
+    }))
 }
 
 fn same_windows_path(a: &Path, b: &Path) -> bool {

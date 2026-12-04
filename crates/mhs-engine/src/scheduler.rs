@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use mhs_core::error::MhsResult;
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, QueueConfig, QuotaBucketEntry};
 use mhs_storage::SecretsVault;
@@ -191,6 +191,7 @@ struct QueueRuntimeState {
     run_baseline_bytes: u64,
     last_auto_start_minute: Option<String>,
     last_auto_stop_minute: Option<String>,
+    pending_once_stop_date: Option<String>,
     last_periodic_sync_utc: Option<DateTime<Utc>>,
 }
 
@@ -440,9 +441,14 @@ impl QueueScheduler {
         vault: Option<&SecretsVault>,
     ) -> SchedulerTickResult {
         let mut res = SchedulerTickResult::default();
-        let current_hhmm = now_local.format("%H:%M").to_string();
+        let current_hm = (now_local.hour(), now_local.minute());
         let current_ymd = now_local.format("%Y-%m-%d").to_string();
+        let current_minute_key = now_local.format("%Y-%m-%d %H:%M").to_string();
         let day_short = now_local.format("%a").to_string();
+        let yesterday_short = now_local
+            .date_naive()
+            .pred_opt()
+            .map(|d| d.format("%a").to_string());
         let mut any_start_fired = false;
 
         let queue_count = cfg.queues.len();
@@ -451,26 +457,29 @@ impl QueueScheduler {
             let canonical = resolve_canonical_queue_name(&q.queue_name);
             let key = canonical.to_ascii_lowercase();
 
+            let parsed_start = parse_hhmm(&q.start_time_hhmm);
+            let parsed_stop = parse_hhmm(&q.stop_time_hhmm);
             let has_once_date = !q.once_at_date_yyyy_mm_dd.trim().is_empty();
             let once_matches = has_once_date
                 && q.once_at_date_yyyy_mm_dd
                     .trim()
                     .eq_ignore_ascii_case(&current_ymd);
-            let day_matches = if has_once_date {
+            let start_day_matches = if has_once_date {
                 once_matches
             } else {
                 q.active_days_csv.trim().is_empty()
                     || contains_ascii_ci(&q.active_days_csv, &day_short)
             };
+            let start_time_matches = parsed_start.is_some_and(|hm| hm == current_hm);
 
             let should_auto_start = {
                 let st = self.queues.entry(key.clone()).or_default();
                 if q.enable_scheduled_start
-                    && day_matches
-                    && q.start_time_hhmm.trim() == current_hhmm
-                    && st.last_auto_start_minute.as_deref() != Some(current_hhmm.as_str())
+                    && start_day_matches
+                    && start_time_matches
+                    && st.last_auto_start_minute.as_deref() != Some(current_minute_key.as_str())
                 {
-                    st.last_auto_start_minute = Some(current_hhmm.clone());
+                    st.last_auto_start_minute = Some(current_minute_key.clone());
                     true
                 } else {
                     false
@@ -480,6 +489,21 @@ impl QueueScheduler {
             if should_auto_start {
                 any_start_fired = true;
                 if once_matches {
+                    if q.enable_scheduled_stop && parsed_stop.is_some() {
+                        let is_overnight =
+                            matches!((parsed_start, parsed_stop), (Some(s), Some(e)) if e < s);
+                        let stop_date = if is_overnight {
+                            now_local
+                                .date_naive()
+                                .succ_opt()
+                                .map(|d| d.format("%Y-%m-%d").to_string())
+                        } else {
+                            Some(current_ymd.clone())
+                        };
+                        if let Some(st) = self.queues.get_mut(&key) {
+                            st.pending_once_stop_date = stop_date;
+                        }
+                    }
                     q.enable_scheduled_start = false;
                     q.once_at_date_yyyy_mm_dd.clear();
                     cfg.queues[q_idx] = q.clone();
@@ -489,21 +513,72 @@ impl QueueScheduler {
                 merge_tick_result(&mut res, start_res);
             }
 
+            let is_overnight_stop = q.enable_scheduled_start
+                && matches!((parsed_start, parsed_stop), (Some(s), Some(e)) if e < s);
+            let stop_time_matches = parsed_stop.is_some_and(|hm| hm == current_hm);
+            let mut cleared_pending_once_stop = false;
+            let mut fired_direct_once_stop = false;
+
             let should_auto_stop = {
                 let st = self.queues.entry(key.clone()).or_default();
-                if q.enable_scheduled_stop
-                    && day_matches
-                    && q.stop_time_hhmm.trim() == current_hhmm
-                    && st.last_auto_stop_minute.as_deref() != Some(current_hhmm.as_str())
+                if !q.enable_scheduled_stop {
+                    st.pending_once_stop_date = None;
+                    false
+                } else if stop_time_matches
+                    && st.last_auto_stop_minute.as_deref() != Some(current_minute_key.as_str())
                 {
-                    st.last_auto_stop_minute = Some(current_hhmm.clone());
-                    true
+                    let stop_day_matches = if let Some(ref pending_date) = st.pending_once_stop_date
+                    {
+                        pending_date.eq_ignore_ascii_case(&current_ymd)
+                    } else if has_once_date {
+                        let matched = if is_overnight_stop {
+                            NaiveDate::parse_from_str(q.once_at_date_yyyy_mm_dd.trim(), "%Y-%m-%d")
+                                .ok()
+                                .and_then(|d| d.succ_opt())
+                                .is_some_and(|d| d.format("%Y-%m-%d").to_string() == current_ymd)
+                        } else {
+                            once_matches
+                        };
+                        if matched {
+                            fired_direct_once_stop = true;
+                        }
+                        matched
+                    } else if is_overnight_stop {
+                        q.active_days_csv.trim().is_empty()
+                            || yesterday_short
+                                .as_deref()
+                                .is_some_and(|yd| contains_ascii_ci(&q.active_days_csv, yd))
+                    } else {
+                        q.active_days_csv.trim().is_empty()
+                            || contains_ascii_ci(&q.active_days_csv, &day_short)
+                    };
+
+                    if stop_day_matches {
+                        st.last_auto_stop_minute = Some(current_minute_key.clone());
+                        if st.pending_once_stop_date.is_some() {
+                            st.pending_once_stop_date = None;
+                            cleared_pending_once_stop = true;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
             };
 
             if should_auto_stop {
+                if cleared_pending_once_stop
+                    || (fired_direct_once_stop && !q.enable_scheduled_start)
+                {
+                    q.enable_scheduled_stop = false;
+                    if fired_direct_once_stop {
+                        q.once_at_date_yyyy_mm_dd.clear();
+                    }
+                    cfg.queues[q_idx] = q.clone();
+                    res.config_mutated = true;
+                }
                 res.items_to_pause
                     .extend(self.stop_queue(&canonical, items));
             }
