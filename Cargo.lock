@@ -1501,17 +1501,22 @@ dependencies = [
 name = "mhs-torrent"
 version = "2.0.0"
 dependencies = [
- "bytes",
+ "axum",
+ "chrono",
  "flate2",
  "mhs-core",
  "mhs-net",
  "mhs-win32",
+ "rand 0.8.8",
+ "reqwest",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "socket2 0.5.10",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
 ]
 
