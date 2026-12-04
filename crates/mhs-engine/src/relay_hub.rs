@@ -121,6 +121,7 @@ struct RelaySession {
     dto: RelayJobDto,
     state: Mutex<RelaySessionState>,
     done_notify: Notify,
+    writes_idle_notify: Notify,
     activity_notify: Notify,
     cancel_token: CancellationToken,
     progress_cb: Option<RelayProgressCallback>,
@@ -241,6 +242,7 @@ impl BrowserRelayHub {
                 in_flight_writes: 0,
             }),
             done_notify: Notify::new(),
+            writes_idle_notify: Notify::new(),
             activity_notify: Notify::new(),
             cancel_token: cancel,
             progress_cb,
@@ -397,7 +399,7 @@ impl BrowserRelayHub {
             let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
             st.in_flight_writes = st.in_flight_writes.saturating_sub(1);
             if st.in_flight_writes == 0 {
-                sess.done_notify.notify_waiters();
+                sess.writes_idle_notify.notify_waiters();
             }
 
             if st.finished || sess.cancel_token.is_cancelled() {
@@ -534,7 +536,7 @@ impl BrowserRelayHub {
                     return Err(MhsError::Cancelled);
                 }
                 _ = &mut done_notified => {
-                    break;
+                    continue;
                 }
                 _ = &mut act_notified => {
                     continue;
@@ -601,7 +603,7 @@ impl BrowserRelayHub {
 
 async fn wait_in_flight_writes(sess: &RelaySession) {
     loop {
-        let notified = sess.done_notify.notified();
+        let notified = sess.writes_idle_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let remaining = {
