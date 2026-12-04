@@ -1,5 +1,6 @@
 //! Layer 1 streaming zero-buffering EBML/WebM/MKV muxer, flat-Vec ISO-BMFF muxer, and safe in-process archive extractor.
 
+pub mod archive;
 pub mod detect;
 pub mod ebml;
 pub mod isobmff;
@@ -9,6 +10,11 @@ use std::path::Path;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_win32::Win32Error;
 
+pub use archive::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, ExtractRequest, ExtractResult, MAX_COMPRESSION_RATIO,
+    MAX_DIRECTORY_DEPTH, MAX_EXTRACTED_ENTRIES, RATIO_GRACE_BYTES, SafeArchiveExtractor,
+    SubfolderMode, extract_archive, is_incomplete_split_volume,
+};
 pub use detect::{ContainerKind, MediaInspection, inspect_media_file};
 pub use ebml::{
     EbmlFrameRef, EbmlTrackInfo, MAX_EBML_BLOCK_BYTES, MAX_EBML_RECURSION_DEPTH,
