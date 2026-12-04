@@ -56,8 +56,12 @@ fn strip_ci_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn strip_line_breaks(s: &str) -> String {
-    s.replace(['\r', '\n'], "").trim().to_string()
+fn sanitize_ef2_metadata(s: &str) -> String {
+    s.chars()
+        .filter(|&ch| ch >= '\x20' && ch != '\x7F')
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn decode_basic_html_entities(s: &str) -> String {
@@ -133,7 +137,7 @@ pub fn parse_ef2(bytes: &[u8]) -> MhsResult<Vec<Ef2Entry>> {
     let mut inside_block = false;
     let mut current: Option<Ef2Entry> = None;
 
-    for raw_line in text.lines() {
+    for raw_line in text.split(['\r', '\n']) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -160,11 +164,11 @@ pub fn parse_ef2(bytes: &[u8]) -> MhsResult<Vec<Ef2Entry>> {
                 if has_download_scheme_prefix(line) {
                     entry.url = line.to_string();
                 } else if let Some(val) = strip_ci_prefix(line, "referer:") {
-                    entry.referer = val.trim().to_string();
+                    entry.referer = sanitize_ef2_metadata(val);
                 } else if let Some(val) = strip_ci_prefix(line, "cookie:") {
-                    entry.cookie = val.trim().to_string();
+                    entry.cookie = sanitize_ef2_metadata(val);
                 } else if let Some(val) = strip_ci_prefix(line, "user-agent:") {
-                    entry.user_agent = val.trim().to_string();
+                    entry.user_agent = sanitize_ef2_metadata(val);
                 }
             }
         } else {
@@ -184,33 +188,34 @@ pub fn parse_ef2(bytes: &[u8]) -> MhsResult<Vec<Ef2Entry>> {
     Ok(entries)
 }
 
-/// Serializes allowed [`Ef2Entry`] items to IDM `.ef2` `< ... >` format, omitting disallowed schemes and stripping line breaks.
+/// Serializes allowed [`Ef2Entry`] items to IDM `.ef2` `< ... >` format, omitting disallowed schemes
+/// or URLs with control characters and sanitizing ASCII control characters from metadata lines.
 pub fn export_ef2(entries: &[Ef2Entry]) -> String {
     let mut out = String::new();
     for entry in entries {
-        let clean_url = strip_line_breaks(&entry.url);
-        if clean_url.is_empty() || !is_allowed_ef2_url(&clean_url) {
+        let clean_url = entry.url.trim();
+        if clean_url.is_empty() || !is_allowed_ef2_url(clean_url) {
             continue;
         }
         out.push_str("<\r\n");
-        out.push_str(&clean_url);
+        out.push_str(clean_url);
         out.push_str("\r\n");
 
-        let referer = strip_line_breaks(&entry.referer);
+        let referer = sanitize_ef2_metadata(&entry.referer);
         if !referer.is_empty() {
             out.push_str("referer: ");
             out.push_str(&referer);
             out.push_str("\r\n");
         }
 
-        let cookie = strip_line_breaks(&entry.cookie);
+        let cookie = sanitize_ef2_metadata(&entry.cookie);
         if !cookie.is_empty() {
             out.push_str("cookie: ");
             out.push_str(&cookie);
             out.push_str("\r\n");
         }
 
-        let ua = strip_line_breaks(&entry.user_agent);
+        let ua = sanitize_ef2_metadata(&entry.user_agent);
         if !ua.is_empty() {
             out.push_str("User-Agent: ");
             out.push_str(&ua);

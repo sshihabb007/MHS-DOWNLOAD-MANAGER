@@ -159,6 +159,21 @@ fn sec_01_vault_tampering_bounds_and_prefix_collision() {
             .unwrap_err();
         assert!(matches!(err, MhsError::VaultError(_)), "got {err:?}");
 
+        // 64B blob with BOTH a bad MAC AND invalid PKCS#7 ciphertext MUST fail specifically
+        // at HMAC verification before AES-CBC/PKCS#7 decryption (no padding oracle).
+        let mut mac_and_pad_bad = bytes[..64].to_vec();
+        mac_and_pad_bad[0] ^= 0x01;
+        for b in &mut mac_and_pad_bad[48..64] {
+            *b ^= 0xFF;
+        }
+        let err = vault
+            .unprotect(&format!("{scheme}{}", STANDARD.encode(&mac_and_pad_bad)))
+            .unwrap_err();
+        assert!(
+            matches!(err, MhsError::VaultError(ref msg) if msg.contains("HMAC verification failed")),
+            "expected HMAC-before-decrypt failure, got {err:?}"
+        );
+
         // < 64 B envelope (48 B and 63 B) MUST fail before AES decrypt
         for short_len in [0usize, 16, 48, 63] {
             let short_blob = format!("{scheme}{}", STANDARD.encode(&bytes[..short_len]));
@@ -227,6 +242,66 @@ fn sec_01_vault_tampering_bounds_and_prefix_collision() {
         aes3_vault.unseal_download(&mut bad_item),
         Err(MhsError::VaultError(_))
     ));
+
+    // Legacy dpapi: negative cases (tampered, non-16B-aligned, empty, invalid base64)
+    let valid_dpapi_b64 = vecs.vectors[1].dpapi1.strip_prefix("dpapi:").unwrap();
+    let valid_dpapi_bytes = STANDARD.decode(valid_dpapi_b64).unwrap();
+    assert_eq!(valid_dpapi_bytes.len(), 16);
+    let mut tampered_dpapi = valid_dpapi_bytes.clone();
+    tampered_dpapi[15] ^= 0xFF;
+    assert!(matches!(
+        vault.unprotect(&format!("dpapi:{}", STANDARD.encode(&tampered_dpapi))),
+        Err(MhsError::VaultError(_))
+    ));
+    let mut unaligned_dpapi = valid_dpapi_bytes.clone();
+    unaligned_dpapi.push(0x00);
+    for bad_dpapi in [
+        format!("dpapi:{}", STANDARD.encode(&unaligned_dpapi)),
+        format!("dpapi:{}", STANDARD.encode(&valid_dpapi_bytes[..15])),
+        "dpapi:".to_string(),
+        "dpapi:***not_base64***".to_string(),
+    ] {
+        assert!(
+            matches!(vault.unprotect(&bad_dpapi), Err(MhsError::VaultError(_))),
+            "expected VaultError for {bad_dpapi}"
+        );
+    }
+
+    // Missing vault.key on unprotect("aes3:...") MUST fail closed and MUST NOT create vault.key
+    let missing_key_path = tmp.path().join("never_created.key");
+    let missing_key_vault = SecretsVault::with_test_identity(
+        &vecs.seed_user,
+        &vecs.seed_machine,
+        &vecs.seed_local_app_data,
+        &missing_key_path,
+    );
+    assert!(matches!(
+        missing_key_vault.unprotect(&vecs.vectors[0].aes3),
+        Err(MhsError::VaultError(_))
+    ));
+    assert!(
+        !missing_key_path.exists(),
+        "unprotect MUST NOT create vault.key when missing"
+    );
+
+    // Corrupt-length vault.key (16 bytes) MUST fail closed on both unprotect and protect_aes3
+    let corrupt_key_path = tmp.path().join("corrupt_len.key");
+    std::fs::write(&corrupt_key_path, [0x11u8; 16]).unwrap();
+    let corrupt_key_vault = SecretsVault::with_test_identity(
+        &vecs.seed_user,
+        &vecs.seed_machine,
+        &vecs.seed_local_app_data,
+        &corrupt_key_path,
+    );
+    assert!(matches!(
+        corrupt_key_vault.unprotect(&vecs.vectors[0].aes3),
+        Err(MhsError::VaultError(_))
+    ));
+    assert!(matches!(
+        corrupt_key_vault.protect_aes3(&PlainSecret::new("hello")),
+        Err(MhsError::VaultError(_))
+    ));
+    assert_eq!(std::fs::read(&corrupt_key_path).unwrap(), [0x11u8; 16]);
 }
 
 #[test]
@@ -433,6 +508,8 @@ fn golden_suite_b_config_full_bom_minimal_and_corrupt_preserves_bridge_token() {
         std::fs::read_to_string(store.bridge_token_path()).unwrap(),
         "0123456789abcdef"
     );
+    assert_restricted_dacl(store.config_path());
+    assert_restricted_dacl(store.bridge_token_path());
     let reloaded_all = store.load_config().unwrap();
     assert_eq!(
         reloaded_all.debrid_accounts[0].encrypted_api_token.expose(),
@@ -606,6 +683,7 @@ fn golden_suite_b_config_full_bom_minimal_and_corrupt_preserves_bridge_token() {
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected exactly 1 corrupt backup file");
+    assert_restricted_dacl(&backups[0].path());
 }
 
 #[test]
@@ -726,6 +804,7 @@ fn golden_suite_c_downloads_normalization_private_stripping_and_secret_roundtrip
 
     // Save with keep_private = false -> private item 1 MUST be omitted
     store.save_downloads(&items, false).unwrap();
+    assert_restricted_dacl(store.downloads_path());
     let reloaded_no_priv = store.load_downloads().unwrap();
     assert_eq!(reloaded_no_priv.len(), 3);
     assert!(
@@ -758,10 +837,13 @@ fn golden_suite_c_downloads_normalization_private_stripping_and_secret_roundtrip
     assert!(priv_item.auth_user.is_empty());
     assert!(priv_item.post_body.is_empty());
 
-    // Fail-closed SecretString serialization check vs seal_download_clone
+    // Fail-closed SecretString serialization check vs direct save_downloads & seal_download_clone
     let fresh_unsealed = DownloadItem {
         url: "https://example.com/file.bin".into(),
         cookies: SecretString::new_plain("dpapi2:raw_cookie".into()),
+        auth_password: SecretString::new_plain("raw_auth_pwd".into()),
+        archive_password: SecretString::new_plain("raw_arch_pwd".into()),
+        post_body: SecretString::new_plain("raw_post_body".into()),
         ..Default::default()
     };
     assert!(serde_json::to_string(&fresh_unsealed).is_err());
@@ -771,7 +853,59 @@ fn golden_suite_c_downloads_normalization_private_stripping_and_secret_roundtrip
     store.vault().unseal_download(&mut rt).unwrap();
     assert_eq!(rt.cookies.expose(), "dpapi2:raw_cookie");
 
-    // Corrupt downloads JSON backs up and returns empty Vec
+    // Calling store.save_downloads directly with unsealed SecretString::new_plain(...) MUST seal before writing
+    store
+        .save_downloads(std::slice::from_ref(&fresh_unsealed), false)
+        .unwrap();
+    assert_restricted_dacl(store.downloads_path());
+    let raw_dl_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.downloads_path()).unwrap()).unwrap();
+    let saved_cookie = raw_dl_json["ShihabItems"][0]["ShihabCookies"]
+        .as_str()
+        .unwrap();
+    assert!(
+        saved_cookie.starts_with("dpapi2:") || saved_cookie.starts_with("aes3:"),
+        "save_downloads must seal unsealed SecretString on disk, got {saved_cookie}"
+    );
+    let rt_saved = store.load_downloads().unwrap();
+    assert_eq!(rt_saved[0].cookies.expose(), "dpapi2:raw_cookie");
+    assert_eq!(rt_saved[0].auth_password.expose(), "raw_auth_pwd");
+    assert_eq!(rt_saved[0].archive_password.expose(), "raw_arch_pwd");
+    assert_eq!(rt_saved[0].post_body.expose(), "raw_post_body");
+
+    // keep_private = true on a private item with non-empty archive_password MUST strip the 4
+    // private fields while sealing and preserving archive_password
+    let priv_with_archive = DownloadItem {
+        id: "99999999999999999999999999999999".into(),
+        url: "https://private.example.com/pkg.zip".into(),
+        is_private_incognito: true,
+        auth_user: "priv-user".into(),
+        auth_password: SecretString::new_plain("priv-pass".into()),
+        cookies: SecretString::new_plain("priv-cookie".into()),
+        post_body: SecretString::new_plain("priv-body".into()),
+        archive_password: SecretString::new_plain("secret-rar-pwd".into()),
+        ..Default::default()
+    };
+    store.save_downloads(&[priv_with_archive], true).unwrap();
+    let raw_priv_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.downloads_path()).unwrap()).unwrap();
+    let raw_arch = raw_priv_json["ShihabItems"][0]["ShihabArchivePassword"]
+        .as_str()
+        .unwrap();
+    assert!(
+        raw_arch.starts_with("dpapi2:") || raw_arch.starts_with("aes3:"),
+        "private item archive_password must be sealed on disk, got {raw_arch}"
+    );
+    let rt_priv = store.load_downloads().unwrap();
+    assert_eq!(rt_priv.len(), 1);
+    assert!(rt_priv[0].is_private_incognito);
+    assert!(rt_priv[0].auth_user.is_empty());
+    assert!(rt_priv[0].auth_password.is_empty());
+    assert!(rt_priv[0].cookies.is_empty());
+    assert!(rt_priv[0].post_body.is_empty());
+    assert_eq!(rt_priv[0].archive_password.expose(), "secret-rar-pwd");
+
+    // Corrupt downloads JSON backs up with restricted DACL and returns empty Vec
     let tmp_bad = tempfile::tempdir().unwrap();
     let store_bad = StateStore::new(Some(tmp_bad.path())).unwrap();
     std::fs::write(store_bad.downloads_path(), b"{bad json").unwrap();
@@ -786,6 +920,7 @@ fn golden_suite_c_downloads_normalization_private_stripping_and_secret_roundtrip
         })
         .collect();
     assert_eq!(dl_backups.len(), 1);
+    assert_restricted_dacl(&dl_backups[0].path());
 }
 
 #[test]
@@ -835,9 +970,170 @@ fn golden_suite_c_ef2_parse_blocks_forbidden_schemes_and_roundtrips() {
     assert_eq!(parsed_bare.len(), 1);
     assert_eq!(parsed_bare[0].url, "https://cdn.example.com/x.zip?a=1&b=2");
 
+    // CR-only blocks and ASCII control-character sanitization in EF2 metadata lines
+    let cr_only = b"<\rhttps://example.com/a.zip\rreferer: https://example.com/ref\x00X-Evil:1\rcookie: s=1\x01\x7F\rUser-Agent: Test\tUA\x07\r>";
+    let parsed_cr = parse_ef2(cr_only).expect("parse CR-only EF2");
+    assert_eq!(parsed_cr.len(), 1);
+    assert_eq!(parsed_cr[0].url, "https://example.com/a.zip");
+    assert_eq!(parsed_cr[0].referer, "https://example.com/refX-Evil:1");
+    assert_eq!(parsed_cr[0].cookie, "s=1");
+    assert_eq!(parsed_cr[0].user_agent, "TestUA");
+    for field in [
+        &parsed_cr[0].referer,
+        &parsed_cr[0].cookie,
+        &parsed_cr[0].user_agent,
+    ] {
+        assert!(
+            !field.chars().any(|c| c < '\x20' || c == '\x7F'),
+            "control char survived parse_ef2: {field:?}"
+        );
+    }
+
+    // export_ef2 MUST sanitize control characters in metadata and reject URLs containing control chars
+    let dirty_entries = vec![
+        Ef2Entry {
+            url: "https://example.com/ok.bin".into(),
+            referer: "https://example.com/page\r\n<\r\nhttps://evil.test\0".into(),
+            cookie: "sid=1\x00\x01\x7F".into(),
+            user_agent: "UA\r\nX-Injected: yes".into(),
+        },
+        Ef2Entry {
+            url: "https://example.com/bad\r\nhttps://injected.test".into(),
+            ..Default::default()
+        },
+        Ef2Entry {
+            url: "https://example.com/nul\0bad".into(),
+            ..Default::default()
+        },
+    ];
+    let exported_clean = export_ef2(&dirty_entries);
+    assert!(!exported_clean.contains('\0'));
+    assert!(!exported_clean.contains('\x01'));
+    assert!(!exported_clean.contains('\x7F'));
+    let reparsed_dirty = parse_ef2(exported_clean.as_bytes()).unwrap();
+    assert_eq!(reparsed_dirty.len(), 1);
+    assert_eq!(reparsed_dirty[0].url, "https://example.com/ok.bin");
+    assert_eq!(
+        reparsed_dirty[0].referer,
+        "https://example.com/page<https://evil.test"
+    );
+    assert_eq!(reparsed_dirty[0].cookie, "sid=1");
+    assert_eq!(reparsed_dirty[0].user_agent, "UAX-Injected: yes");
+
     // > 16 MiB cap enforced
     let oversized = vec![b'a'; MAX_EF2_BYTES + 1];
     assert!(parse_ef2(&oversized).is_err());
+}
+
+#[test]
+fn state_store_rejects_uncreated_and_dangling_junctions_and_propagates_io_errors() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. StateStore::new on an uncreated nested subdir beneath an NTFS junction MUST fail closed
+    let junc_target = tmp.path().join("real_target");
+    let junc_link = tmp.path().join("evil_junction");
+    std::fs::create_dir_all(&junc_target).unwrap();
+    create_junction(&junc_link, &junc_target);
+
+    let nested_under_junc = junc_link.join("nested_subdir");
+    let err = StateStore::new(Some(&nested_under_junc)).unwrap_err();
+    assert!(matches!(err, MhsError::PathUnsafe(_)), "got {err:?}");
+    assert!(
+        !junc_target.join("nested_subdir").exists(),
+        "must not create nested_subdir inside junction target"
+    );
+
+    // 2. Dangling junction for base_dir and nested_subdir MUST also fail closed
+    let dangling_target = tmp.path().join("dangling_target");
+    let dangling_junc = tmp.path().join("dangling_junction");
+    std::fs::create_dir_all(&dangling_target).unwrap();
+    create_junction(&dangling_junc, &dangling_target);
+    std::fs::remove_dir(&dangling_target).unwrap();
+    assert!(!dangling_junc.exists());
+    assert!(matches!(
+        StateStore::new(Some(&dangling_junc)),
+        Err(MhsError::PathUnsafe(_))
+    ));
+    assert!(matches!(
+        StateStore::new(Some(&dangling_junc.join("nested_subdir"))),
+        Err(MhsError::PathUnsafe(_))
+    ));
+
+    // 3. Dangling junction at downloads_path / config_path MUST fail closed (checked BEFORE .exists())
+    let base = tmp.path().join("dangling_files_store");
+    let store = StateStore::new(Some(&base)).unwrap();
+    let gone_dl = tmp.path().join("gone_dl");
+    std::fs::create_dir_all(&gone_dl).unwrap();
+    create_junction(store.downloads_path(), &gone_dl);
+    std::fs::remove_dir(&gone_dl).unwrap();
+    assert!(!store.downloads_path().exists());
+    assert!(matches!(
+        store.load_downloads(),
+        Err(MhsError::PathUnsafe(_))
+    ));
+
+    let gone_cfg = tmp.path().join("gone_cfg");
+    std::fs::create_dir_all(&gone_cfg).unwrap();
+    create_junction(store.config_path(), &gone_cfg);
+    std::fs::remove_dir(&gone_cfg).unwrap();
+    assert!(!store.config_path().exists());
+    assert!(matches!(store.load_config(), Err(MhsError::PathUnsafe(_))));
+
+    // 4. Junction at DwnlData MUST fail closed during load_config
+    let base_dwnl = tmp.path().join("dwnl_junc_store");
+    let store_dwnl = StateStore::new(Some(&base_dwnl)).unwrap();
+    let dwnl_target = tmp.path().join("dwnl_real");
+    std::fs::create_dir_all(&dwnl_target).unwrap();
+    create_junction(&base_dwnl.join("DwnlData"), &dwnl_target);
+    assert!(matches!(
+        store_dwnl.load_config(),
+        Err(MhsError::PathUnsafe(_))
+    ));
+
+    // 5. Exclusive share_mode(0) lock causing ERROR_SHARING_VIOLATION MUST propagate MhsError::Io
+    //    and MUST NOT create .corrupt.*.bak backups or overwrite files!
+    let lock_dir = tmp.path().join("locked_store");
+    let lock_store = StateStore::new(Some(&lock_dir)).unwrap();
+    let initial_cfg = lock_store.load_config().unwrap();
+    let initial_cfg_bytes = std::fs::read(lock_store.config_path()).unwrap();
+    let _ = initial_cfg;
+    lock_store.save_downloads(&[], false).unwrap();
+
+    let cfg_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(lock_store.config_path())
+        .unwrap();
+    assert!(matches!(lock_store.load_config(), Err(MhsError::Io(_))));
+    drop(cfg_lock);
+    assert_eq!(
+        std::fs::read(lock_store.config_path()).unwrap(),
+        initial_cfg_bytes,
+        "locked config must not be overwritten"
+    );
+
+    let dl_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(lock_store.downloads_path())
+        .unwrap();
+    assert!(matches!(lock_store.load_downloads(), Err(MhsError::Io(_))));
+    drop(dl_lock);
+
+    let corrupt_baks: Vec<_> = std::fs::read_dir(&lock_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+        .collect();
+    assert!(
+        corrupt_baks.is_empty(),
+        "I/O lock errors must not create .corrupt.*.bak files: {corrupt_baks:?}"
+    );
 }
 
 #[test]

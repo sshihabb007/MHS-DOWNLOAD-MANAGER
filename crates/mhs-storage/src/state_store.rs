@@ -113,13 +113,7 @@ impl StateStore {
     /// Opens or initializes the persistence store with an explicit [`SecretsVault`] (for deterministic tests).
     pub fn with_vault(custom_dir: Option<&Path>, vault: SecretsVault) -> MhsResult<Self> {
         let base_dir = resolve_base_dir(custom_dir)?;
-        if base_dir.exists() && has_reparse_point_in_path(&base_dir) {
-            return Err(MhsError::PathUnsafe(format!(
-                "refusing NTFS reparse point in state directory: {}",
-                base_dir.display()
-            )));
-        }
-        std::fs::create_dir_all(&base_dir)?;
+        ensure_safe_dir_all(&base_dir)?;
 
         let config_path = base_dir.join(CONFIG_FILE);
         let downloads_path = base_dir.join(DOWNLOADS_FILE);
@@ -169,21 +163,24 @@ impl StateStore {
     }
 
     fn load_config_locked(&self) -> MhsResult<AppConfig> {
-        if self.config_path.exists() {
-            if has_reparse_point_in_path(&self.config_path) {
-                return Err(MhsError::PathUnsafe(format!(
-                    "refusing NTFS reparse point on config file: {}",
-                    self.config_path.display()
-                )));
-            }
-            if let Ok(raw_bytes) = std::fs::read(&self.config_path) {
+        if has_reparse_point_in_path(&self.config_path) {
+            return Err(MhsError::PathUnsafe(format!(
+                "refusing NTFS reparse point on config file: {}",
+                self.config_path.display()
+            )));
+        }
+
+        match std::fs::read(&self.config_path) {
+            Ok(raw_bytes) => {
                 let trimmed = strip_utf8_bom(&raw_bytes);
                 if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(trimmed) {
-                    self.normalize_loaded_config(&mut cfg);
+                    self.normalize_loaded_config(&mut cfg)?;
                     return Ok(cfg);
                 }
+                backup_corrupt_file_restricted(&self.config_path, &raw_bytes)?;
             }
-            backup_corrupt_file_if_exists(&self.config_path);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(MhsError::Io(e)),
         }
 
         let mut fresh = self.create_default_config();
@@ -195,7 +192,7 @@ impl StateStore {
                 .set_plain(generate_secure_random_hex_token(32));
         }
         let dwnl_dir = self.base_dir.join("DwnlData");
-        let _ = std::fs::create_dir_all(&dwnl_dir);
+        ensure_safe_dir_all(&dwnl_dir)?;
         self.save_config_locked(&fresh)?;
         Ok(fresh)
     }
@@ -217,7 +214,7 @@ impl StateStore {
         }
     }
 
-    fn normalize_loaded_config(&self, cfg: &mut AppConfig) {
+    fn normalize_loaded_config(&self, cfg: &mut AppConfig) -> MhsResult<()> {
         let downloads_root = user_downloads_root(&self.base_dir);
 
         if cfg.categories.is_empty() {
@@ -359,7 +356,7 @@ impl StateStore {
         }
         if cfg.temporary_directory.trim().is_empty() {
             let dwnl = self.base_dir.join("DwnlData");
-            let _ = std::fs::create_dir_all(&dwnl);
+            ensure_safe_dir_all(&dwnl)?;
             cfg.temporary_directory = dwnl.to_string_lossy().into_owned();
         }
 
@@ -370,6 +367,7 @@ impl StateStore {
         {
             cfg.local_bridge_token.set_plain(existing_tok);
         }
+        Ok(())
     }
 
     /// Atomically saves `shihab_config.json` with a restricted NTFS DACL, sealing any unsealed secrets
@@ -380,9 +378,7 @@ impl StateStore {
     }
 
     fn save_config_locked(&self, cfg: &AppConfig) -> MhsResult<()> {
-        if !self.base_dir.exists() {
-            std::fs::create_dir_all(&self.base_dir)?;
-        }
+        ensure_safe_dir_all(&self.base_dir)?;
 
         let mut to_save = cfg.clone();
         to_save.default_speed_unit = normalize_speed_unit(&to_save.default_speed_unit).to_string();
@@ -443,9 +439,6 @@ impl StateStore {
     /// an empty list.
     pub fn load_downloads(&self) -> MhsResult<Vec<DownloadItem>> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.downloads_path.exists() {
-            return Ok(Vec::new());
-        }
         if has_reparse_point_in_path(&self.downloads_path) {
             return Err(MhsError::PathUnsafe(format!(
                 "refusing NTFS reparse point on downloads database: {}",
@@ -453,18 +446,22 @@ impl StateStore {
             )));
         }
 
-        if let Ok(raw_bytes) = std::fs::read(&self.downloads_path) {
-            let trimmed = strip_utf8_bom(&raw_bytes);
-            if let Ok(mut db) = serde_json::from_slice::<DownloadDatabase>(trimmed) {
-                for item in &mut db.items {
-                    self.vault.unseal_download_lenient(item);
-                    item.normalize_after_load();
-                }
-                return Ok(db.items);
+        let raw_bytes = match std::fs::read(&self.downloads_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(MhsError::Io(e)),
+        };
+
+        let trimmed = strip_utf8_bom(&raw_bytes);
+        if let Ok(mut db) = serde_json::from_slice::<DownloadDatabase>(trimmed) {
+            for item in &mut db.items {
+                self.vault.unseal_download_lenient(item);
+                item.normalize_after_load();
             }
+            return Ok(db.items);
         }
 
-        backup_corrupt_file_if_exists(&self.downloads_path);
+        backup_corrupt_file_restricted(&self.downloads_path, &raw_bytes)?;
         Ok(Vec::new())
     }
 
@@ -475,9 +472,7 @@ impl StateStore {
     /// and `post_body` on private items when `keep_private` is `true`.
     pub fn save_downloads(&self, items: &[DownloadItem], keep_private: bool) -> MhsResult<()> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.base_dir.exists() {
-            std::fs::create_dir_all(&self.base_dir)?;
-        }
+        ensure_safe_dir_all(&self.base_dir)?;
 
         let db_ref = DownloadDatabaseRef {
             items,
@@ -491,34 +486,35 @@ impl StateStore {
     pub fn load_or_create_bridge_token(&self) -> MhsResult<String> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        if self.bridge_token_path.exists() {
-            if has_reparse_point_in_path(&self.bridge_token_path) {
-                return Err(MhsError::PathUnsafe(format!(
-                    "refusing NTFS reparse point on bridge.token: {}",
-                    self.bridge_token_path.display()
-                )));
-            }
-            if let Some(existing) = self.try_read_existing_bridge_token() {
-                let first_check = {
-                    let last = self
-                        .last_persisted_bridge_token
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    last.is_none()
-                };
-                if first_check {
-                    let _ = mhs_win32::acl::apply_restricted_file_acl(&self.bridge_token_path);
-                    let mut last = self
-                        .last_persisted_bridge_token
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *last = Some(existing.clone());
-                }
-                return Ok(existing);
-            }
+        if has_reparse_point_in_path(&self.bridge_token_path) {
+            return Err(MhsError::PathUnsafe(format!(
+                "refusing NTFS reparse point on bridge.token: {}",
+                self.bridge_token_path.display()
+            )));
         }
 
-        std::fs::create_dir_all(&self.base_dir)?;
+        if self.bridge_token_path.exists()
+            && let Some(existing) = self.try_read_existing_bridge_token()
+        {
+            let first_check = {
+                let last = self
+                    .last_persisted_bridge_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                last.is_none()
+            };
+            if first_check {
+                let _ = mhs_win32::acl::apply_restricted_file_acl(&self.bridge_token_path);
+                let mut last = self
+                    .last_persisted_bridge_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *last = Some(existing.clone());
+            }
+            return Ok(existing);
+        }
+
+        ensure_safe_dir_all(&self.base_dir)?;
         let mut cfg = self.load_config_locked()?;
         let token = if !cfg.local_bridge_token.expose().trim().is_empty() {
             let tok = cfg.local_bridge_token.expose().trim().to_string();
@@ -598,9 +594,25 @@ fn user_downloads_root(fallback_base: &Path) -> PathBuf {
     fallback_base.join("Downloads")
 }
 
-fn backup_corrupt_file_if_exists(path: &Path) {
-    if !path.exists() || has_reparse_point_in_path(path) {
-        return;
+fn ensure_safe_dir_all(dir: &Path) -> MhsResult<()> {
+    if has_reparse_point_in_path(dir) {
+        return Err(MhsError::PathUnsafe(format!(
+            "refusing NTFS reparse point in directory path: {}",
+            dir.display()
+        )));
+    }
+    if !dir.is_dir() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn backup_corrupt_file_restricted(path: &Path, raw_bytes: &[u8]) -> MhsResult<()> {
+    if has_reparse_point_in_path(path) {
+        return Err(MhsError::PathUnsafe(format!(
+            "refusing NTFS reparse point on corrupt source file: {}",
+            path.display()
+        )));
     }
     let ts = Utc::now().format("%Y%m%d%H%M%S");
     let mut name = path
@@ -609,9 +621,16 @@ fn backup_corrupt_file_if_exists(path: &Path) {
         .unwrap_or_else(|| std::ffi::OsString::from("corrupt"));
     name.push(format!(".corrupt.{ts}.bak"));
     let bak_path = path.with_file_name(name);
-    if !has_reparse_point_in_path(&bak_path) {
-        let _ = std::fs::copy(path, bak_path);
+    if has_reparse_point_in_path(&bak_path) {
+        return Err(MhsError::PathUnsafe(format!(
+            "refusing NTFS reparse point on corrupt backup path: {}",
+            bak_path.display()
+        )));
     }
+    let mut file = create_restricted_file(&bak_path).map_err(map_win32)?;
+    file.write_all(raw_bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn secret_ready_for_direct_serialize(secret: &SecretString) -> bool {
