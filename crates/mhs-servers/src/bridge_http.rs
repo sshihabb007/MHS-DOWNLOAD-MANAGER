@@ -6,6 +6,7 @@ use std::os::windows::io::AsRawSocket;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -53,6 +54,10 @@ pub const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_RELAY_BINARY_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum concurrent accepted bridge TCP connections (`32`).
 pub const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 32;
+/// Default per-frame request body read timeout (`20s`) before returning `408 Request Timeout`.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default socket write-progress stall timeout (`20s`) before disconnecting a stalled reader.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_BIND_RETRIES: usize = 25;
@@ -245,6 +250,8 @@ pub struct BridgeServerOptions {
     pub bind_addr: SocketAddr,
     pub max_bind_retries: usize,
     pub bind_retry_delay: Duration,
+    pub body_read_timeout: Duration,
+    pub write_timeout: Duration,
     pub use_ambient_app_paths: bool,
     pub extra_pinned_extension_ids: Vec<String>,
     pub extra_extension_dirs: Vec<PathBuf>,
@@ -259,6 +266,8 @@ impl Default for BridgeServerOptions {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_BRIDGE_PORT),
             max_bind_retries: DEFAULT_BIND_RETRIES,
             bind_retry_delay: DEFAULT_BIND_RETRY_DELAY,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             use_ambient_app_paths: true,
             extra_pinned_extension_ids: Vec::new(),
             extra_extension_dirs: Vec::new(),
@@ -339,6 +348,8 @@ struct PinnedOriginsCache {
 struct BridgeState {
     kernel: Arc<AppKernel>,
     hooks: BridgeHooks,
+    body_read_timeout: Duration,
+    write_timeout: Duration,
     use_ambient_app_paths: bool,
     extra_pinned_extension_ids: Vec<String>,
     extra_extension_dirs: Vec<PathBuf>,
@@ -380,6 +391,8 @@ pub async fn start_bridge_server_with_options(
     let state = Arc::new(BridgeState {
         kernel,
         hooks: options.hooks,
+        body_read_timeout: options.body_read_timeout,
+        write_timeout: options.write_timeout,
         use_ambient_app_paths: options.use_ambient_app_paths,
         extra_pinned_extension_ids: options.extra_pinned_extension_ids,
         extra_extension_dirs: options.extra_extension_dirs,
@@ -491,6 +504,101 @@ fn try_bind_once(addr: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr, 
     Ok((listener, local_addr, raw_socket))
 }
 
+struct TimeoutWriteStream<S> {
+    inner: S,
+    write_timeout: Duration,
+    write_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> TimeoutWriteStream<S> {
+    fn new(inner: S, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_timer: None,
+        }
+    }
+
+    /// Arms a deadline only when an `AsyncWrite` operation stalls in `Poll::Pending`, clearing it on progress.
+    fn poll_write_op<T>(
+        timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+        write_timeout: Duration,
+        cx: &mut Context<'_>,
+        res: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        match res {
+            Poll::Ready(out) => {
+                *timer = None;
+                Poll::Ready(out)
+            }
+            Poll::Pending => {
+                let sleep =
+                    timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(write_timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    *timer = None;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "bridge socket write progress timed out",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TimeoutWriteStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutWriteStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let timeout = this.write_timeout;
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        Self::poll_write_op(&mut this.write_timer, timeout, cx, res)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let timeout = this.write_timeout;
+        let res = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        Self::poll_write_op(&mut this.write_timer, timeout, cx, res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let timeout = this.write_timeout;
+        let res = Pin::new(&mut this.inner).poll_flush(cx);
+        Self::poll_write_op(&mut this.write_timer, timeout, cx, res)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        let timeout = this.write_timeout;
+        let res = Pin::new(&mut this.inner).poll_shutdown(cx);
+        Self::poll_write_op(&mut this.write_timer, timeout, cx, res)
+    }
+}
+
 async fn serve_bridge_connection(
     stream: TcpStream,
     state: Arc<BridgeState>,
@@ -499,7 +607,7 @@ async fn serve_bridge_connection(
     permit: OwnedSemaphorePermit,
 ) {
     let _permit = permit;
-    let io = TokioIo::new(stream);
+    let io = TokioIo::new(TimeoutWriteStream::new(stream, state.write_timeout));
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = state.clone();
         let rt = router.clone();
@@ -649,26 +757,40 @@ async fn handle_bridge_request(
     }
 
     let (mut parts, incoming_body) = req.into_parts();
-    let body_bytes =
-        match read_bounded_incoming_body(incoming_body, declared_len, max_body_allowed).await {
-            Ok(b) => b,
-            Err(BodyReadError::TooLarge) => {
-                return finalized_json_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"ok":false,"message":"Payload exceeds bridge limit"}"#,
-                    allowed_cors_origin.as_deref(),
-                    true,
-                );
-            }
-            Err(BodyReadError::Truncated) => {
-                return finalized_json_response(
-                    StatusCode::BAD_REQUEST,
-                    r#"{"ok":false,"message":"Truncated request body"}"#,
-                    allowed_cors_origin.as_deref(),
-                    true,
-                );
-            }
-        };
+    let body_bytes = match read_bounded_incoming_body(
+        incoming_body,
+        declared_len,
+        max_body_allowed,
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return finalized_json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                r#"{"ok":false,"message":"Payload exceeds bridge limit"}"#,
+                allowed_cors_origin.as_deref(),
+                true,
+            );
+        }
+        Err(BodyReadError::Truncated) => {
+            return finalized_json_response(
+                StatusCode::BAD_REQUEST,
+                r#"{"ok":false,"message":"Truncated request body"}"#,
+                allowed_cors_origin.as_deref(),
+                true,
+            );
+        }
+        Err(BodyReadError::TimedOut) => {
+            return finalized_json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                r#"{"ok":false,"message":"Request body read timed out"}"#,
+                allowed_cors_origin.as_deref(),
+                true,
+            );
+        }
+    };
 
     if let Some(new_uri) = normalize_uri_path_lowercase(&parts.uri, &clean_path) {
         parts.uri = new_uri;
@@ -1012,17 +1134,28 @@ fn parse_content_length_header(headers: &HeaderMap) -> Result<Option<usize>, ()>
 enum BodyReadError {
     TooLarge,
     Truncated,
+    TimedOut,
 }
 
 async fn read_bounded_incoming_body(
     mut body: Incoming,
     declared_len: Option<usize>,
     max_bytes: usize,
+    body_read_timeout: Duration,
 ) -> Result<Bytes, BodyReadError> {
     let initial_cap = declared_len.unwrap_or(0).min(64 * 1024);
     let mut buf = Vec::with_capacity(initial_cap);
 
-    while let Some(frame_res) = futures_util_poll_frame(&mut body).await {
+    loop {
+        let frame_opt =
+            match tokio::time::timeout(body_read_timeout, futures_util_poll_frame(&mut body)).await
+            {
+                Ok(opt) => opt,
+                Err(_) => return Err(BodyReadError::TimedOut),
+            };
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
         let frame = frame_res.map_err(|_| BodyReadError::Truncated)?;
         if let Ok(data) = frame.into_data() {
             if buf.len().saturating_add(data.len()) > max_bytes {

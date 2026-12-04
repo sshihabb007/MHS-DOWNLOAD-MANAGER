@@ -22,6 +22,7 @@ use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::{acquire_installer_mutex, is_handle_inheritable};
 use reqwest::Method;
 use serde_json::{Value, json};
+use socket2::SockRef;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -135,7 +136,10 @@ async fn send_raw_http(port: u16, raw_request: &[u8]) -> (u16, String, Vec<u8>) 
         .expect("connect loopback");
     stream.write_all(raw_request).await.expect("write raw req");
     stream.flush().await.expect("flush raw req");
+    read_raw_http_response(&mut stream).await
+}
 
+async fn read_raw_http_response(stream: &mut TcpStream) -> (u16, String, Vec<u8>) {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let header_end;
@@ -1603,4 +1607,378 @@ async fn d1_bridge_bind_retries_until_previous_listener_releases_port() {
     .await;
     assert_eq!(handle.port(), port);
     handle.shutdown_wait().await;
+}
+
+// ---------------------------------------------------------------------------
+// Round 1 Security & Framing Regressions (Bridge Timeouts + Native HTTP Client)
+// ---------------------------------------------------------------------------
+
+async fn assert_33rd_bridge_slot_rejected(port: u16) {
+    let mut extra = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("connect 33rd");
+    let req33 =
+        format!("GET /shihab/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let _ = extra.write_all(req33.as_bytes()).await;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(500), extra.read(&mut buf))
+        .await
+        .expect("33rd connection must not hang waiting for a slot")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "33rd connection beyond 32 max must be closed");
+}
+
+#[tokio::test]
+async fn round1_bridge_stalled_body_408_and_stalled_read_write_timeout_free_slots() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+    let token = store.load_or_create_bridge_token().expect("bridge token");
+
+    let handle = start_isolated_bridge(
+        kernel,
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            body_read_timeout: Duration::from_millis(160),
+            write_timeout: Duration::from_millis(160),
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = handle.port();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("no-pool reqwest client");
+
+    // 0. Idle Notify long-poll (> write_timeout & body_read_timeout) MUST NOT prematurely time out.
+    let long_poll_resp = client
+        .get(format!(
+            "http://127.0.0.1:{port}/shihab/relay-jobs?wait=420"
+        ))
+        .header("X-MHS-Bridge-Token", &token)
+        .send()
+        .await
+        .expect("idle long-poll request");
+    assert_eq!(long_poll_resp.status().as_u16(), 200);
+    let lp_json: Value = long_poll_resp.json().await.expect("long-poll json");
+    assert_eq!(lp_json["jobs"], json!([]));
+
+    // Hold 31 active slots via idle long-poll requests.
+    let mut held_slots = Vec::with_capacity(MAX_CONCURRENT_BRIDGE_CONNECTIONS - 1);
+    for _ in 0..(MAX_CONCURRENT_BRIDGE_CONNECTIONS - 1) {
+        let mut s = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect("connect held slot");
+        let req = format!(
+            "GET /shihab/relay-jobs?wait=25000 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-MHS-Bridge-Token: {token}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        held_slots.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. Stalled POST /shihab/capture body after headers on slot 32 -> 408 + slot immediately freed.
+    let mut stalled_body = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("connect stalled body client");
+    let partial_req = format!(
+        "POST /shihab/capture HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-MHS-Bridge-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 256\r\n\r\n{{\"url\":\"https://example.com"
+    );
+    stalled_body
+        .write_all(partial_req.as_bytes())
+        .await
+        .expect("write partial POST");
+    stalled_body.flush().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_33rd_bridge_slot_rejected(port).await;
+
+    let (status_408, head_408, body_408) = read_raw_http_response(&mut stalled_body).await;
+    assert_eq!(status_408, 408);
+    assert!(
+        head_408.to_ascii_lowercase().contains("connection: close"),
+        "408 response must include Connection: close, got:\n{head_408}"
+    );
+    let json_408: Value = serde_json::from_slice(&body_408).expect("408 JSON");
+    assert_eq!(json_408["ok"], json!(false));
+    assert_eq!(json_408["message"], json!("Request body read timed out"));
+
+    // Wait briefly for connection teardown and verify slot 32 is free even while stalled_body stays in scope.
+    let ping_after_408 = client
+        .get(format!("http://127.0.0.1:{port}/shihab/ping"))
+        .header("Connection", "close")
+        .send()
+        .await
+        .expect("ping after 408 must succeed once slot is freed");
+    assert_eq!(ping_after_408.status().as_u16(), 200);
+    let _ = ping_after_408.text().await;
+    drop(stalled_body);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Stalled-read pipelined client hits write_timeout, disconnects, and frees slot 32.
+    let stalled_reader = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("connect stalled reader");
+    let _ = SockRef::from(&stalled_reader).set_recv_buffer_size(1024);
+    let (held_read_half, mut write_half) = stalled_reader.into_split();
+
+    let writer_cancel = CancellationToken::new();
+    let writer_cancel_ref = writer_cancel.clone();
+    let pipelined_batch =
+        format!("GET /shihab/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").repeat(200);
+    let writer_task = tokio::spawn(async move {
+        for _ in 0..80 {
+            tokio::select! {
+                biased;
+                _ = writer_cancel_ref.cancelled() => return,
+                res = write_half.write_all(pipelined_batch.as_bytes()) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        writer_cancel_ref.cancelled().await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_33rd_bridge_slot_rejected(port).await;
+
+    // Wait past write_timeout (160ms): server must disconnect stalled_reader and free slot 32.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{port}/shihab/ping"))
+            .send()
+            .await
+            && resp.status().as_u16() == 200
+        {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "stalled-read connection must hit write_timeout, disconnect, and free its semaphore slot"
+    );
+
+    writer_cancel.cancel();
+    let _ = writer_task.await;
+    drop(held_read_half);
+    drop(held_slots);
+    handle.shutdown_wait().await;
+}
+
+async fn spawn_mock_http_once(chunks: Vec<Vec<u8>>) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut req_buf)).await;
+            for piece in chunks {
+                if sock.write_all(&piece).await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+    (port, server_task)
+}
+
+async fn run_native_ping_against_mock(store: Arc<StateStore>, chunks: Vec<Vec<u8>>) -> Value {
+    let (port, server_task) = spawn_mock_http_once(chunks).await;
+    let mut opts = NativeHostOptions::new(port, Some(store.base_dir().to_path_buf()));
+    opts.store = Some(store);
+
+    let stdin_bytes = encode_native_frame(r#"{"action":"ping"}"#);
+    let (exit_code, stdout_bytes) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let code = run_native_messaging_loop_with_io(Cursor::new(stdin_bytes), &mut out, &opts)
+            .expect("native loop");
+        (code, out)
+    })
+    .await
+    .expect("spawn_blocking join");
+    let _ = server_task.await;
+
+    assert_eq!(exit_code, 0);
+    let mut frames = decode_native_frames(&stdout_bytes);
+    assert_eq!(frames.len(), 1);
+    frames.pop().unwrap()
+}
+
+#[tokio::test]
+async fn round1_native_host_strict_chunked_trailers_and_truncation_oversize_rejections() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, _kernel) = make_test_kernel(&tmp);
+
+    // 1. Valid multi-chunk Transfer-Encoding: chunked with extensions, split header CRLFCRLF, and trailers
+    let p1 = b"{\"ok\":true,\"app\":\"";
+    let p2 = b"MHS Download Manager\",\"port\":45779}";
+    let chunked_ok_resp = vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r"
+            .to_vec(),
+        format!(
+            "\n{:x};ext=1\r\n{}\r\n{:x};foo=bar\r\n{}\r\n0;end=yes\r\nX-Checksum: 1234abcd\r\nX-Trailer: ok\r\n\r\n",
+            p1.len(),
+            std::str::from_utf8(p1).unwrap(),
+            p2.len(),
+            std::str::from_utf8(p2).unwrap(),
+        )
+        .into_bytes(),
+    ];
+    let ok_reply = run_native_ping_against_mock(store.clone(), chunked_ok_resp).await;
+    assert_eq!(ok_reply["ok"], json!(true));
+    assert_eq!(ok_reply["app"], json!("MHS Download Manager"));
+    assert_eq!(ok_reply["port"], json!(45779));
+
+    // 1b. Valid Transfer-Encoding: chunked with empty trailer section (0\r\n\r\n)
+    let empty_trailer_body = br#"{"ok":true,"app":"MHS Download Manager"}"#;
+    let empty_trailer_resp = vec![
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            empty_trailer_body.len(),
+            std::str::from_utf8(empty_trailer_body).unwrap(),
+        )
+        .into_bytes(),
+    ];
+    let empty_trailer_ok = run_native_ping_against_mock(store.clone(), empty_trailer_resp).await;
+    assert_eq!(empty_trailer_ok["ok"], json!(true));
+
+    // 2. Truncated Content-Length response MUST fail closed (never forwarding partial JSON)
+    let truncated_cl = vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"ok\":true,\"app\":\"partial".to_vec(),
+    ];
+    let cl_err = run_native_ping_against_mock(store.clone(), truncated_cl).await;
+    assert_eq!(cl_err["ok"], json!(false));
+    assert!(
+        cl_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("truncated"),
+        "expected truncated error message, got {cl_err}"
+    );
+
+    // 3a. Unterminated chunked stream (missing 0\r\n\r\n) MUST fail closed
+    let valid_part = br#"{"ok":true,"app":"partial"}"#;
+    let unterminated_chunked = vec![
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            valid_part.len(),
+            std::str::from_utf8(valid_part).unwrap(),
+        )
+        .into_bytes(),
+    ];
+    let chunk_trunc_err = run_native_ping_against_mock(store.clone(), unterminated_chunked).await;
+    assert_eq!(chunk_trunc_err["ok"], json!(false));
+    assert!(
+        chunk_trunc_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("truncated chunked"),
+        "expected truncated chunked error, got {chunk_trunc_err}"
+    );
+
+    // 3b. Missing trailing CRLF after data chunk payload MUST fail closed
+    let missing_crlf_chunk = vec![
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}0\r\n\r\n",
+            valid_part.len(),
+            std::str::from_utf8(valid_part).unwrap(),
+        )
+        .into_bytes(),
+    ];
+    let crlf_err = run_native_ping_against_mock(store.clone(), missing_crlf_chunk).await;
+    assert_eq!(crlf_err["ok"], json!(false));
+    assert!(
+        crlf_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing CRLF"),
+        "expected missing CRLF error, got {crlf_err}"
+    );
+
+    // 3c. Unterminated chunked trailer block (missing final \r\n) MUST fail closed
+    let truncated_trailer = vec![
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\nX-Incomplete: 1\r\n",
+            valid_part.len(),
+            std::str::from_utf8(valid_part).unwrap(),
+        )
+        .into_bytes(),
+    ];
+    let trailer_err = run_native_ping_against_mock(store.clone(), truncated_trailer).await;
+    assert_eq!(trailer_err["ok"], json!(false));
+    assert!(
+        trailer_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("truncated chunked"),
+        "expected truncated trailer rejection, got {trailer_err}"
+    );
+
+    // 4a. Oversized > 64 KiB response headers rejected
+    let oversized_hdr = format!(
+        "HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n{{\"ok\":true}}",
+        "A".repeat(66 * 1024)
+    );
+    let hdr_err =
+        run_native_ping_against_mock(store.clone(), vec![oversized_hdr.into_bytes()]).await;
+    assert_eq!(hdr_err["ok"], json!(false));
+    assert!(
+        hdr_err["message"].as_str().unwrap_or("").contains("64 KiB"),
+        "expected 64 KiB header error, got {hdr_err}"
+    );
+
+    // 4b. Oversized > 4 MiB Content-Length rejected immediately at header parse time
+    let oversized_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n{\"ok\":true}".to_vec();
+    let cl_over_err = run_native_ping_against_mock(store.clone(), vec![oversized_cl]).await;
+    assert_eq!(cl_over_err["ok"], json!(false));
+    assert!(
+        cl_over_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("4 MiB"),
+        "expected 4 MiB Content-Length error, got {cl_over_err}"
+    );
+
+    // 4c. Oversized > 4 MiB streaming response (no Content-Length) rejected
+    let mut streaming_chunks = vec![b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec()];
+    let one_mib = vec![b' '; 1024 * 1024];
+    streaming_chunks.push(one_mib.clone());
+    streaming_chunks.push(one_mib.clone());
+    streaming_chunks.push(one_mib.clone());
+    streaming_chunks.push(one_mib);
+    streaming_chunks.push(b"{}".to_vec());
+    let stream_over_err = run_native_ping_against_mock(store.clone(), streaming_chunks).await;
+    assert_eq!(stream_over_err["ok"], json!(false));
+    assert!(
+        stream_over_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("4 MiB"),
+        "expected 4 MiB streaming error, got {stream_over_err}"
+    );
+
+    // 4d. Oversized > 4 MiB Transfer-Encoding: chunked declared chunk length rejected immediately
+    let chunked_over =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400001\r\n{}".to_vec();
+    let chunk_over_err = run_native_ping_against_mock(store, vec![chunked_over]).await;
+    assert_eq!(chunk_over_err["ok"], json!(false));
+    assert!(
+        chunk_over_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("4 MiB"),
+        "expected 4 MiB chunked error, got {chunk_over_err}"
+    );
 }

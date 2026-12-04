@@ -23,6 +23,7 @@ pub const MAX_NATIVE_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const INSTALLER_UPDATING_MESSAGE: &str =
     "MHS Download Manager is updating; please retry in a moment.";
 
+const MAX_NATIVE_HTTP_HEADER_BYTES: usize = 65_536;
 const MAX_NATIVE_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LAUNCH_POLL_TIMEOUT: Duration = Duration::from_millis(3200);
 const DEFAULT_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -425,46 +426,50 @@ fn http_loopback_request(
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read failed: {e}")),
         };
-        if raw.len().saturating_add(n) > MAX_NATIVE_HTTP_RESPONSE_BYTES {
+        if raw.len().saturating_add(n)
+            > MAX_NATIVE_HTTP_HEADER_BYTES + MAX_NATIVE_HTTP_RESPONSE_BYTES + 512 * 1024
+        {
             return Err("bridge HTTP response exceeded 4 MiB limit".to_string());
         }
+        let prev_len = raw.len();
         raw.extend_from_slice(&chunk[..n]);
 
-        if header_end.is_none()
-            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            header_end = Some(pos);
-            let head_str = String::from_utf8_lossy(&raw[..pos]);
-            status_code = head_str
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|c| c.parse::<u16>().ok())
-                .ok_or_else(|| "invalid HTTP status line".to_string())?;
-            for line in head_str.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    let k_trim = k.trim();
-                    let v_trim = v.trim();
-                    if k_trim.eq_ignore_ascii_case("content-length") {
-                        content_len = v_trim.parse::<usize>().ok();
-                    } else if k_trim.eq_ignore_ascii_case("transfer-encoding")
-                        && v_trim.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
-                    }
+        if header_end.is_none() {
+            let scan_from = prev_len.saturating_sub(3);
+            if let Some(rel) = find_subslice(&raw[scan_from..], b"\r\n\r\n") {
+                let pos = scan_from + rel;
+                if pos + 4 > MAX_NATIVE_HTTP_HEADER_BYTES {
+                    return Err("bridge HTTP response headers exceeded 64 KiB limit".to_string());
                 }
+                let (parsed_status, parsed_len, parsed_chunked) =
+                    parse_http_response_headers(&raw[..pos])?;
+                header_end = Some(pos);
+                status_code = parsed_status;
+                content_len = parsed_len;
+                is_chunked = parsed_chunked;
+            } else if raw.len() >= MAX_NATIVE_HTTP_HEADER_BYTES {
+                return Err("bridge HTTP response headers exceeded 64 KiB limit".to_string());
             }
         }
 
         if let Some(h_end) = header_end {
-            let body_len = raw.len().saturating_sub(h_end + 4);
-            if let Some(expected) = content_len
-                && body_len >= expected
-            {
-                break;
-            }
-            if is_chunked && is_chunked_complete(&raw[h_end + 4..]) {
-                break;
+            let body_slice = &raw[h_end + 4..];
+            if is_chunked {
+                match check_chunked_status(body_slice) {
+                    ChunkedParseState::Complete => break,
+                    ChunkedParseState::Malformed(msg) => return Err(msg),
+                    ChunkedParseState::Incomplete => {
+                        if body_slice.len() > MAX_NATIVE_HTTP_RESPONSE_BYTES + 512 * 1024 {
+                            return Err("chunked response exceeded 4 MiB limit".to_string());
+                        }
+                    }
+                }
+            } else if let Some(expected) = content_len {
+                if body_slice.len() >= expected {
+                    break;
+                }
+            } else if body_slice.len() > MAX_NATIVE_HTTP_RESPONSE_BYTES {
+                return Err("bridge HTTP response exceeded 4 MiB limit".to_string());
             }
         }
     }
@@ -476,8 +481,13 @@ fn http_loopback_request(
     let decoded_body = if is_chunked {
         decode_chunked_body(raw_body)?
     } else if let Some(expected) = content_len {
-        let take = expected.min(raw_body.len());
-        raw_body[..take].to_vec()
+        if raw_body.len() < expected {
+            return Err(format!(
+                "truncated bridge HTTP response body: expected {expected} bytes, got {}",
+                raw_body.len()
+            ));
+        }
+        raw_body[..expected].to_vec()
     } else {
         raw_body.to_vec()
     };
@@ -487,52 +497,189 @@ fn http_loopback_request(
     Ok((status_code, body_str))
 }
 
-fn is_chunked_complete(mut input: &[u8]) -> bool {
-    while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
-        let Ok(size_line) = std::str::from_utf8(&input[..crlf]) else {
-            return false;
-        };
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            return false;
-        };
-        input = &input[crlf + 2..];
-        if chunk_len == 0 {
-            return input.starts_with(b"\r\n");
-        }
-        if input.len() < chunk_len + 2 {
-            return false;
-        }
-        input = &input[chunk_len + 2..];
-    }
-    false
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
-        let size_line =
-            std::str::from_utf8(&input[..crlf]).map_err(|_| "non-UTF8 chunk header".to_string())?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len =
-            usize::from_str_radix(hex_part, 16).map_err(|_| "invalid chunk size".to_string())?;
-        input = &input[crlf + 2..];
-        if chunk_len == 0 {
-            break;
+fn parse_http_response_headers(head_bytes: &[u8]) -> Result<(u16, Option<usize>, bool), String> {
+    let head_str = std::str::from_utf8(head_bytes)
+        .map_err(|_| "non-UTF8 HTTP response headers".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status line".to_string())?;
+
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err("malformed HTTP response header line".to_string());
         }
-        if input.len() < chunk_len {
-            return Err("truncated chunked response body".to_string());
+        if line.is_empty() {
+            continue;
         }
-        if out.len().saturating_add(chunk_len) > MAX_NATIVE_HTTP_RESPONSE_BYTES {
-            return Err("chunked response exceeded 4 MiB limit".to_string());
-        }
-        out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
+        if let Some((k, v)) = line.split_once(':') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if k_trim.eq_ignore_ascii_case("content-length") {
+                if v_trim.is_empty() || !v_trim.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid Content-Length header".to_string());
+                }
+                let parsed = v_trim.parse::<usize>().map_err(|_| {
+                    "bridge HTTP response Content-Length exceeded 4 MiB limit".to_string()
+                })?;
+                if parsed > MAX_NATIVE_HTTP_RESPONSE_BYTES {
+                    return Err(
+                        "bridge HTTP response Content-Length exceeded 4 MiB limit".to_string()
+                    );
+                }
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length headers".to_string());
+                    }
+                } else {
+                    content_len = Some(parsed);
+                }
+            } else if k_trim.eq_ignore_ascii_case("transfer-encoding")
+                && v_trim
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            }
         }
     }
-    Ok(out)
+
+    if is_chunked && content_len.is_some() {
+        return Err("conflicting Transfer-Encoding and Content-Length headers".to_string());
+    }
+
+    Ok((status_code, content_len, is_chunked))
+}
+
+enum ChunkedParseState {
+    Complete,
+    Incomplete,
+    Malformed(String),
+}
+
+fn check_chunked_status(input: &[u8]) -> ChunkedParseState {
+    parse_chunked_body(input, None)
+}
+
+fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match parse_chunked_body(input, Some(&mut out)) {
+        ChunkedParseState::Complete => Ok(out),
+        ChunkedParseState::Incomplete => Err("truncated chunked response body".to_string()),
+        ChunkedParseState::Malformed(msg) => Err(msg),
+    }
+}
+
+fn parse_chunked_body(mut input: &[u8], mut out: Option<&mut Vec<u8>>) -> ChunkedParseState {
+    let mut total_decoded: usize = 0;
+
+    while let Some(crlf) = find_subslice(input, b"\r\n") {
+        let line_bytes = &input[..crlf];
+        if line_bytes.contains(&b'\n') || line_bytes.contains(&b'\r') {
+            return ChunkedParseState::Malformed("bare CR/LF in chunk header".to_string());
+        }
+        let Ok(size_line) = std::str::from_utf8(line_bytes) else {
+            return ChunkedParseState::Malformed("non-UTF8 chunk header".to_string());
+        };
+        let hex_raw = size_line.split(';').next().unwrap_or("");
+        let hex_part = hex_raw.trim_matches(|c| c == ' ' || c == '\t');
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ChunkedParseState::Malformed("invalid chunk size".to_string());
+        }
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return ChunkedParseState::Malformed("chunk size overflow".to_string());
+        };
+
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            if input.starts_with(b"\r\n") {
+                return ChunkedParseState::Complete;
+            }
+            if input.starts_with(b"\n") {
+                return ChunkedParseState::Malformed(
+                    "invalid CR/LF after terminating zero chunk".to_string(),
+                );
+            }
+            if let Some(end_pos) = find_subslice(input, b"\r\n\r\n") {
+                if end_pos + 4 > MAX_NATIVE_HTTP_HEADER_BYTES {
+                    return ChunkedParseState::Malformed(
+                        "chunked trailers exceeded 64 KiB limit".to_string(),
+                    );
+                }
+                let Ok(trailer_str) = std::str::from_utf8(&input[..end_pos]) else {
+                    return ChunkedParseState::Malformed("non-UTF8 chunked trailers".to_string());
+                };
+                for line in trailer_str.split("\r\n") {
+                    if line.is_empty()
+                        || line.contains('\r')
+                        || line.contains('\n')
+                        || !line.contains(':')
+                    {
+                        return ChunkedParseState::Malformed(
+                            "malformed chunked trailer header".to_string(),
+                        );
+                    }
+                }
+                return ChunkedParseState::Complete;
+            }
+            if input.len() >= MAX_NATIVE_HTTP_HEADER_BYTES {
+                return ChunkedParseState::Malformed(
+                    "chunked trailers exceeded 64 KiB limit".to_string(),
+                );
+            }
+            return ChunkedParseState::Incomplete;
+        }
+
+        let Some(next_total) = total_decoded.checked_add(chunk_len) else {
+            return ChunkedParseState::Malformed(
+                "chunked response exceeded 4 MiB limit".to_string(),
+            );
+        };
+        if next_total > MAX_NATIVE_HTTP_RESPONSE_BYTES {
+            return ChunkedParseState::Malformed(
+                "chunked response exceeded 4 MiB limit".to_string(),
+            );
+        }
+        total_decoded = next_total;
+
+        let Some(needed) = chunk_len.checked_add(2) else {
+            return ChunkedParseState::Malformed("chunk size overflow".to_string());
+        };
+        if input.len() < needed {
+            if input.len() > chunk_len && input[chunk_len] != b'\r' {
+                return ChunkedParseState::Malformed(
+                    "missing CRLF after chunk payload".to_string(),
+                );
+            }
+            return ChunkedParseState::Incomplete;
+        }
+        if &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return ChunkedParseState::Malformed("missing CRLF after chunk payload".to_string());
+        }
+
+        if let Some(buf) = out.as_deref_mut() {
+            buf.extend_from_slice(&input[..chunk_len]);
+        }
+        input = &input[needed..];
+    }
+
+    if input.len() >= MAX_NATIVE_HTTP_HEADER_BYTES {
+        return ChunkedParseState::Malformed(
+            "chunked header line exceeded 64 KiB limit".to_string(),
+        );
+    }
+    ChunkedParseState::Incomplete
 }
 
 fn build_native_error_json(message: &str) -> String {
