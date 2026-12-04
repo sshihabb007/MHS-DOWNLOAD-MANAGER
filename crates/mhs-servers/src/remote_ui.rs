@@ -25,7 +25,7 @@ use mhs_app::{AddDownloadRequest, AppKernel, StatusFilter};
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::format::{format_bytes, format_speed_with_suffix};
 use mhs_core::models::{AppConfig, PairedRemoteDevice};
-use mhs_core::ssrf::validate_external_uri;
+use mhs_core::ssrf::{is_disallowed_hostname, validate_external_uri};
 use mhs_engine::MAIN_QUEUE_NAME;
 use mhs_net::{AdapterSource, Win32AdapterSource};
 use mhs_storage::{generate_random_eight_digit_code, generate_secure_random_hex_token};
@@ -213,7 +213,6 @@ struct RemoteState {
     extra_allowed_hosts: Vec<String>,
     hosts_cache: Mutex<LocalHostsCache>,
     rate_limiter: Mutex<PairRateLimiter>,
-    config_lock: Mutex<()>,
     connection_gate: Arc<Semaphore>,
 }
 
@@ -242,17 +241,16 @@ pub fn is_pairing_code_valid_not_expired(cfg: &AppConfig, now_utc: DateTime<Utc>
 
 /// Ensures `cfg` holds an active non-expired 8-digit pairing code, rotating & persisting when missing, expired, or `force_rotate`.
 pub fn ensure_fresh_pairing_code(kernel: &AppKernel, force_rotate: bool) -> MhsResult<String> {
-    let mut cfg = kernel.config_snapshot();
-    let now = Utc::now();
-    let valid = !force_rotate && is_pairing_code_valid_not_expired(&cfg, now);
-    if valid {
-        return Ok(cfg.remote_pairing_code);
-    }
-    let code = generate_random_eight_digit_code();
-    cfg.remote_pairing_code = code.clone();
-    cfg.remote_pairing_expires_utc = (now + ChronoDuration::minutes(10)).to_rfc3339();
-    kernel.update_config(cfg)?;
-    Ok(code)
+    kernel.try_modify_config(|cfg| {
+        let now = Utc::now();
+        if !force_rotate && is_pairing_code_valid_not_expired(cfg, now) {
+            return Ok((false, cfg.remote_pairing_code.clone()));
+        }
+        let code = generate_random_eight_digit_code();
+        cfg.remote_pairing_code = code.clone();
+        cfg.remote_pairing_expires_utc = (now + ChronoDuration::minutes(10)).to_rfc3339();
+        Ok((true, code))
+    })
 }
 
 /// Returns the primary non-loopback up IPv4 LAN address (falling back to `"127.0.0.1"`).
@@ -363,7 +361,6 @@ pub async fn start_remote_ui_server_with_options(
             loaded_at: None,
         }),
         rate_limiter: Mutex::new(PairRateLimiter::new()),
-        config_lock: Mutex::new(()),
         connection_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_CONNECTIONS)),
     });
 
@@ -668,13 +665,12 @@ fn handle_pair(
         SaveFailed(String),
     }
 
-    let outcome = {
-        let _cfg_guard = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = state.kernel.config_snapshot();
+    let outcome = match state.kernel.try_modify_config(|cfg| {
         let now = Utc::now();
-        if !is_pairing_code_valid_not_expired(&cfg, now) {
-            PairOutcome::Expired
-        } else if !submitted_code.is_empty()
+        if !is_pairing_code_valid_not_expired(cfg, now) {
+            return Ok((false, PairOutcome::Expired));
+        }
+        if !submitted_code.is_empty()
             && constant_time_str_eq(submitted_code, cfg.remote_pairing_code.trim())
         {
             let raw_token = generate_secure_random_hex_token(32);
@@ -694,13 +690,13 @@ fn handle_pair(
             });
             cfg.remote_pairing_code = generate_random_eight_digit_code();
             cfg.remote_pairing_expires_utc = (now + ChronoDuration::minutes(10)).to_rfc3339();
-            match state.kernel.update_config(cfg) {
-                Ok(()) => PairOutcome::Ok(raw_token),
-                Err(e) => PairOutcome::SaveFailed(e.to_string()),
-            }
+            Ok((true, PairOutcome::Ok(raw_token)))
         } else {
-            PairOutcome::Invalid
+            Ok((false, PairOutcome::Invalid))
         }
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => PairOutcome::SaveFailed(e.to_string()),
     };
 
     match outcome {
@@ -792,29 +788,32 @@ fn handle_speedlimit(
     cors: Option<&str>,
 ) -> Response<axum::body::Body> {
     let payload = parse_json_body::<SpeedLimitPayload>(body).unwrap_or_default();
-    let _cfg_guard = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let cur = state.kernel.config_snapshot();
-    let new_enabled = payload.enabled.unwrap_or(!cur.global_speed_limiter_enabled);
-    let new_limit = match payload.limit_kb {
-        Some(kb) if kb > 0 => kb.clamp(10, 1_000_000),
-        _ => cur.global_speed_limit_kb,
-    };
-    if let Err(err) = state.kernel.set_global_speed_limit(new_enabled, new_limit) {
-        return remote_json_response(
+    let res = state.kernel.modify_config(|cfg| {
+        let new_enabled = payload.enabled.unwrap_or(!cfg.global_speed_limiter_enabled);
+        let new_limit = match payload.limit_kb {
+            Some(kb) if kb > 0 => kb.clamp(10, 1_000_000),
+            _ => cfg.global_speed_limit_kb,
+        };
+        cfg.global_speed_limiter_enabled = new_enabled;
+        cfg.global_speed_limit_kb = new_limit;
+        (new_enabled, new_limit)
+    });
+    match res {
+        Ok((new_enabled, new_limit)) => remote_json_response(
+            StatusCode::OK,
+            serialize_json_or_fallback(&json!({
+                "ok": true,
+                "speedLimitEnabled": new_enabled,
+                "speedLimitKb": new_limit,
+            })),
+            cors,
+        ),
+        Err(err) => remote_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serialize_json_or_fallback(&json!({"ok": false, "error": err.to_string()})),
             cors,
-        );
+        ),
     }
-    remote_json_response(
-        StatusCode::OK,
-        serialize_json_or_fallback(&json!({
-            "ok": true,
-            "speedLimitEnabled": new_enabled,
-            "speedLimitKb": new_limit,
-        })),
-        cors,
-    )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1013,11 +1012,14 @@ fn handle_forget(
     authed_token_hash: &str,
     cors: Option<&str>,
 ) -> Response<axum::body::Body> {
-    let _cfg_guard = state.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cfg = state.kernel.config_snapshot();
-    cfg.paired_remote_devices
-        .retain(|d| !d.token_hash.trim().eq_ignore_ascii_case(authed_token_hash));
-    if let Err(err) = state.kernel.update_config(cfg) {
+    let res = state.kernel.try_modify_config(|cfg| {
+        let before = cfg.paired_remote_devices.len();
+        cfg.paired_remote_devices
+            .retain(|d| !d.token_hash.trim().eq_ignore_ascii_case(authed_token_hash));
+        let changed = cfg.paired_remote_devices.len() != before;
+        Ok((changed, ()))
+    });
+    if let Err(err) = res {
         return remote_json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serialize_json_or_fallback(&json!({"ok": false, "error": err.to_string()})),
@@ -1085,10 +1087,16 @@ fn is_safe_remote_submitted_url(raw: &str) -> bool {
         return false;
     };
     let scheme = parsed.scheme();
-    scheme.eq_ignore_ascii_case("http")
+    if !(scheme.eq_ignore_ascii_case("http")
         || scheme.eq_ignore_ascii_case("https")
         || scheme.eq_ignore_ascii_case("ftp")
-        || scheme.eq_ignore_ascii_case("ftps")
+        || scheme.eq_ignore_ascii_case("ftps"))
+    {
+        return false;
+    }
+    parsed
+        .host_str()
+        .is_some_and(|h| !is_disallowed_hostname(h))
 }
 
 fn sanitize_remote_label(raw: &str) -> String {

@@ -19,6 +19,7 @@ use mhs_storage::StateStore;
 use mhs_win32::{get_available_disk_bytes, get_long_path_no_verbatim, has_reparse_point_in_path};
 use serde_json::{Value, json};
 
+use crate::bridge_http::validate_external_http_url;
 use crate::native_host::http_loopback_request;
 use crate::remote_ui::inspect_bencode_torrent_bytes;
 
@@ -438,11 +439,19 @@ fn execute_mcp_tool_call(
             let limit = json_usize(args, "limit");
             let path = build_status_query_string(id, status, search, category, queue, limit);
 
-            if let Ok((code, body)) = try_call_live_bridge(&store, bridge_port, "GET", &path, None)
-                && (200..300).contains(&code)
-                && !body.trim().is_empty()
-            {
-                return body;
+            match try_call_live_bridge(&store, bridge_port, "GET", &path, None) {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    return if body.trim().is_empty() {
+                        "[]".to_string()
+                    } else {
+                        body
+                    };
+                }
+                Ok((code, body)) => {
+                    let fallback = format!("Live Bridge rejected request (HTTP {code}).");
+                    return format!("Error: {}", extract_error_or_fallback(&body, &fallback));
+                }
+                Err(_) => {}
             }
 
             let items = store.load_downloads().unwrap_or_default();
@@ -594,23 +603,31 @@ fn execute_mcp_tool_call(
             if url.is_empty() {
                 return "Error: url is required.".to_string();
             }
+            let Some(safe_url) = validate_external_http_url(url) else {
+                return "Error: valid external HTTP/HTTPS URL is required.".to_string();
+            };
             let is_playlist = tool_name == "playlist_info";
             if let Some(ref hook) = options.video_info_hook {
-                return match hook(url, is_playlist) {
+                return match hook(safe_url.as_str(), is_playlist) {
                     Ok(json_text) => json_text,
                     Err(e) => format!("Error: {e}"),
                 };
             }
-            let payload = json!({ "url": url, "isPlaylist": is_playlist }).to_string();
-            if let Ok((code, body)) = try_call_live_bridge(
+            let payload =
+                json!({ "url": safe_url.as_str(), "isPlaylist": is_playlist }).to_string();
+            match try_call_live_bridge(
                 &store,
                 bridge_port,
                 "POST",
                 "/shihab/video-info",
                 Some(&payload),
-            ) && (200..300).contains(&code)
-            {
-                return body;
+            ) {
+                Ok((code, body)) if (200..300).contains(&code) => return body,
+                Ok((code, body)) => {
+                    let fallback = format!("Live Bridge rejected {tool_name} (HTTP {code}).");
+                    return format!("Error: {}", extract_error_or_fallback(&body, &fallback));
+                }
+                Err(_) => {}
             }
             "Error: Video metadata probing requires Phase 5 mhs-media helper integration."
                 .to_string()
@@ -937,9 +954,7 @@ pub(crate) fn is_allowed_target_for_kind(
         return false;
     }
     if kind == "ytdlp" || kind == "gallery" {
-        return validate_external_uri(s, false).is_ok_and(|u| {
-            u.scheme().eq_ignore_ascii_case("http") || u.scheme().eq_ignore_ascii_case("https")
-        });
+        return validate_external_http_url(s).is_some();
     }
     if kind == "torrent"
         && allow_local_torrent_file
@@ -1010,8 +1025,11 @@ pub(crate) fn queue_or_dispatch_item(
         Some(&payload.to_string()),
     ) {
         Ok((code, _)) if (200..300).contains(&code) => return Ok(()),
-        Ok((400, body)) => return Err(extract_error_or_fallback(&body, "Bridge rejected add")),
-        Ok(_) | Err(_) => {}
+        Ok((code, body)) => {
+            let fallback = format!("Bridge rejected add (HTTP {code})");
+            return Err(extract_error_or_fallback(&body, &fallback));
+        }
+        Err(_) => {}
     }
 
     let mut items = store.load_downloads().map_err(|e| e.to_string())?;
@@ -1144,8 +1162,11 @@ pub(crate) fn apply_action_live_or_offline(
         Some(&payload.to_string()),
     ) {
         Ok((code, _)) if (200..300).contains(&code) => return Ok(ActionDispatchResult::Live),
-        Ok((400, body)) => return Err(extract_error_or_fallback(&body, "Bridge rejected action")),
-        Ok(_) | Err(_) => {}
+        Ok((code, body)) => {
+            let fallback = format!("Bridge rejected action (HTTP {code})");
+            return Err(extract_error_or_fallback(&body, &fallback));
+        }
+        Err(_) => {}
     }
 
     let mut items = store.load_downloads().map_err(|e| e.to_string())?;
@@ -1301,7 +1322,7 @@ fn free_bytes_safe(dir: &Path) -> i64 {
     }
 }
 
-fn extract_error_or_fallback(json_body: &str, fallback: &str) -> String {
+pub(crate) fn extract_error_or_fallback(json_body: &str, fallback: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(json_body)
         && let Some(msg) = v
             .get("error")

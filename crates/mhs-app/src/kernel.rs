@@ -1489,30 +1489,46 @@ impl AppKernel {
 
     /// Serializes the full `AppConfig` read-modify-write cycle (read -> mutate -> seal -> disk save ->
     /// in-memory swap -> subsystem sync) under `persist_lock` in strict global lock order.
-    fn modify_config<F, R>(&self, mutate: F) -> MhsResult<R>
+    pub fn modify_config<F, R>(&self, mutate: F) -> MhsResult<R>
     where
         F: FnOnce(&mut AppConfig) -> R,
     {
-        let result = {
+        self.try_modify_config(|cfg| Ok((true, mutate(cfg))))
+    }
+
+    /// Conditionally performs an atomic `AppConfig` read-modify-write under `persist_lock`.
+    ///
+    /// When `mutate` returns `Ok((true, value))`, the mutated config is sealed, written atomically,
+    /// swapped into memory, synced across subsystems, and published. When `Ok((false, value))` or
+    /// `Err(...)` is returned, disk and in-memory state remain unmodified.
+    pub fn try_modify_config<F, R>(&self, mutate: F) -> MhsResult<R>
+    where
+        F: FnOnce(&mut AppConfig) -> MhsResult<(bool, R)>,
+    {
+        let (committed, result) = {
             let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut new_cfg = self.config_snapshot();
-            let result = mutate(&mut new_cfg);
-            self.vault.seal_config_in_place(&mut new_cfg)?;
-            self.store.save_config(&new_cfg)?;
-            *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg.clone();
-            self.policy.update_config(new_cfg.clone());
-            self.http_engine.set_global_speed_limit_kb(
-                new_cfg.global_speed_limiter_enabled,
-                new_cfg.global_speed_limit_kb,
-            );
-            {
-                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-                sched.sync_power_guard(&new_cfg);
+            let (should_commit, result) = mutate(&mut new_cfg)?;
+            if should_commit {
+                self.vault.seal_config_in_place(&mut new_cfg)?;
+                self.store.save_config(&new_cfg)?;
+                *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg.clone();
+                self.policy.update_config(new_cfg.clone());
+                self.http_engine.set_global_speed_limit_kb(
+                    new_cfg.global_speed_limiter_enabled,
+                    new_cfg.global_speed_limit_kb,
+                );
+                {
+                    let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                    sched.sync_power_guard(&new_cfg);
+                }
+                self.snapshot_bus.advance_state_epoch();
             }
-            self.snapshot_bus.advance_state_epoch();
-            result
+            (should_commit, result)
         };
-        self.publish_snapshot_immediate();
+        if committed {
+            self.publish_snapshot_immediate();
+        }
         Ok(result)
     }
 

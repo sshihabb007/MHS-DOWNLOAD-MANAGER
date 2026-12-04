@@ -10,12 +10,13 @@ use mhs_engine::MAIN_QUEUE_NAME;
 use mhs_storage::{StateStore, generate_random_eight_digit_code};
 use serde_json::{Value, json};
 
+use crate::bridge_http::validate_external_http_url;
 use crate::mcp_stdio::{
     ActionDispatchResult, COMPATIBLE_YTDLP_FORMAT, DispatchAddInput, McpCheckUpdatesFn,
     McpTorrentInfoFn, McpVideoInfoFn, apply_action_live_or_offline, build_offline_status_rows_json,
-    build_status_query_string, filter_offline_items, inspect_local_torrent_summary,
-    is_allowed_target_for_kind, is_magnet_or_torrent_input, queue_or_dispatch_item,
-    resolve_effective_bridge_port, try_call_live_bridge,
+    build_status_query_string, extract_error_or_fallback, filter_offline_items,
+    inspect_local_torrent_summary, is_allowed_target_for_kind, is_magnet_or_torrent_input,
+    queue_or_dispatch_item, resolve_effective_bridge_port, try_call_live_bridge,
 };
 use crate::remote_ui::{get_primary_lan_ip, is_pairing_code_valid_not_expired, render_qr_unicode};
 
@@ -86,7 +87,7 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
             Ok(0)
         }
         CliSubcommand::Status | CliSubcommand::List => {
-            run_status_or_list(cmd, &store, &cfg, bridge_port, &mut out)
+            run_status_or_list(cmd, &store, &cfg, bridge_port, &mut out, &mut err_out)
         }
         CliSubcommand::Pair => run_pair(cmd, &store, &mut cfg, &mut out),
         CliSubcommand::Api => run_api(cmd, &store, &mut cfg, bridge_port, &mut out),
@@ -177,9 +178,17 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                 writeln!(err_out, "Missing URL for '{}'.", cmd.raw_name)?;
                 return Ok(1);
             };
+            let Some(safe_url) = validate_external_http_url(target_url) else {
+                writeln!(
+                    err_out,
+                    "Invalid or disallowed external HTTP/HTTPS URL for '{}'.",
+                    cmd.raw_name
+                )?;
+                return Ok(1);
+            };
             let is_playlist = cmd.subcommand == CliSubcommand::PlaylistInfo;
             if let Some(ref hook) = options.video_info_hook {
-                match hook(target_url, is_playlist) {
+                match hook(safe_url.as_str(), is_playlist) {
                     Ok(info) => {
                         writeln!(out, "{info}")?;
                         return Ok(0);
@@ -190,17 +199,25 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                     }
                 }
             }
-            let payload = json!({ "url": target_url, "isPlaylist": is_playlist }).to_string();
-            if let Ok((code, body)) = try_call_live_bridge(
+            let payload =
+                json!({ "url": safe_url.as_str(), "isPlaylist": is_playlist }).to_string();
+            match try_call_live_bridge(
                 &store,
                 bridge_port,
                 "POST",
                 "/shihab/video-info",
                 Some(&payload),
-            ) && (200..300).contains(&code)
-            {
-                writeln!(out, "{body}")?;
-                return Ok(0);
+            ) {
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    writeln!(out, "{body}")?;
+                    return Ok(0);
+                }
+                Ok((code, body)) => {
+                    let fallback = format!("Live Bridge rejected {} (HTTP {code}).", cmd.raw_name);
+                    writeln!(err_out, "{}", extract_error_or_fallback(&body, &fallback))?;
+                    return Ok(1);
+                }
+                Err(_) => {}
             }
             writeln!(
                 err_out,
@@ -439,12 +456,13 @@ pub fn forward_cli_to_running_instance(
         .is_ok_and(|(code, _)| (200..300).contains(&code))
 }
 
-fn run_status_or_list<W: Write>(
+fn run_status_or_list<W1: Write, W2: Write>(
     cmd: &CliCommand,
     store: &StateStore,
     cfg: &mhs_core::models::AppConfig,
     bridge_port: u16,
-    out: &mut W,
+    out: &mut W1,
+    err_out: &mut W2,
 ) -> MhsResult<i32> {
     let mut f_id: Option<String> = None;
     let mut f_status: Option<String> = None;
@@ -487,19 +505,33 @@ fn run_status_or_list<W: Write>(
         f_limit,
     );
 
-    if let Ok((code, live_resp)) =
-        try_call_live_bridge(store, bridge_port, "GET", &query_path, None)
-        && (200..300).contains(&code)
-        && !live_resp.trim().is_empty()
-    {
-        if cmd.output_json {
-            writeln!(out, "{live_resp}")?;
-            return Ok(0);
+    match try_call_live_bridge(store, bridge_port, "GET", &query_path, None) {
+        Ok((code, live_resp)) if (200..300).contains(&code) => {
+            if cmd.output_json {
+                let text = if live_resp.trim().is_empty() {
+                    "[]"
+                } else {
+                    live_resp.trim()
+                };
+                writeln!(out, "{text}")?;
+                return Ok(0);
+            }
+            if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&live_resp) {
+                print_status_table(out, &rows)?;
+                return Ok(0);
+            }
+            writeln!(
+                err_out,
+                "Invalid JSON payload from live Bridge status endpoint."
+            )?;
+            return Ok(1);
         }
-        if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&live_resp) {
-            print_status_table(out, &rows)?;
-            return Ok(0);
+        Ok((code, body)) => {
+            let fallback = format!("Live Bridge rejected status (HTTP {code}).");
+            writeln!(err_out, "{}", extract_error_or_fallback(&body, &fallback))?;
+            return Ok(1);
         }
+        Err(_) => {}
     }
 
     let items = store.load_downloads().unwrap_or_default();

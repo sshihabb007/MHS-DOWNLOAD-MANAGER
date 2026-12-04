@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,7 +13,9 @@ use chrono::{Duration as ChronoDuration, Utc};
 use mhs_app::{AddDownloadRequest, AppKernel, CliCommand};
 use mhs_core::models::PairedRemoteDevice;
 use mhs_net::LoopbackPolicy;
-use mhs_servers::bridge_http::{BridgeServerOptions, start_bridge_server_with_options};
+use mhs_servers::bridge_http::{
+    BridgeHooks, BridgeServerOptions, start_bridge_server_with_options,
+};
 use mhs_servers::cli_exec::{CliExecOptions, run_cli_subcommand_with_io};
 use mhs_servers::cnl2::{
     Cnl2ServerOptions, MAX_CNL2_BODY_BYTES, MAX_CNL2_LINKS_PER_REQUEST, decrypt_cnl2_payload,
@@ -23,8 +26,8 @@ use mhs_servers::mcp_stdio::{
     mcp_tools_catalog, run_mcp_stdio_server_with_io,
 };
 use mhs_servers::remote_ui::{
-    RemoteUiServerOptions, render_qr_matrix, render_qr_unicode, sha256_hex_lower,
-    start_remote_ui_server_with_options,
+    RemoteUiServerOptions, ensure_fresh_pairing_code, render_qr_matrix, render_qr_unicode,
+    sha256_hex_lower, start_remote_ui_server_with_options,
 };
 use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::is_handle_inheritable;
@@ -1333,4 +1336,437 @@ async fn d5_cli_31_subcommands_live_bridge_and_offline_fallback() {
         assert_eq!(lines[0]["result"]["protocolVersion"], json!("2024-11-05"));
         assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round 1 Security & Protocol Regressions
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round1_live_bridge_403_does_not_fallback_to_offline_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+
+    let seeded = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://cdn.example.com/seeded_item.zip".to_string(),
+            file_name: Some("seeded_item.zip".to_string()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("seed item");
+    kernel.flush_downloads_now().expect("flush seeded item");
+    let before_disk = std::fs::read_to_string(store.downloads_path()).expect("read downloads.json");
+
+    kernel
+        .modify_config(|cfg| {
+            cfg.automation_api_enabled = false;
+        })
+        .expect("disable automation api");
+
+    let bridge = start_bridge_server_with_options(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            use_ambient_app_paths: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start bridge");
+    let bridge_port = bridge.port();
+
+    let mcp_opts = McpServerOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        ..Default::default()
+    };
+
+    for (id, name, args) in [
+        (101, "list_downloads", json!({})),
+        (
+            102,
+            "add_download",
+            json!({"url": "https://cdn.example.com/should_not_persist.zip", "start": false}),
+        ),
+        (
+            103,
+            "remove_downloads",
+            json!({"id": &seeded.id, "deleteFile": false}),
+        ),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string();
+        let resp = handle_mcp_line(&req, &mcp_opts).expect("mcp reply");
+        let parsed: Value = serde_json::from_str(&resp).unwrap();
+        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Local Automation API is disabled"),
+            "MCP {name} must surface live 403 without offline fallback, got: {text}"
+        );
+    }
+
+    let cli_opts = CliExecOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        ..Default::default()
+    };
+
+    for args in [
+        vec!["status".to_string(), "--json".to_string()],
+        vec![
+            "add".to_string(),
+            "https://cdn.example.com/cli_bypass.zip".to_string(),
+        ],
+        vec!["remove".to_string(), seeded.id.clone()],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let cmd = CliCommand::from_raw_args(&args);
+        let rc = run_cli_subcommand_with_io(&cmd, &cli_opts, &mut out, &mut err).unwrap();
+        assert_eq!(rc, 1, "CLI {:?} must fail on live 403", args);
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(
+            err_str.contains("Local Automation API is disabled"),
+            "CLI {:?} stderr must surface 403 error, got: {err_str}",
+            args
+        );
+    }
+
+    assert_eq!(kernel.items_snapshot().len(), 1);
+    let after_disk =
+        std::fs::read_to_string(store.downloads_path()).expect("re-read downloads.json");
+    assert_eq!(
+        after_disk, before_disk,
+        "mehedi_downloads.json must remain untouched when live Bridge returns 403"
+    );
+
+    bridge.shutdown_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round1_trickle_slowloris_post_api_pair_hits_cumulative_408_and_frees_slot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_store, kernel) = make_test_kernel(&tmp);
+
+    let handle = start_remote_ui_server_with_options(
+        kernel,
+        RemoteUiServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            body_read_timeout: Duration::from_millis(180),
+            write_timeout: Duration::from_millis(500),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start remote UI");
+    let port = handle.port();
+
+    let mut stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("connect remote UI");
+    stream
+        .write_all(
+            format!(
+                "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write headers");
+    stream.flush().await.expect("flush headers");
+
+    // Trickle 1 byte every 55ms (well below the 180ms budget per frame) so only a cumulative
+    // deadline (`timeout_at`) fires at ~180ms rather than waiting 40 * 55ms = 2.2s.
+    let mut trickle_aborted_early = false;
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        if stream.write_all(b"{").await.is_err() {
+            trickle_aborted_early = true;
+            break;
+        }
+        let _ = stream.flush().await;
+    }
+
+    let mut resp_buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp_buf)).await;
+    let resp_head = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 408") || trickle_aborted_early,
+        "expected cumulative 408 timeout on trickle body, got: {resp_head}"
+    );
+
+    // Follow-up request succeeds immediately, confirming connection slot is healthy.
+    let client = make_http_client();
+    let ok = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("follow-up GET /");
+    assert_eq!(ok.status().as_u16(), 200);
+
+    handle.shutdown_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round1_atomic_remote_config_rmw_preserves_concurrent_mutations() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+
+    let handle = start_remote_ui_server_with_options(
+        kernel.clone(),
+        RemoteUiServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start remote UI");
+    let port = handle.port();
+
+    let pair_url = format!("http://127.0.0.1:{port}/api/pair");
+    let mut expected_devices = 0usize;
+    let mut paired_tokens = Vec::new();
+
+    for round in 0..10 {
+        let code = ensure_fresh_pairing_code(&kernel, true).expect("rotate code");
+        let k1 = kernel.clone();
+        let k2 = kernel.clone();
+        let url_clone = pair_url.clone();
+
+        let (pair_res, limit_res, fresh_res) = tokio::join!(
+            tokio::spawn(async move {
+                make_http_client()
+                    .post(url_clone)
+                    .json(&json!({"code": code, "device": format!("Phone-{round}")}))
+                    .send()
+                    .await
+            }),
+            tokio::task::spawn_blocking(move || k1.set_global_speed_limit(true, 1000 + round)),
+            tokio::task::spawn_blocking(move || ensure_fresh_pairing_code(&k2, false))
+        );
+
+        assert!(limit_res.unwrap().is_ok());
+        assert!(fresh_res.unwrap().is_ok());
+        let resp = pair_res.unwrap().expect("pair http response");
+        if resp.status().as_u16() == 200 {
+            let v: Value = resp.json().await.unwrap();
+            paired_tokens.push(v["token"].as_str().unwrap().to_string());
+            expected_devices += 1;
+        }
+    }
+
+    assert!(expected_devices >= 1, "at least one pairing must succeed");
+    kernel.set_global_speed_limit(true, 4096).unwrap();
+
+    // Concurrent forget + toggle_integration must not clobber each other
+    let forget_tok = paired_tokens.pop().unwrap();
+    expected_devices -= 1;
+    let forget_url = format!("http://127.0.0.1:{port}/api/forget");
+    let k_toggle = kernel.clone();
+    let init_bi = kernel.config_snapshot().browser_integration_enabled;
+    let (forget_res, toggle_res) = tokio::join!(
+        tokio::spawn(async move {
+            make_http_client()
+                .post(forget_url)
+                .header("Authorization", format!("Bearer {forget_tok}"))
+                .json(&json!({}))
+                .send()
+                .await
+        }),
+        tokio::task::spawn_blocking(move || k_toggle.toggle_integration())
+    );
+    assert_eq!(forget_res.unwrap().unwrap().status().as_u16(), 200);
+    assert!(toggle_res.unwrap().is_ok());
+
+    let final_cfg = kernel.config_snapshot();
+    assert_eq!(final_cfg.global_speed_limit_kb, 4096);
+    assert_eq!(final_cfg.browser_integration_enabled, !init_bi);
+    assert_eq!(final_cfg.paired_remote_devices.len(), expected_devices);
+
+    let disk_cfg = store.load_config().expect("load disk config");
+    assert_eq!(disk_cfg.global_speed_limit_kb, 4096);
+    assert_eq!(disk_cfg.browser_integration_enabled, !init_bi);
+    assert_eq!(disk_cfg.paired_remote_devices.len(), expected_devices);
+
+    handle.shutdown_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round1_ssrf_blocked_on_video_info_ytdlp_gallery_and_remote_ui() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+
+    let resolver_called = Arc::new(AtomicBool::new(false));
+    let resolver_flag = resolver_called.clone();
+    let bridge = start_bridge_server_with_options(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            use_ambient_app_paths: false,
+            hooks: BridgeHooks {
+                video_info_resolver: Some(Arc::new(move |_url, _is_pl| {
+                    let f = resolver_flag.clone();
+                    Box::pin(async move {
+                        f.store(true, Ordering::SeqCst);
+                        Ok(json!({"ok": true}))
+                    })
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start bridge");
+    let bridge_port = bridge.port();
+    let bridge_token = store.load_or_create_bridge_token().expect("bridge token");
+
+    let remote_handle = start_remote_ui_server_with_options(
+        kernel.clone(),
+        RemoteUiServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start remote UI");
+    let remote_port = remote_handle.port();
+
+    let remote_tok = "round1_remote_ssrf_token_1234567890";
+    kernel
+        .modify_config(|cfg| {
+            cfg.paired_remote_devices.push(PairedRemoteDevice {
+                device_id: "r1dev".to_string(),
+                device_name: "Test Client".to_string(),
+                token_hash: sha256_hex_lower(remote_tok),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_flag = hook_called.clone();
+    let hook_fn: mhs_servers::McpVideoInfoFn = Arc::new(move |_url, _is_pl| {
+        hook_flag.store(true, Ordering::SeqCst);
+        Ok("{\"ok\":true}".to_string())
+    });
+
+    let mcp_opts = McpServerOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        video_info_hook: Some(hook_fn.clone()),
+        ..Default::default()
+    };
+    let cli_opts = CliExecOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        video_info_hook: Some(hook_fn),
+        ..Default::default()
+    };
+
+    let client = make_http_client();
+    let bad_urls = [
+        "http://127.0.0.1:8080/watch?v=1",
+        "http://localhost/playlist",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/internal",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "file:///C:/Windows/win.ini",
+    ];
+
+    for bad_url in bad_urls {
+        // 1. Bridge POST /shihab/video-info -> 400
+        let b_resp = client
+            .post(format!("http://127.0.0.1:{bridge_port}/shihab/video-info"))
+            .header("X-MHS-Bridge-Token", &bridge_token)
+            .json(&json!({"url": bad_url}))
+            .send()
+            .await
+            .expect("bridge video-info ssrf");
+        assert_eq!(b_resp.status().as_u16(), 400, "bridge must block {bad_url}");
+
+        // 2. MCP video_info, playlist_info, start_video, start_playlist, start_gallery -> Error
+        for (idx, tool) in [
+            "video_info",
+            "playlist_info",
+            "start_video",
+            "start_playlist",
+            "start_gallery",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 200 + idx,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": { "url": bad_url } }
+            })
+            .to_string();
+            let raw = handle_mcp_line(&req, &mcp_opts).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let txt = v["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                txt.starts_with("Error:"),
+                "MCP {tool} must block {bad_url}, got: {txt}"
+            );
+        }
+
+        // 3. CLI video-info, playlist-info, video-get, playlist-get, gallery-get -> exit 1
+        for sub in [
+            "video-info",
+            "playlist-info",
+            "video-get",
+            "playlist-get",
+            "gallery-get",
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let cmd = CliCommand::from_raw_args(&[sub.to_string(), bad_url.to_string()]);
+            let rc = run_cli_subcommand_with_io(&cmd, &cli_opts, &mut out, &mut err).unwrap();
+            assert_eq!(rc, 1, "CLI {sub} must block {bad_url}");
+        }
+
+        // 4. LAN Remote UI POST /api/add & /api/torrent (url form) -> 400
+        for route in ["/api/add", "/api/torrent"] {
+            let r_resp = client
+                .post(format!("http://127.0.0.1:{remote_port}{route}"))
+                .header("Authorization", format!("Bearer {remote_tok}"))
+                .json(&json!({"url": bad_url}))
+                .send()
+                .await
+                .expect("remote add ssrf");
+            assert_eq!(
+                r_resp.status().as_u16(),
+                400,
+                "Remote UI {route} must block {bad_url}"
+            );
+        }
+    }
+
+    assert!(
+        !resolver_called.load(Ordering::SeqCst),
+        "Bridge video_info_resolver must never be invoked for SSRF/invalid URLs"
+    );
+    assert!(
+        !hook_called.load(Ordering::SeqCst),
+        "MCP/CLI video_info_hook must never be invoked for SSRF/invalid URLs"
+    );
+    assert!(
+        kernel.items_snapshot().is_empty(),
+        "No SSRF items may be queued"
+    );
+
+    remote_handle.shutdown_wait().await;
+    bridge.shutdown_wait().await;
 }

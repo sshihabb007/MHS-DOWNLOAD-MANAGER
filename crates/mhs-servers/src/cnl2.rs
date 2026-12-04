@@ -22,7 +22,6 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use mhs_app::{AddDownloadRequest, AppKernel};
 use mhs_core::error::{MhsError, MhsResult};
-use mhs_core::ssrf::{is_disallowed_hostname, validate_external_uri};
 use mhs_engine::MAIN_QUEUE_NAME;
 use mhs_win32::disable_handle_inheritance;
 use regex::Regex;
@@ -35,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bridge_http::{
     BodyReadError, TimeoutWriteStream, futures_util_poll_frame, has_control_or_line_break,
     is_valid_loopback_host_headers, parse_content_length_header, read_bounded_incoming_body,
-    total_header_bytes, try_bind_once,
+    total_header_bytes, try_bind_once, validate_external_http_url,
 };
 
 /// Default loopback port for the local Click'n'Load 2 HTTP listener (`127.0.0.1:9666`).
@@ -521,9 +520,10 @@ async fn handle_cnl2_request(
 
 async fn drain_up_to_limit(mut body: Incoming, max_bytes: usize, timeout: Duration) {
     let mut drained = 0usize;
+    let deadline = tokio::time::Instant::now() + timeout;
     while drained < max_bytes {
         let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(timeout, futures_util_poll_frame(&mut body)).await
+            tokio::time::timeout_at(deadline, futures_util_poll_frame(&mut body)).await
         else {
             break;
         };
@@ -663,16 +663,7 @@ pub fn filter_safe_cnl2_urls(raw_text: &str) -> Vec<String> {
 }
 
 fn filter_safe_http_url(raw: &str) -> Option<String> {
-    let parsed = validate_external_uri(raw.trim(), false).ok()?;
-    let scheme = parsed.scheme();
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    if is_disallowed_hostname(host) {
-        return None;
-    }
-    Some(parsed.to_string())
+    validate_external_http_url(raw).map(|u| u.to_string())
 }
 
 fn decode_16_hex_bytes(hex: &str) -> MhsResult<[u8; 16]> {

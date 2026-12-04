@@ -30,7 +30,7 @@ use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::BridgeStatusReply;
 use mhs_core::path_safety::{compute_chromium_unpacked_ext_id, strip_verbatim_prefix};
 use mhs_core::serde_compat::strip_utf8_bom;
-use mhs_core::ssrf::validate_external_uri;
+use mhs_core::ssrf::{is_disallowed_hostname, validate_external_uri};
 use mhs_engine::{RelayChunkStatus, RelayJobDto};
 use mhs_win32::{disable_handle_inheritance, get_long_path_no_verbatim};
 use regex::Regex;
@@ -1145,11 +1145,11 @@ pub(crate) async fn read_bounded_incoming_body(
 ) -> Result<Bytes, BodyReadError> {
     let initial_cap = declared_len.unwrap_or(0).min(64 * 1024);
     let mut buf = Vec::with_capacity(initial_cap);
+    let deadline = tokio::time::Instant::now() + body_read_timeout;
 
     loop {
         let frame_opt =
-            match tokio::time::timeout(body_read_timeout, futures_util_poll_frame(&mut body)).await
-            {
+            match tokio::time::timeout_at(deadline, futures_util_poll_frame(&mut body)).await {
                 Ok(opt) => opt,
                 Err(_) => return Err(BodyReadError::TimedOut),
             };
@@ -1656,20 +1656,12 @@ async fn route_video_info(State(state): State<Arc<BridgeState>>, body: Bytes) ->
     let raw_url = payload.url.as_deref().unwrap_or("").trim();
     let is_playlist = payload.is_playlist.unwrap_or(false);
 
-    let Ok(parsed) = validate_external_uri(raw_url, false) else {
+    let Some(parsed) = validate_external_http_url(raw_url) else {
         return json_value_reply(
             StatusCode::BAD_REQUEST,
-            &json!({"ok": false, "error": "Valid http/https url is required"}),
+            &json!({"ok": false, "error": "Valid external http/https url is required"}),
         );
     };
-    if !(parsed.scheme().eq_ignore_ascii_case("http")
-        || parsed.scheme().eq_ignore_ascii_case("https"))
-    {
-        return json_value_reply(
-            StatusCode::BAD_REQUEST,
-            &json!({"ok": false, "error": "Valid http/https url is required"}),
-        );
-    }
 
     if let Some(ref resolver) = state.hooks.video_info_resolver {
         match resolver(parsed.to_string(), is_playlist).await {
@@ -1858,6 +1850,19 @@ async fn route_unknown(State(state): State<Arc<BridgeState>>) -> impl IntoRespon
         .kernel
         .build_bridge_error_reply("Unknown Shihab endpoint");
     json_status_reply(StatusCode::NOT_FOUND, &reply)
+}
+
+pub(crate) fn validate_external_http_url(raw: &str) -> Option<url::Url> {
+    let parsed = validate_external_uri(raw.trim(), false).ok()?;
+    let scheme = parsed.scheme();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if is_disallowed_hostname(host) {
+        return None;
+    }
+    Some(parsed)
 }
 
 fn is_allowed_download_uri(raw: &str) -> bool {
