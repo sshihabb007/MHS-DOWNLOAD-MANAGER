@@ -13,7 +13,7 @@ pub use chrome_window::{
     CaptionButton, CaptionLayout, ChromeAction, ChromeHitZone, ChromeWindow, ChromeWindowConfig,
     DEFAULT_CAPTION_BUTTON_WIDTH_DIP, DEFAULT_CAPTION_HEIGHT_DIP, DEFAULT_RESIZE_BORDER_DIP,
     PointPx, RectPx, classify_nc_hit_test, compute_caption_layout, is_background_minimize_hotkey,
-    maximized_work_rect_inset,
+    maximized_work_rect_inset, scale_dip_to_px_for_dpi,
 };
 pub use d2d_device::{
     BrushCache, D2dDeviceManager, DEFAULT_DPI, HwndRenderTarget, color_from_rgba_u32,

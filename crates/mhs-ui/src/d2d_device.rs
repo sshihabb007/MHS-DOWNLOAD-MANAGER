@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
 use mhs_core::error::{MhsError, MhsResult};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, S_OK};
+use windows::Win32::Foundation::{
+    D2DERR_RECREATE_TARGET, E_FAIL, HMODULE, HWND, RPC_E_CHANGED_MODE, S_OK,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -32,6 +34,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::core::{Error as WinError, HRESULT, Interface, Result as WinResult};
 
@@ -300,6 +305,43 @@ impl Drop for HwndRenderTarget {
     }
 }
 
+struct ComApartmentGuard {
+    should_uninit: bool,
+}
+
+impl ComApartmentGuard {
+    fn initialize() -> MhsResult<Self> {
+        // SAFETY: Initializes an STA apartment on the calling thread; `RPC_E_CHANGED_MODE`
+        // indicates COM was already initialized in another mode (e.g., MTA) on this thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(MhsError::Internal(format!(
+                "CoInitializeEx failed with HRESULT 0x{:08X}",
+                hr.0 as u32
+            )))
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired 1:1 with successful `CoInitializeEx` after COM interface fields drop.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Owner of Direct2D 1.1 (`ID2D1Factory1`, `ID2D1Device`, `ID2D1DeviceContext`), Direct3D 11
 /// (`ID3D11Device` with automatic `D3D_DRIVER_TYPE_WARP` fallback), and DirectWrite (`IDWriteFactory`).
 pub struct D2dDeviceManager {
@@ -311,12 +353,16 @@ pub struct D2dDeviceManager {
     d3d_device: ID3D11Device,
     d2d_device: ID2D1Device,
     device_context: ID2D1DeviceContext,
+    // Must stay last so every COM interface field above drops strictly before `CoUninitialize`.
+    _com_guard: ComApartmentGuard,
 }
 
 impl D2dDeviceManager {
     /// Initializes Direct2D 1.1, DirectWrite, and D3D11 (`HARDWARE` with automatic `WARP`
     /// fallback, or direct `WARP` when `prefer_warp` is `true`).
     pub fn new(prefer_warp: bool) -> MhsResult<Self> {
+        let com_guard = ComApartmentGuard::initialize()?;
+
         let factory_opts = D2D1_FACTORY_OPTIONS::default();
         let d2d_factory: ID2D1Factory1 =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&factory_opts)) }
@@ -338,6 +384,7 @@ impl D2dDeviceManager {
             d3d_device,
             d2d_device,
             device_context,
+            _com_guard: com_guard,
         })
     }
 

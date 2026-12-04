@@ -3,15 +3,17 @@ use mhs_ui::{
     BrushCache, CaptionButton, ChromeHitZone, ChromeWindow, ChromeWindowConfig, ColorToken,
     D2dDeviceManager, DEFAULT_CAPTION_HEIGHT_DIP, DEFAULT_RESIZE_BORDER_DIP, FontCache, PointPx,
     RectPx, TextAlignment, TextStyle, ThemePaletteRuntime, classify_nc_hit_test,
-    is_background_minimize_hotkey, maximized_work_rect_inset,
+    is_background_minimize_hotkey, maximized_work_rect_inset, scale_dip_to_px_for_dpi,
 };
 use windows::Win32::Foundation::{E_FAIL, LPARAM, S_OK, WPARAM};
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage, WM_NCHITTEST,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage, WM_ACTIVATE,
+    WM_NCACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 
 fn pump_thread_messages() {
@@ -249,6 +251,9 @@ fn d2d_device_lost_simulation_and_brush_cache_recovery() {
 
 #[test]
 fn font_cache_cleartype_ascii_bengali_and_arabic_rtl() {
+    let _lock = WIN32_HANDLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mgr = D2dDeviceManager::new(true).expect("WARP D2dDeviceManager");
     let mut fonts = FontCache::from_device(&mgr);
 
@@ -759,4 +764,103 @@ fn chrome_window_hit_test_dpi_and_handle_leak_soak() {
         after_user, before_user,
         "USER handle leak detected: before={before_user}, after={after_user}"
     );
+}
+
+#[test]
+fn round1_wndproc_reentrancy_com_guard_and_dpi_sizing() {
+    let _lock = WIN32_HANDLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 1. Verify scale_dip_to_px_for_dpi across 96 / 144 / 192 DPI x user scale factors.
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 96.0, 1.0), 640);
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 144.0, 1.0), 960);
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 192.0, 1.0), 1280);
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 144.0, 1.25), 1200);
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 192.0, 1.5), 1920);
+    assert_eq!(scale_dip_to_px_for_dpi(640.0, 96.0, 0.9), 576);
+    assert_eq!(scale_dip_to_px_for_dpi(100.0, 96.0, 2.0), 200);
+
+    // 2. Verify synchronous WM_THEMECHANGED / WM_SETTINGCHANGE / WM_NCACTIVATE / WM_ACTIVATE
+    //    complete cleanly with zero RefCell BorrowMutError or FFI panic unwind.
+    let theme = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 125);
+    let mut win = ChromeWindow::new(
+        ChromeWindowConfig {
+            title: "Round 1 WndProc Test".to_string(),
+            width_dip: 640.0,
+            height_dip: 480.0,
+            visible: false,
+            ..Default::default()
+        },
+        theme,
+    )
+    .expect("create ChromeWindow");
+
+    let nc_inactive =
+        unsafe { SendMessageW(win.hwnd(), WM_NCACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+    assert_eq!(nc_inactive.0, 1);
+    let nc_active =
+        unsafe { SendMessageW(win.hwnd(), WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
+    assert_eq!(nc_active.0, 1);
+
+    let _ = unsafe {
+        SendMessageW(
+            win.hwnd(),
+            WM_THEMECHANGED,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+    };
+    let _ = unsafe {
+        SendMessageW(
+            win.hwnd(),
+            WM_SETTINGCHANGE,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+    };
+    let _ = unsafe { SendMessageW(win.hwnd(), WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
+    let _ = unsafe { SendMessageW(win.hwnd(), WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+
+    win.apply_theme(ThemePaletteRuntime::from_registry(
+        &ThemeRegistry::default(),
+        "Classic Light",
+        100,
+    ));
+    assert!(win.is_alive());
+    drop(win);
+    pump_thread_messages();
+
+    // 3. Verify ComApartmentGuard succeeds on both an uninitialized thread and an already-MTA thread.
+    let uninit_thread = std::thread::spawn(|| {
+        let mgr = D2dDeviceManager::new(true).expect("D2dDeviceManager on fresh uninit thread");
+        let mut fonts = FontCache::from_device(&mgr);
+        let metrics = fonts
+            .measure_text("Fresh STA thread", &TextStyle::default(), 400.0)
+            .expect("measure on fresh STA thread");
+        assert!(metrics.width > 0.0);
+    });
+    uninit_thread.join().expect("uninit thread must not panic");
+
+    let mta_thread = std::thread::spawn(|| {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        assert!(
+            hr.is_ok(),
+            "CoInitializeEx(MTA) failed: 0x{:08X}",
+            hr.0 as u32
+        );
+        {
+            let mgr =
+                D2dDeviceManager::new(true).expect("D2dDeviceManager must tolerate MTA thread");
+            let mut fonts = FontCache::from_device(&mgr);
+            let metrics = fonts
+                .measure_text("MTA RPC_E_CHANGED_MODE", &TextStyle::default(), 400.0)
+                .expect("measure on MTA thread");
+            assert!(metrics.width > 0.0);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    });
+    mta_thread.join().expect("MTA thread must not panic");
 }
