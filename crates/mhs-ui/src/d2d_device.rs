@@ -48,13 +48,13 @@ pub const DEFAULT_DPI: f32 = 96.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RawVec2 {
-    x: f32,
-    y: f32,
+pub(crate) struct RawVec2 {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
 }
 
 #[inline]
-fn to_d2d_vec2<V: Copy>(x: f32, y: f32) -> V {
+pub(crate) fn to_d2d_vec2<V: Copy>(x: f32, y: f32) -> V {
     assert_eq!(std::mem::size_of::<RawVec2>(), std::mem::size_of::<V>());
     assert_eq!(std::mem::align_of::<RawVec2>(), std::mem::align_of::<V>());
     let raw = RawVec2 { x, y };
@@ -90,6 +90,7 @@ pub fn color_from_rgba_u32(rgba: u32) -> D2D1_COLOR_F {
 #[derive(Default)]
 pub struct BrushCache {
     current_epoch: u64,
+    last_dc_raw: usize,
     brushes: HashMap<(u64, u32), ID2D1SolidColorBrush>,
     cache_hits: u64,
 }
@@ -123,6 +124,7 @@ impl BrushCache {
     /// Releases all cached brushes immediately.
     pub fn clear(&mut self) {
         self.brushes.clear();
+        self.last_dc_raw = 0;
     }
 
     /// Returns a cached [`ID2D1SolidColorBrush`] for `color` on `manager`'s current device epoch.
@@ -154,6 +156,33 @@ impl BrushCache {
         self.get_or_create_inner(manager, rgba_u32, color_from_rgba_u32(rgba_u32))
     }
 
+    /// Returns a cached [`ID2D1SolidColorBrush`] directly against `dc` (used by retained [`DrawList`]
+    /// submission), purging stale brushes automatically if the underlying device context changes.
+    pub fn get_or_create_on_context(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        color: D2D1_COLOR_F,
+    ) -> MhsResult<&ID2D1SolidColorBrush> {
+        let dc_raw = dc.as_raw() as usize;
+        if self.last_dc_raw != 0 && self.last_dc_raw != dc_raw {
+            self.brushes.clear();
+            self.current_epoch = self.current_epoch.wrapping_add(1);
+        }
+        self.last_dc_raw = dc_raw;
+
+        let rgba_u32 = color_to_rgba_u32(color);
+        let key = (self.current_epoch, rgba_u32);
+        if self.brushes.contains_key(&key) {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            return Ok(self.brushes.get(&key).expect("checked contains_key"));
+        }
+
+        let brush = unsafe { dc.CreateSolidColorBrush(&color, None) }
+            .map_err(|e| MhsError::Internal(format!("CreateSolidColorBrush failed: {e}")))?;
+        self.brushes.insert(key, brush);
+        Ok(self.brushes.get(&key).expect("inserted brush"))
+    }
+
     fn get_or_create_inner(
         &mut self,
         manager: &D2dDeviceManager,
@@ -166,6 +195,7 @@ impl BrushCache {
             self.brushes.clear();
             self.current_epoch = epoch;
         }
+        self.last_dc_raw = manager.device_context().as_raw() as usize;
 
         let key = (epoch, rgba_u32);
         if self.brushes.contains_key(&key) {

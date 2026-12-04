@@ -1,0 +1,920 @@
+//! Retained 9-primitive `taffy`-driven widget kit & zero-allocation `DrawList` -> Direct2D 1.1 renderer.
+
+pub mod layout;
+pub mod ribbon;
+pub mod segment_map;
+pub mod sidebar;
+pub mod sparkline;
+pub mod tabs;
+pub mod text_input;
+pub mod uia;
+pub mod virtual_grid;
+
+use std::ffi::c_void;
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use mhs_core::error::{MhsError, MhsResult};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1Brush,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Geometry,
+};
+use windows::core::{ComObject, ComObjectInner, GUID, HRESULT, IUnknown, IUnknownImpl, Interface};
+
+use crate::d2d_device::{BrushCache, RawVec2, to_d2d_vec2};
+use crate::font_cache::{FontCache, TextAlignment, TextStyle};
+use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
+
+pub use layout::{
+    Hitbox, TaffyLayoutEngine, any_hitboxes_overlap, rects_overlap, snap_rect_to_pixels,
+};
+pub use ribbon::{QueueDropdownItem, RibbonActionId, RibbonBar, RibbonHit};
+pub use segment_map::{
+    MAX_HTTP_SEGMENTS, PieceState, SegmentMapBar, SegmentRect, SegmentVisualState,
+    TORRENT_BITMAP_BUCKETS,
+};
+pub use sidebar::{LocalStorageCard, SidebarFilterId, SidebarHit, TransfersSidebar};
+pub use sparkline::{SPARKLINE_SAMPLE_CAPACITY, SpeedSparkline, SpeedUnit};
+pub use tabs::{TabItem, TabNavKey, TabStrip};
+pub use text_input::{
+    Button, ButtonVariant, Checkbox, ClipboardBackend, Dropdown, MemoryClipboard, ModalDialogFrame,
+    Slider, TextInput, TextInputKey, Win32Clipboard,
+};
+pub use uia::{UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState, UiaTreeSnapshot};
+pub use virtual_grid::{
+    DragDropOutcome, DroppedTarget, GridColumn, GridColumnId, GridDropTarget, GridHitTarget,
+    GridKeyModifiers, GridNavKey, VirtualGrid, build_cf_hdrop_payload, extract_dropped_targets,
+    extract_dropped_targets_from_paths, extract_dropped_targets_from_text, parse_cf_hdrop_bytes,
+    start_file_drag_out,
+};
+
+/// 2D DIP point for retained draw commands.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PointF {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl PointF {
+    #[inline]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// 2D DIP rectangle (`x, y, width, height`) computed via `taffy` and pixel-snapped.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl RectF {
+    #[inline]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width: if width > 0.0 { width } else { 0.0 },
+            height: if height > 0.0 { height } else { 0.0 },
+        }
+    }
+
+    #[inline]
+    pub fn from_ltrb(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+
+    #[inline]
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    #[inline]
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    #[inline]
+    pub fn center(self) -> PointF {
+        PointF::new(self.x + self.width * 0.5, self.y + self.height * 0.5)
+    }
+
+    #[inline]
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    #[inline]
+    pub fn inset(self, dx: f32, dy: f32) -> Self {
+        let w = (self.width - dx * 2.0).max(0.0);
+        let h = (self.height - dy * 2.0).max(0.0);
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            width: w,
+            height: h,
+        }
+    }
+
+    #[inline]
+    pub fn to_d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.x,
+            top: self.y,
+            right: self.right(),
+            bottom: self.bottom(),
+        }
+    }
+
+    #[inline]
+    pub fn to_d2d_rounded(self, radius: f32) -> D2D1_ROUNDED_RECT {
+        let max_r = (self.width.min(self.height) * 0.5).max(0.0);
+        let r = radius.clamp(0.0, max_r);
+        D2D1_ROUNDED_RECT {
+            rect: self.to_d2d(),
+            radiusX: r,
+            radiusY: r,
+        }
+    }
+}
+
+/// Semantic color reference pointing exclusively to [`ColorToken`] in [`ThemePaletteRuntime`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeColor {
+    pub token: ColorToken,
+    pub alpha: f32,
+}
+
+impl ThemeColor {
+    #[inline]
+    pub const fn solid(token: ColorToken) -> Self {
+        Self { token, alpha: 1.0 }
+    }
+
+    #[inline]
+    pub const fn with_alpha(token: ColorToken, alpha: f32) -> Self {
+        let clamped = if alpha < 0.0 {
+            0.0
+        } else if alpha > 1.0 {
+            1.0
+        } else {
+            alpha
+        };
+        Self {
+            token,
+            alpha: clamped,
+        }
+    }
+
+    #[inline]
+    pub fn resolve(self, palette: &ThemePaletteRuntime) -> D2D1_COLOR_F {
+        let mut c = palette.color(self.token);
+        c.a *= self.alpha.clamp(0.0, 1.0);
+        c
+    }
+}
+
+impl From<ColorToken> for ThemeColor {
+    #[inline]
+    fn from(token: ColorToken) -> Self {
+        Self::solid(token)
+    }
+}
+
+/// UTF-8 byte slice index into [`DrawList`]'s reusable string arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Slice index into [`DrawList`]'s reusable point arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PointRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Allocation-free copyable text style stored inside [`DrawCommand::DrawText`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextDrawStyle {
+    pub font_size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub alignment: TextAlignment,
+    pub rtl: bool,
+    pub word_wrapping: bool,
+    pub trim_ellipsis: bool,
+}
+
+impl Default for TextDrawStyle {
+    fn default() -> Self {
+        Self {
+            font_size: 13.0,
+            weight: 400,
+            italic: false,
+            alignment: TextAlignment::Leading,
+            rtl: false,
+            word_wrapping: false,
+            trim_ellipsis: true,
+        }
+    }
+}
+
+impl TextDrawStyle {
+    pub const fn with_size(mut self, font_size: f32) -> Self {
+        self.font_size = font_size;
+        self
+    }
+
+    pub const fn with_weight(mut self, weight: u16) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub const fn with_alignment(mut self, alignment: TextAlignment) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
+    pub const fn with_trim(mut self, trim_ellipsis: bool) -> Self {
+        self.trim_ellipsis = trim_ellipsis;
+        self
+    }
+}
+
+/// Pure retained rendering command referencing [`ThemeColor`] tokens and arena slices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawCommand {
+    FillRect {
+        rect: RectF,
+        color: ThemeColor,
+    },
+    FillRoundedRect {
+        rect: RectF,
+        radius: f32,
+        color: ThemeColor,
+    },
+    StrokeRect {
+        rect: RectF,
+        stroke_width: f32,
+        color: ThemeColor,
+    },
+    StrokeRoundedRect {
+        rect: RectF,
+        radius: f32,
+        stroke_width: f32,
+        color: ThemeColor,
+    },
+    DrawLine {
+        p0: PointF,
+        p1: PointF,
+        stroke_width: f32,
+        color: ThemeColor,
+    },
+    DrawPolyline {
+        points: PointRange,
+        stroke_width: f32,
+        color: ThemeColor,
+    },
+    FillPolygon {
+        points: PointRange,
+        color: ThemeColor,
+    },
+    DrawText {
+        rect: RectF,
+        text: TextRange,
+        style: TextDrawStyle,
+        color: ThemeColor,
+    },
+    PushClip {
+        rect: RectF,
+    },
+    PopClip,
+}
+
+/// Reusable per-frame retained command buffer + contiguous text/point arenas.
+///
+/// Calling [`DrawList::clear`] resets lengths without releasing heap allocations, ensuring
+/// steady-state frames (e.g. 100k-row scrolling) perform zero heap churn.
+#[derive(Debug, Clone, Default)]
+pub struct DrawList {
+    commands: Vec<DrawCommand>,
+    text_arena: String,
+    points_arena: Vec<PointF>,
+}
+
+impl DrawList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(commands_cap: usize, text_bytes_cap: usize, points_cap: usize) -> Self {
+        Self {
+            commands: Vec::with_capacity(commands_cap),
+            text_arena: String::with_capacity(text_bytes_cap),
+            points_arena: Vec::with_capacity(points_cap),
+        }
+    }
+
+    /// Clears recorded commands and arena contents while retaining all heap capacities.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.text_arena.clear();
+        self.points_arena.clear();
+    }
+
+    #[inline]
+    pub fn commands(&self) -> &[DrawCommand] {
+        &self.commands
+    }
+
+    #[inline]
+    pub fn commands_capacity(&self) -> usize {
+        self.commands.capacity()
+    }
+
+    #[inline]
+    pub fn text_capacity(&self) -> usize {
+        self.text_arena.capacity()
+    }
+
+    #[inline]
+    pub fn points_capacity(&self) -> usize {
+        self.points_arena.capacity()
+    }
+
+    #[inline]
+    pub fn text_slice(&self, range: TextRange) -> &str {
+        let start = range.start as usize;
+        let end = start.saturating_add(range.len as usize);
+        self.text_arena.get(start..end).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn points_slice(&self, range: PointRange) -> &[PointF] {
+        let start = range.start as usize;
+        let end = start.saturating_add(range.len as usize);
+        self.points_arena.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns `true` if any recorded [`DrawCommand::DrawText`] contains `needle`.
+    pub fn contains_text(&self, needle: &str) -> bool {
+        self.commands.iter().any(|cmd| match cmd {
+            DrawCommand::DrawText { text, .. } => self.text_slice(*text).contains(needle),
+            _ => false,
+        })
+    }
+
+    /// Collects all text strings emitted into this draw list (test/diagnostic helper).
+    pub fn collect_texts(&self) -> Vec<&str> {
+        self.commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::DrawText { text, .. } => Some(self.text_slice(*text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub fn fill_rect(&mut self, rect: RectF, color: impl Into<ThemeColor>) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::FillRect {
+            rect,
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn fill_rounded_rect(&mut self, rect: RectF, radius: f32, color: impl Into<ThemeColor>) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::FillRoundedRect {
+            rect,
+            radius,
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn stroke_rect(&mut self, rect: RectF, stroke_width: f32, color: impl Into<ThemeColor>) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::StrokeRect {
+            rect,
+            stroke_width,
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        stroke_width: f32,
+        color: impl Into<ThemeColor>,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.commands.push(DrawCommand::StrokeRoundedRect {
+            rect,
+            radius,
+            stroke_width,
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn draw_line(
+        &mut self,
+        p0: PointF,
+        p1: PointF,
+        stroke_width: f32,
+        color: impl Into<ThemeColor>,
+    ) {
+        self.commands.push(DrawCommand::DrawLine {
+            p0,
+            p1,
+            stroke_width,
+            color: color.into(),
+        });
+    }
+
+    pub fn draw_polyline(
+        &mut self,
+        points: &[PointF],
+        stroke_width: f32,
+        color: impl Into<ThemeColor>,
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        let start = self.points_arena.len() as u32;
+        self.points_arena.extend_from_slice(points);
+        let len = (self.points_arena.len() as u32).saturating_sub(start);
+        self.commands.push(DrawCommand::DrawPolyline {
+            points: PointRange { start, len },
+            stroke_width,
+            color: color.into(),
+        });
+    }
+
+    pub fn fill_polygon(&mut self, points: &[PointF], color: impl Into<ThemeColor>) {
+        if points.len() < 3 {
+            return;
+        }
+        let start = self.points_arena.len() as u32;
+        self.points_arena.extend_from_slice(points);
+        let len = (self.points_arena.len() as u32).saturating_sub(start);
+        self.commands.push(DrawCommand::FillPolygon {
+            points: PointRange { start, len },
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn draw_text(
+        &mut self,
+        rect: RectF,
+        text: &str,
+        style: TextDrawStyle,
+        color: impl Into<ThemeColor>,
+    ) {
+        if text.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let start = self.text_arena.len() as u32;
+        self.text_arena.push_str(text);
+        let len = (self.text_arena.len() as u32).saturating_sub(start);
+        self.commands.push(DrawCommand::DrawText {
+            rect,
+            text: TextRange { start, len },
+            style,
+            color: color.into(),
+        });
+    }
+
+    /// Formats `args` directly into the retained text arena with zero temporary `String` allocations.
+    #[inline]
+    pub fn draw_text_fmt(
+        &mut self,
+        rect: RectF,
+        style: TextDrawStyle,
+        color: impl Into<ThemeColor>,
+        args: fmt::Arguments<'_>,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let start = self.text_arena.len() as u32;
+        let _ = self.text_arena.write_fmt(args);
+        let len = (self.text_arena.len() as u32).saturating_sub(start);
+        if len == 0 {
+            return;
+        }
+        self.commands.push(DrawCommand::DrawText {
+            rect,
+            text: TextRange { start, len },
+            style,
+            color: color.into(),
+        });
+    }
+
+    #[inline]
+    pub fn push_clip(&mut self, rect: RectF) {
+        self.commands.push(DrawCommand::PushClip { rect });
+    }
+
+    #[inline]
+    pub fn pop_clip(&mut self) {
+        self.commands.push(DrawCommand::PopClip);
+    }
+}
+
+struct ClipDepthGuard<'a> {
+    dc: &'a ID2D1DeviceContext,
+    depth: usize,
+}
+
+impl Drop for ClipDepthGuard<'_> {
+    fn drop(&mut self) {
+        while self.depth > 0 {
+            unsafe {
+                self.dc.PopAxisAlignedClip();
+            }
+            self.depth -= 1;
+        }
+    }
+}
+
+/// Submits a retained [`DrawList`] directly to Direct2D 1.1 (`ID2D1DeviceContext`) using cached
+/// solid brushes and DirectWrite text layouts. All colors resolve from [`ThemePaletteRuntime`].
+pub fn render_draw_list(
+    draw_list: &DrawList,
+    dc: &ID2D1DeviceContext,
+    brushes: &mut BrushCache,
+    fonts: &mut FontCache,
+    palette: &ThemePaletteRuntime,
+) -> MhsResult<()> {
+    let mut clip_guard = ClipDepthGuard { dc, depth: 0 };
+    let mut cached_factory: Option<ID2D1Factory> = None;
+    let mut vec2_scratch: Vec<RawVec2> = Vec::new();
+    let mut dwrite_style = TextStyle::default();
+
+    for cmd in draw_list.commands() {
+        match *cmd {
+            DrawCommand::FillRect { rect, color } => {
+                let d2d_rect = rect.to_d2d();
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.FillRectangle(&d2d_rect, brush);
+                }
+            }
+            DrawCommand::FillRoundedRect {
+                rect,
+                radius,
+                color,
+            } => {
+                let rr = rect.to_d2d_rounded(radius);
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.FillRoundedRectangle(&rr, brush);
+                }
+            }
+            DrawCommand::StrokeRect {
+                rect,
+                stroke_width,
+                color,
+            } => {
+                let d2d_rect = rect.to_d2d();
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.DrawRectangle(&d2d_rect, brush, stroke_width.max(0.5), None);
+                }
+            }
+            DrawCommand::StrokeRoundedRect {
+                rect,
+                radius,
+                stroke_width,
+                color,
+            } => {
+                let rr = rect.to_d2d_rounded(radius);
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.DrawRoundedRectangle(&rr, brush, stroke_width.max(0.5), None);
+                }
+            }
+            DrawCommand::DrawLine {
+                p0,
+                p1,
+                stroke_width,
+                color,
+            } => {
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.DrawLine(
+                        to_d2d_vec2(p0.x, p0.y),
+                        to_d2d_vec2(p1.x, p1.y),
+                        brush,
+                        stroke_width.max(0.5),
+                        None,
+                    );
+                }
+            }
+            DrawCommand::DrawPolyline {
+                points,
+                stroke_width,
+                color,
+            } => {
+                let pts = draw_list.points_slice(points);
+                if pts.len() < 2 {
+                    continue;
+                }
+                let factory = get_or_init_factory(dc, &mut cached_factory)?;
+                let path = build_path_geometry(factory, pts, false, &mut vec2_scratch)?;
+                let geom: &ID2D1Geometry = (&path).into();
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.DrawGeometry(geom, brush, stroke_width.max(0.5), None);
+                }
+            }
+            DrawCommand::FillPolygon { points, color } => {
+                let pts = draw_list.points_slice(points);
+                if pts.len() < 3 {
+                    continue;
+                }
+                let factory = get_or_init_factory(dc, &mut cached_factory)?;
+                let path = build_path_geometry(factory, pts, true, &mut vec2_scratch)?;
+                let geom: &ID2D1Geometry = (&path).into();
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.FillGeometry(geom, brush, None);
+                }
+            }
+            DrawCommand::DrawText {
+                rect,
+                text,
+                style,
+                color,
+            } => {
+                let s = draw_list.text_slice(text);
+                if s.is_empty() {
+                    continue;
+                }
+                dwrite_style.font_size = style.font_size * palette.scale_factor();
+                dwrite_style.weight = style.weight;
+                dwrite_style.italic = style.italic;
+                dwrite_style.alignment = style.alignment;
+                dwrite_style.rtl = style.rtl;
+                dwrite_style.word_wrapping = style.word_wrapping;
+                dwrite_style.trim_ellipsis = style.trim_ellipsis;
+
+                let y_offset = ((rect.height - dwrite_style.font_size * 1.35) * 0.5).max(0.0);
+                let layout = fonts.create_text_layout(
+                    s,
+                    &dwrite_style,
+                    rect.width.max(1.0),
+                    (rect.height - y_offset).max(1.0),
+                )?;
+                let brush: &ID2D1Brush = brushes
+                    .get_or_create_on_context(dc, color.resolve(palette))?
+                    .into();
+                unsafe {
+                    dc.DrawTextLayout(
+                        to_d2d_vec2(rect.x, rect.y + y_offset),
+                        &layout,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+            DrawCommand::PushClip { rect } => {
+                let clip_rect = rect.to_d2d();
+                unsafe {
+                    dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                clip_guard.depth += 1;
+            }
+            DrawCommand::PopClip => {
+                if clip_guard.depth > 0 {
+                    unsafe {
+                        dc.PopAxisAlignedClip();
+                    }
+                    clip_guard.depth -= 1;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn get_or_init_factory<'a>(
+    dc: &ID2D1DeviceContext,
+    slot: &'a mut Option<ID2D1Factory>,
+) -> MhsResult<&'a ID2D1Factory> {
+    if slot.is_none() {
+        let factory = unsafe { dc.GetFactory() }.map_err(|e| {
+            MhsError::Internal(format!("ID2D1DeviceContext::GetFactory failed: {e}"))
+        })?;
+        *slot = Some(factory);
+    }
+    Ok(slot.as_ref().expect("initialized factory"))
+}
+
+#[inline]
+unsafe fn add_lines_raw<V: Copy, F: FnOnce(&[V])>(add_fn: F, pts: &[RawVec2]) {
+    assert_eq!(std::mem::size_of::<RawVec2>(), std::mem::size_of::<V>());
+    assert_eq!(std::mem::align_of::<RawVec2>(), std::mem::align_of::<V>());
+    let typed = unsafe { std::slice::from_raw_parts(pts.as_ptr().cast::<V>(), pts.len()) };
+    add_fn(typed);
+}
+
+fn build_path_geometry(
+    factory: &ID2D1Factory,
+    pts: &[PointF],
+    filled: bool,
+    scratch: &mut Vec<RawVec2>,
+) -> MhsResult<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    let path = unsafe { factory.CreatePathGeometry() }
+        .map_err(|e| MhsError::Internal(format!("CreatePathGeometry failed: {e}")))?;
+    let sink = unsafe { path.Open() }
+        .map_err(|e| MhsError::Internal(format!("ID2D1PathGeometry::Open failed: {e}")))?;
+
+    scratch.clear();
+    for p in &pts[1..] {
+        scratch.push(RawVec2 { x: p.x, y: p.y });
+    }
+
+    let begin_mode = if filled {
+        D2D1_FIGURE_BEGIN_FILLED
+    } else {
+        D2D1_FIGURE_BEGIN_HOLLOW
+    };
+    let end_mode = if filled {
+        D2D1_FIGURE_END_CLOSED
+    } else {
+        D2D1_FIGURE_END_OPEN
+    };
+
+    unsafe {
+        sink.BeginFigure(to_d2d_vec2(pts[0].x, pts[0].y), begin_mode);
+        add_lines_raw(|s| sink.AddLines(s), scratch);
+        sink.EndFigure(end_mode);
+        sink.Close()
+            .map_err(|e| MhsError::Internal(format!("ID2D1GeometrySink::Close failed: {e}")))?;
+    }
+
+    Ok(path)
+}
+
+/// Shared single-interface COM object wrapper avoiding proc-macro extern crate requirements.
+pub(crate) trait SingleComImpl<I: Interface>: Sized + 'static
+where
+    I::Vtable: 'static,
+{
+    const VTABLE: &'static I::Vtable;
+}
+
+#[repr(C)]
+pub(crate) struct SingleComBox<I: Interface + 'static, T: SingleComImpl<I>>
+where
+    I::Vtable: 'static,
+{
+    pub(crate) vtable: &'static I::Vtable,
+    pub(crate) count: AtomicI32,
+    pub(crate) inner: T,
+}
+
+impl<I: Interface + 'static, T: SingleComImpl<I>> IUnknownImpl for SingleComBox<I, T>
+where
+    I::Vtable: 'static,
+{
+    type Impl = T;
+
+    #[inline]
+    fn get_impl(&self) -> &Self::Impl {
+        &self.inner
+    }
+
+    #[inline]
+    fn get_impl_mut(&mut self) -> &mut Self::Impl {
+        &mut self.inner
+    }
+
+    #[inline]
+    fn into_inner(self) -> Self::Impl {
+        self.inner
+    }
+
+    unsafe fn QueryInterface(&self, iid: *const GUID, interface: *mut *mut c_void) -> HRESULT {
+        if interface.is_null() {
+            return E_POINTER;
+        }
+        let target = unsafe { *iid };
+        if target == IUnknown::IID || target == I::IID {
+            unsafe {
+                *interface = (self as *const Self).cast_mut().cast();
+            }
+            self.AddRef();
+            S_OK
+        } else {
+            unsafe {
+                *interface = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
+        }
+    }
+
+    #[inline]
+    fn AddRef(&self) -> u32 {
+        (self.count.fetch_add(1, Ordering::Relaxed) + 1) as u32
+    }
+
+    unsafe fn Release(self_: *mut Self) -> u32 {
+        let remaining = unsafe { (*self_).count.fetch_sub(1, Ordering::Release) - 1 };
+        if remaining == 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe {
+                drop(Box::from_raw(self_));
+            }
+        }
+        remaining as u32
+    }
+
+    #[inline]
+    fn is_reference_count_one(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 1
+    }
+
+    unsafe fn GetTrustLevel(&self, value: *mut i32) -> HRESULT {
+        if value.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            *value = 0;
+        }
+        S_OK
+    }
+
+    fn to_object(&self) -> ComObject<Self::Impl>
+    where
+        Self::Impl: ComObjectInner<Outer = Self>,
+    {
+        self.AddRef();
+        unsafe {
+            ComObject::from_raw(std::ptr::NonNull::new_unchecked(
+                (self as *const Self).cast_mut(),
+            ))
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn into_com_interface<I: Interface + 'static, T: SingleComImpl<I>>(inner: T) -> I
+where
+    I::Vtable: 'static,
+{
+    let boxed = Box::new(SingleComBox {
+        vtable: T::VTABLE,
+        count: AtomicI32::new(1),
+        inner,
+    });
+    let raw = Box::into_raw(boxed);
+    unsafe { I::from_raw(raw.cast()) }
+}

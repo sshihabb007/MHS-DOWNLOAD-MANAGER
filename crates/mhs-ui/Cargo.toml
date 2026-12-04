@@ -10,8 +10,18 @@ mhs-win32.workspace = true
 mhs-storage.workspace = true
 mhs-app.workspace = true
 taffy.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = [
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
 windows-sys.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+
+[[bench]]
+name = "virtual_grid_bench"
+harness = false

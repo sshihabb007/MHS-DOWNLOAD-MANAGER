@@ -1,13 +1,10 @@
 //! Layer 3 native Win32 + Direct2D 1.1 + DirectWrite + taffy flexbox desktop UI with automatic WARP fallback.
 
-// Consumed by Task 6.2 (`widgets/`) and Task 6.3 (`windows/`); keep manifest lint clean.
-use mhs_app as _;
-use taffy as _;
-
 pub mod chrome_window;
 pub mod d2d_device;
 pub mod font_cache;
 pub mod theme_runtime;
+pub mod widgets;
 
 pub use chrome_window::{
     CaptionButton, CaptionLayout, ChromeAction, ChromeHitZone, ChromeWindow, ChromeWindowConfig,
@@ -23,6 +20,17 @@ pub use font_cache::{
     FONT_FAMILY_SEGOE_UI, FONT_FAMILY_SEGOE_UI_VARIABLE, FontCache, TextAlignment, TextMetrics,
     TextStyle, contains_rtl_script,
 };
+pub use mhs_app::{DownloadRowView, QueueSummaryView, UiSnapshot};
 pub use theme_runtime::{
     ColorToken, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemePaletteRuntime, blend_rgb,
+};
+pub use widgets::{
+    Button, ButtonVariant, Checkbox, ClipboardBackend, DrawCommand, DrawList, Dropdown,
+    DroppedTarget, GridColumn, GridColumnId, GridHitTarget, GridKeyModifiers, GridNavKey, Hitbox,
+    LocalStorageCard, MemoryClipboard, ModalDialogFrame, PieceState, PointF, PointRange, RectF,
+    RibbonActionId, RibbonBar, RibbonHit, SegmentMapBar, SegmentRect, SegmentVisualState,
+    SidebarFilterId, SidebarHit, Slider, SpeedSparkline, SpeedUnit, TabItem, TabNavKey, TabStrip,
+    TaffyLayoutEngine, TextDrawStyle, TextInput, TextInputKey, TextRange, ThemeColor,
+    TransfersSidebar, UiaControlType, UiaNodeInfo, UiaNodeProvider, UiaToggleState,
+    UiaTreeSnapshot, VirtualGrid, Win32Clipboard, render_draw_list,
 };
