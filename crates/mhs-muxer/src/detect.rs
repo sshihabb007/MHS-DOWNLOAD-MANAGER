@@ -100,7 +100,12 @@ fn inspect_mp4_stream(file: &mut File, file_len: u64) -> MhsResult<MediaInspecti
                 inspect_moov_buf(&moov_buf, &mut inspection, &mut has_mvex);
                 seen_moov = true;
             }
-            b"moof" if !seen_moof_after_moov && payload_size <= MAX_MP4_METADATA_BYTES => {
+            b"moof" if !seen_moof_after_moov => {
+                if payload_size > MAX_MP4_METADATA_BYTES {
+                    return Err(MhsError::MuxerError(format!(
+                        "MP4 moof box size ({payload_size} bytes) exceeds 128 MiB limit"
+                    )));
+                }
                 let mut moof_buf = vec![0u8; payload_size as usize];
                 file.read_exact(&mut moof_buf)?;
                 if slice_contains_top_box(&moof_buf, b"pssh") {
@@ -145,7 +150,17 @@ fn read_iso_box_header(file: &mut File, max_rem: u64) -> MhsResult<Option<(u64, 
         let mut ext = [0u8; 8];
         file.read_exact(&mut ext)?;
         let size64 = u64::from_be_bytes(ext);
-        if size64 < 16 || size64 > max_rem {
+        if size64 < 16 {
+            return Ok(None);
+        }
+        let payload_size = size64 - 16;
+        if (&box_type == b"moov" || &box_type == b"moof") && payload_size > MAX_MP4_METADATA_BYTES {
+            return Err(MhsError::MuxerError(format!(
+                "MP4 {} box size ({payload_size} bytes) exceeds 128 MiB limit",
+                String::from_utf8_lossy(&box_type)
+            )));
+        }
+        if size64 > max_rem {
             return Ok(None);
         }
         Ok(Some((size64, box_type, 16)))
@@ -156,7 +171,17 @@ fn read_iso_box_header(file: &mut File, max_rem: u64) -> MhsResult<Option<(u64, 
         Ok(Some((max_rem, box_type, 8)))
     } else {
         let size = size32 as u64;
-        if size < 8 || size > max_rem {
+        if size < 8 {
+            return Ok(None);
+        }
+        let payload_size = size - 8;
+        if (&box_type == b"moov" || &box_type == b"moof") && payload_size > MAX_MP4_METADATA_BYTES {
+            return Err(MhsError::MuxerError(format!(
+                "MP4 {} box size ({payload_size} bytes) exceeds 128 MiB limit",
+                String::from_utf8_lossy(&box_type)
+            )));
+        }
+        if size > max_rem {
             return Ok(None);
         }
         Ok(Some((size, box_type, 8)))

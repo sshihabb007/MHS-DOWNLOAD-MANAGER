@@ -672,13 +672,13 @@ fn parse_ebml_from_file(
                             None => None,
                         };
                         cluster_state.cluster_timecode = 0;
-                        let mut dummy_last_block = None;
+                        let mut dummy_group_state = GroupFrameState::default();
                         parse_ebml_cluster(
                             &mut reader,
                             cluster_end,
                             seg_end,
                             &mut cluster_state,
-                            &mut dummy_last_block,
+                            &mut dummy_group_state,
                             0,
                         )?;
                         if let Some(end) = cluster_end {
@@ -1040,12 +1040,18 @@ fn is_segment_level_id(id: u32) -> bool {
     )
 }
 
+#[derive(Default)]
+struct GroupFrameState {
+    frame_idx: Option<usize>,
+    saw_reference: bool,
+}
+
 fn parse_ebml_cluster<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     cluster_end: Option<u64>,
     seg_end: u64,
     state: &mut ClusterState,
-    last_group_frame_idx: &mut Option<usize>,
+    group_state: &mut GroupFrameState,
     depth: usize,
 ) -> MhsResult<()> {
     if depth > MAX_EBML_RECURSION_DEPTH {
@@ -1117,6 +1123,8 @@ fn parse_ebml_cluster<R: Read + Seek>(
                     compute_abs_ms(state.cluster_timecode, rel_tc, state.timecode_scale_ns)?;
                 let flags = if id == ID_SIMPLE_BLOCK {
                     raw_flags
+                } else if depth > 0 && group_state.saw_reference {
+                    raw_flags & !0x80
                 } else {
                     raw_flags | 0x80
                 };
@@ -1143,8 +1151,8 @@ fn parse_ebml_cluster<R: Read + Seek>(
                         flags,
                         _pad: 0,
                     });
-                    if id == ID_BLOCK {
-                        *last_group_frame_idx = Some(idx);
+                    if id == ID_BLOCK && depth > 0 {
+                        group_state.frame_idx = Some(idx);
                     }
                 } else if is_audio {
                     if state.audio_count >= MAX_MUXER_SAMPLES_PER_TRACK {
@@ -1163,8 +1171,8 @@ fn parse_ebml_cluster<R: Read + Seek>(
                         flags,
                         _pad: 0,
                     });
-                    if id == ID_BLOCK {
-                        *last_group_frame_idx = Some(idx);
+                    if id == ID_BLOCK && depth > 0 {
+                        group_state.frame_idx = Some(idx);
                     }
                 }
 
@@ -1179,13 +1187,13 @@ fn parse_ebml_cluster<R: Read + Seek>(
                     "EBML BlockGroup",
                 )?;
                 let group_end = content_start + sz as u64;
-                let mut inner_last_frame = None;
+                let mut inner_group_state = GroupFrameState::default();
                 parse_ebml_cluster(
                     reader,
                     Some(group_end),
                     seg_end,
                     state,
-                    &mut inner_last_frame,
+                    &mut inner_group_state,
                     depth + 1,
                 )?;
                 reader.seek_to(group_end)?;
@@ -1193,24 +1201,26 @@ fn parse_ebml_cluster<R: Read + Seek>(
             ID_CLUSTER if cluster_end.is_some() => {
                 let sz = require_finite_in_bounds(size_opt, content_start, limit)?;
                 let nested_end = content_start + sz;
-                let mut inner_last = None;
+                let mut inner_group_state = GroupFrameState::default();
                 parse_ebml_cluster(
                     reader,
                     Some(nested_end),
                     seg_end,
                     state,
-                    &mut inner_last,
+                    &mut inner_group_state,
                     depth + 1,
                 )?;
                 reader.seek_to(nested_end)?;
             }
             ID_REFERENCE_BLOCK => {
                 let sz = require_finite_in_bounds(size_opt, content_start, limit)?;
-                if depth > 0
-                    && let Some(idx) = *last_group_frame_idx
-                    && let Some(frame) = state.frames.get_mut(idx)
-                {
-                    frame.flags &= !0x80;
+                if depth > 0 {
+                    group_state.saw_reference = true;
+                    if let Some(idx) = group_state.frame_idx
+                        && let Some(frame) = state.frames.get_mut(idx)
+                    {
+                        frame.flags &= !0x80;
+                    }
                 }
                 reader.seek_to(content_start + sz)?;
             }
@@ -1413,8 +1423,8 @@ fn write_interleaved_ebml_streaming(
 
             let start_idx = idx;
             while idx < merged.len() {
-                let rel_ms = merged[idx].ts_ms - cluster_base_ms;
-                if rel_ms > MAX_CLUSTER_REL_MS && idx > start_idx {
+                let rel_ms = i128::from(merged[idx].ts_ms) - i128::from(cluster_base_ms);
+                if rel_ms > i128::from(MAX_CLUSTER_REL_MS) && idx > start_idx {
                     break;
                 }
                 let blk_payload_len = 4u64 + merged[idx].size as u64;
@@ -1434,15 +1444,21 @@ fn write_interleaved_ebml_streaming(
             writer.write_all(&tc_buf[..tc_len])?;
 
             for frame in &merged[start_idx..idx] {
-                let rel_ms = frame.ts_ms - cluster_base_ms;
-                let clamped_rel = rel_ms.clamp(-32_000, 32_767) as i16;
+                let rel_ms = i128::from(frame.ts_ms) - i128::from(cluster_base_ms);
+                let rel_i16 = i16::try_from(rel_ms).map_err(|_| {
+                    MhsError::MuxerError(format!(
+                        "EBML SimpleBlock relative timestamp {rel_ms} ms exceeds i16 range ({}..={})",
+                        i16::MIN,
+                        i16::MAX
+                    ))
+                })?;
                 let blk_payload_len = 4u64 + frame.size as u64;
                 let (blk_sz_len, blk_sz_buf) = encode_ebml_size(blk_payload_len)?;
 
                 writer.write_all(&[ID_SIMPLE_BLOCK as u8])?;
                 writer.write_all(&blk_sz_buf[..blk_sz_len])?;
 
-                let rel_be = clamped_rel.to_be_bytes();
+                let rel_be = rel_i16.to_be_bytes();
                 let out_flags = frame.flags & 0x8F;
                 let sb_hdr = [
                     0x80 | (frame.track_num & 0x7F),

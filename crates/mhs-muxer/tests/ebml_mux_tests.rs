@@ -1139,6 +1139,200 @@ fn parses_unknown_size_clusters_and_zero_byte_timecode() {
 }
 
 #[test]
+fn inspect_fmp4_moof_pssh_and_oversized_moof_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Fragmented MP4: ftyp + moov(mvex + trak) + moof(pssh) + mdat -> is_encrypted_drm == true
+    let fmp4_drm = tmp.path().join("fmp4_drm.mp4");
+    let ftyp = iso_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+
+    let mut tkhd = vec![0u8; 80];
+    tkhd[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let tkhd_box = iso_full_box(b"tkhd", 0, 1, &tkhd);
+    let mut hdlr = vec![0u8; 4];
+    hdlr.extend_from_slice(b"vide");
+    hdlr.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Track\x00");
+    let hdlr_box = iso_full_box(b"hdlr", 0, 0, &hdlr);
+    let mut stsd_payload = Vec::new();
+    stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsd_payload.extend_from_slice(&iso_box(b"avc1", &[0u8; 28]));
+    let stsd_box = iso_full_box(b"stsd", 0, 0, &stsd_payload);
+    let mdia_box = iso_box(
+        b"mdia",
+        &[hdlr_box, iso_box(b"minf", &iso_box(b"stbl", &stsd_box))].concat(),
+    );
+    let trak_box = iso_box(b"trak", &[tkhd_box, mdia_box].concat());
+    let trex_box = iso_full_box(b"trex", 0, 0, &[0u8; 20]);
+    let mvex_box = iso_box(b"mvex", &trex_box);
+    let moov_box = iso_box(b"moov", &[trak_box, mvex_box].concat());
+
+    let pssh_box = iso_full_box(b"pssh", 0, 0, &[0xCC; 20]);
+    let mfhd_box = iso_full_box(b"mfhd", 0, 0, &1u32.to_be_bytes());
+    let moof_box = iso_box(b"moof", &[mfhd_box, pssh_box].concat());
+    let mdat_box = iso_box(b"mdat", &[0x11u8; 32]);
+
+    let mut fmp4_bytes = Vec::new();
+    fmp4_bytes.extend_from_slice(&ftyp);
+    fmp4_bytes.extend_from_slice(&moov_box);
+    fmp4_bytes.extend_from_slice(&moof_box);
+    fmp4_bytes.extend_from_slice(&mdat_box);
+    fs::write(&fmp4_drm, &fmp4_bytes).unwrap();
+
+    let insp = inspect_media_file(&fmp4_drm).expect("inspect fmp4 with moof/pssh");
+    assert_eq!(insp.container, ContainerKind::Mp4);
+    assert!(insp.has_video);
+    assert!(
+        insp.is_encrypted_drm,
+        "pssh inside moof must mark fMP4 as DRM-encrypted"
+    );
+
+    // 2. Oversized moof (> 128 MiB) in sparse file and truncated header-only file must fail closed
+    let oversized_moof_sparse = tmp.path().join("oversized_moof_sparse.mp4");
+    let huge_moof_total: u32 = (128 * 1024 * 1024) + 64;
+    let mut sparse_bytes = Vec::new();
+    sparse_bytes.extend_from_slice(&ftyp);
+    sparse_bytes.extend_from_slice(&moov_box);
+    let moof_hdr_pos = sparse_bytes.len() as u64;
+    sparse_bytes.extend_from_slice(&huge_moof_total.to_be_bytes());
+    sparse_bytes.extend_from_slice(b"moof");
+    {
+        let mut f = File::create(&oversized_moof_sparse).unwrap();
+        f.write_all(&sparse_bytes).unwrap();
+        f.set_len(moof_hdr_pos + huge_moof_total as u64).unwrap();
+    }
+    assert!(
+        matches!(
+            inspect_media_file(&oversized_moof_sparse),
+            Err(MhsError::MuxerError(_))
+        ),
+        "oversized moof (> 128 MiB) must fail closed with MuxerError"
+    );
+
+    let oversized_moof_hdr = tmp.path().join("oversized_moof_hdr.mp4");
+    fs::write(&oversized_moof_hdr, &sparse_bytes).unwrap();
+    assert!(
+        matches!(
+            inspect_media_file(&oversized_moof_hdr),
+            Err(MhsError::MuxerError(_))
+        ),
+        "oversized moof header (> 128 MiB) must fail closed with MuxerError"
+    );
+}
+
+#[test]
+fn block_group_reference_block_before_block_clears_keyframe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webm_path = tmp.path().join("ref_before_block.webm");
+
+    let make_blk = |track_num: u64, rel_tc: i16, payload: &[u8]| -> Vec<u8> {
+        let mut blk = Vec::with_capacity(4 + payload.len());
+        blk.push((0x80 | track_num) as u8);
+        blk.extend_from_slice(&rel_tc.to_be_bytes());
+        blk.push(0x00);
+        blk.extend_from_slice(payload);
+        ebml_elem(0xA1, &blk)
+    };
+
+    // Group 0: ReferenceBlock BEFORE Block -> non-keyframe
+    let mut grp_ref_first = ebml_elem(0xFB, &(-33i16).to_be_bytes());
+    grp_ref_first.extend_from_slice(&make_blk(1, 33, &[0xAA, 0xBB]));
+    let bg_ref_first = ebml_elem(0xA0, &grp_ref_first);
+
+    // Group 1: Block BEFORE ReferenceBlock -> non-keyframe
+    let bg_ref_after = block_group_block(1, 66, &[0xCC, 0xDD], Some(-33));
+
+    // Group 2: Block with NO ReferenceBlock -> keyframe
+    let bg_keyframe = block_group_block(1, 0, &[0xEE, 0xFF], None);
+
+    build_webm_file(
+        &webm_path,
+        &video_track_entry(1, 1, 640, 360),
+        &[(0, vec![bg_ref_first, bg_ref_after, bg_keyframe])],
+    );
+
+    let parsed = parse_ebml_index(&webm_path).expect("parse BlockGroup ordering");
+    assert_eq!(parsed.frames.len(), 3);
+    assert_eq!(
+        parsed.frames[0].flags & 0x80,
+        0,
+        "ReferenceBlock before Block must clear keyframe flag"
+    );
+    assert_eq!(
+        parsed.frames[1].flags & 0x80,
+        0,
+        "ReferenceBlock after Block must clear keyframe flag"
+    );
+    assert_eq!(
+        parsed.frames[2].flags & 0x80,
+        0x80,
+        "BlockGroup without ReferenceBlock must set keyframe flag"
+    );
+}
+
+#[test]
+fn mux_preserves_i16_min_relative_timestamp_and_rejects_out_of_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let aud_path = tmp.path().join("aud.webm");
+    let opus_head = sample_opus_head();
+    build_webm_file(
+        &aud_path,
+        &audio_opus_track_entry(1, 1, &opus_head),
+        &[(0, vec![simple_block(1, 0, 0x80, &[0xA1; 8])])],
+    );
+
+    // 1. Exact i16::MIN (-32_768 ms) must be preserved without silent clamping to -32_000
+    let vid_min_path = tmp.path().join("vid_min.webm");
+    build_webm_file(
+        &vid_min_path,
+        &video_track_entry(1, 1, 640, 360),
+        &[(0, vec![simple_block(1, i16::MIN, 0x80, &[0x11; 16])])],
+    );
+    let out_min = tmp.path().join("out_min.webm");
+    mux_webm_video_and_audio(&vid_min_path, &aud_path, &out_min)
+        .expect("mux with exact i16::MIN relative timestamp");
+    let parsed_min = parse_ebml_index(&out_min).expect("re-parse exact i16::MIN webm");
+    assert_eq!(parsed_min.frames.len(), 2);
+    assert_eq!(
+        parsed_min.frames[0].ts_ms,
+        i64::from(i16::MIN),
+        "exact -32768 ms timestamp must not be clamped to -32000"
+    );
+
+    // 2. Out-of-range negative timestamp (< -32_768 ms) via TimecodeScale = 2ms must fail closed
+    let vid_oor_path = tmp.path().join("vid_oor.webm");
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&ebml_info(2_000_000)); // 2 ms per tick -> -16385 * 2 = -32770 ms
+    seg.extend_from_slice(&ebml_elem(0x1654_AE6B, &video_track_entry(1, 1, 640, 360)));
+    let mut c_inner = ebml_elem(0xE7, &[0]);
+    c_inner.extend_from_slice(&simple_block(1, -16_385, 0x80, &[0x22; 16]));
+    seg.extend_from_slice(&ebml_elem(0x1F43_B675, &c_inner));
+
+    let mut oor_bytes = ebml_header("webm");
+    oor_bytes.extend_from_slice(&encode_ebml_id(0x1853_8067));
+    oor_bytes.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    oor_bytes.extend_from_slice(&seg);
+    fs::write(&vid_oor_path, oor_bytes).unwrap();
+
+    let out_oor = tmp.path().join("out_oor.webm");
+    let res = mux_webm_video_and_audio(&vid_oor_path, &aud_path, &out_oor);
+    assert!(
+        matches!(res, Err(MhsError::MuxerError(_))),
+        "timestamp < -32768 ms must fail closed with MuxerError, got {res:?}"
+    );
+    assert!(!out_oor.exists());
+
+    let leftovers: Vec<PathBuf> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.to_string_lossy().contains(".mux.tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files leaked after out-of-range timestamp failure: {leftovers:?}"
+    );
+}
+
+#[test]
 #[ignore]
 fn bench_ebml_4gb_streaming() {
     let tmp = tempfile::tempdir().unwrap();
