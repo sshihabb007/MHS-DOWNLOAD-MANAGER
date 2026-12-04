@@ -380,13 +380,13 @@ impl TorrentService {
 
     /// Cancels all active torrent sessions and waits for all listeners, peers, and disk handles to stop cleanly.
     pub async fn shutdown(&self) {
-        self.inner().shutdown_token.cancel();
         let entries: Vec<Arc<SessionEntry>> = {
             let mut map = self
                 .inner()
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            self.inner().shutdown_token.cancel();
             map.drain().map(|(_, e)| e).collect()
         };
         for entry in &entries {
@@ -533,6 +533,9 @@ impl TorrentService {
 
     /// Adds and starts a torrent or magnet download/seeding session.
     pub async fn add_torrent(&self, mut req: AddTorrentRequest) -> MhsResult<TorrentHandle> {
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
         // Fail-closed VPN kill-switch validation before creating files or sockets.
         let binding = self.inner().policy.nic_manager().resolve_active_binding()?;
 
@@ -637,16 +640,20 @@ impl TorrentService {
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if self.inner().shutdown_token.is_cancelled() {
+                drop(listener_opt);
+                return Err(MhsError::Cancelled);
+            }
             if map.contains_key(&meta.info_hash_hex) {
+                drop(listener_opt);
                 return Err(MhsError::Io(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("torrent {} is already registered", meta.info_hash_hex),
                 )));
             }
             map.insert(meta.info_hash_hex.clone(), entry.clone());
+            self.spawn_session_task(entry.clone(), listener_opt);
         }
-
-        self.spawn_session_task(entry.clone(), listener_opt);
 
         Ok(TorrentHandle {
             info_hash_hex: meta.info_hash_hex,
@@ -655,11 +662,36 @@ impl TorrentService {
         })
     }
 
+    fn ensure_entry_active(&self, key: &str, entry: &Arc<SessionEntry>) -> MhsResult<()> {
+        let map = self
+            .inner()
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+        if !map.get(key).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            return Err(MhsError::NotFound(format!(
+                "torrent session not found: {key}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Pauses an active torrent session, flushing state to `.mhs.btstate` and closing handles.
     pub async fn pause(&self, info_hash_hex: &str) -> MhsResult<()> {
-        let entry = self.get_entry(info_hash_hex)?;
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+        let key = info_hash_hex.trim().to_ascii_lowercase();
+        let entry = self.get_entry(&key)?;
         let _op_guard = entry.op_lock.lock().await;
+        self.ensure_entry_active(&key, &entry)?;
         self.stop_entry_task(&entry).await;
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
         {
             let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
             if snap.status != TorrentSessionStatus::Completed {
@@ -673,8 +705,10 @@ impl TorrentService {
         Ok(())
     }
 
-    async fn resume_locked(&self, entry: &Arc<SessionEntry>) -> MhsResult<()> {
+    async fn resume_locked(&self, key: &str, entry: &Arc<SessionEntry>) -> MhsResult<()> {
+        self.ensure_entry_active(key, entry)?;
         self.stop_entry_task(entry).await;
+        self.ensure_entry_active(key, entry)?;
 
         let cfg = self
             .inner()
@@ -709,26 +743,52 @@ impl TorrentService {
             (None, 0u16)
         };
         {
-            let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            snap.listen_port = listen_port;
-            snap.error_message = None;
-            snap.status = TorrentSessionStatus::Queued;
+            let map = self
+                .inner()
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.inner().shutdown_token.is_cancelled() {
+                drop(listener_opt);
+                return Err(MhsError::Cancelled);
+            }
+            if !map.get(key).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+                drop(listener_opt);
+                return Err(MhsError::NotFound(format!(
+                    "torrent session not found: {key}"
+                )));
+            }
+            {
+                let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                snap.listen_port = listen_port;
+                snap.error_message = None;
+                snap.status = TorrentSessionStatus::Queued;
+            }
+            self.spawn_session_task(entry.clone(), listener_opt);
         }
-        self.spawn_session_task(entry.clone(), listener_opt);
         Ok(())
     }
 
     /// Resumes a paused or stopped torrent session (skipping already-verified pieces via `.mhs.btstate`).
     pub async fn resume(&self, info_hash_hex: &str) -> MhsResult<()> {
-        let entry = self.get_entry(info_hash_hex)?;
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+        let key = info_hash_hex.trim().to_ascii_lowercase();
+        let entry = self.get_entry(&key)?;
         let _op_guard = entry.op_lock.lock().await;
-        self.resume_locked(&entry).await
+        self.resume_locked(&key, &entry).await
     }
 
     /// Forces a full SHA-1 piece recheck against disk files and updates `.mhs.btstate` and telemetry.
     pub async fn force_recheck(&self, info_hash_hex: &str) -> MhsResult<()> {
-        let entry = self.get_entry(info_hash_hex)?;
+        if self.inner().shutdown_token.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+        let key = info_hash_hex.trim().to_ascii_lowercase();
+        let entry = self.get_entry(&key)?;
         let _op_guard = entry.op_lock.lock().await;
+        self.ensure_entry_active(&key, &entry)?;
         let was_active = {
             let status = entry
                 .snapshot
@@ -745,6 +805,7 @@ impl TorrentService {
             )
         };
         self.stop_entry_task(&entry).await;
+        self.ensure_entry_active(&key, &entry)?;
 
         let meta = entry
             .metadata
@@ -791,6 +852,8 @@ impl TorrentService {
             .await
             .map_err(|e| MhsError::Internal(format!("recheck task panicked: {e}")))?;
 
+            self.ensure_entry_active(&key, &entry)?;
+
             if let Ok(state_path) =
                 TorrentBtState::state_file_path(&root_save_dir, &meta.info_hash_hex)
             {
@@ -824,7 +887,7 @@ impl TorrentService {
         }
 
         if was_active {
-            self.resume_locked(&entry).await?;
+            self.resume_locked(&key, &entry).await?;
         }
         Ok(())
     }
@@ -849,6 +912,16 @@ impl TorrentService {
             map.remove(&key);
         }
         self.stop_entry_task(&entry).await;
+        {
+            let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+            snap.status = TorrentSessionStatus::Stopped;
+            snap.is_seeding = false;
+            snap.active_peers = 0;
+            snap.download_speed_bps = 0.0;
+            snap.upload_speed_bps = 0.0;
+            snap.listen_port = 0;
+        }
+        entry.completion_notify.notify_waiters();
 
         if delete_data {
             let meta = entry

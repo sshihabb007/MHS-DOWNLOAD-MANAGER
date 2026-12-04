@@ -2570,3 +2570,269 @@ async fn t20_round1_drop_teardown_and_safe_remove_with_reparse_guard() {
     );
     let _ = mhs_win32::safe_delete_dir_no_follow(&root_folder);
 }
+
+// ---------------------------------------------------------------------------
+// Round 2 Security & Concurrency Regression Test
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t21_round2_op_lock_concurrency_and_post_shutdown_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = deterministic_bytes(256 * 1024, 0xA5); // 16 pieces * 16 KiB
+    let tor = build_torrent_bytes_from_parts(
+        "resurrect.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let meta = inspect_torrent_bytes(&tor, "resurrect").unwrap();
+
+    // 1. Stress concurrent `remove(true)` vs `resume` / `force_recheck` / `pause` over 12 rounds.
+    //    After every round: zero orphan session, status == Stopped, listen_port == 0, and NO resurrected files!
+    for round in 0..12 {
+        let save_dir = tmp.path().join(format!("race_{round}"));
+        std::fs::create_dir_all(&save_dir).unwrap();
+        std::fs::write(save_dir.join("resurrect.bin"), &payload).unwrap();
+
+        let svc = make_loopback_service(AppConfig {
+            torrent_enable_dht: false,
+            torrent_enable_lsd: false,
+            ..Default::default()
+        });
+        let h = svc
+            .add_torrent(AddTorrentRequest {
+                metadata: Some(meta.clone()),
+                save_directory: save_dir.clone(),
+                keep_seeding: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ih = h.info_hash_hex.clone();
+        let port = h.listen_port();
+        assert!(port > 0);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let t_rem = {
+            let s = svc.clone();
+            let id = ih.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.remove(&id, true).await
+            })
+        };
+        let t_res = {
+            let s = svc.clone();
+            let id = ih.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.resume(&id).await
+            })
+        };
+        let t_chk = {
+            let s = svc.clone();
+            let id = ih.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.force_recheck(&id).await
+            })
+        };
+        let t_pau = {
+            let s = svc.clone();
+            let id = ih.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.pause(&id).await
+            })
+        };
+
+        let (r_rem, r_res, r_chk, r_pau) = tokio::join!(t_rem, t_res, t_chk, t_pau);
+        r_rem.unwrap().expect("remove must succeed");
+        for other in [r_res.unwrap(), r_chk.unwrap(), r_pau.unwrap()] {
+            assert!(
+                other.is_ok() || matches!(other, Err(MhsError::NotFound(_))),
+                "unexpected error from concurrent op: {other:?}"
+            );
+        }
+
+        // Allow any runtime yield to settle, then assert zero resurrections!
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            svc.live_telemetry(&ih).is_none(),
+            "removed session must not remain in service map (round {round})"
+        );
+        let snap = h.telemetry();
+        assert_eq!(snap.status, TorrentSessionStatus::Stopped);
+        assert_eq!(snap.listen_port, 0);
+        assert!(
+            !save_dir.join("resurrect.bin").exists(),
+            "resurrect.bin must stay deleted (round {round})"
+        );
+        let has_btstate = std::fs::read_dir(&save_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".mhs.btstate"));
+        assert!(
+            !has_btstate,
+            "no .mhs.btstate may be recreated after remove (round {round})"
+        );
+    }
+
+    // 2. Post-`shutdown()` calls (`add_torrent`, `resume`, `pause`, `force_recheck`) fail closed with Cancelled.
+    let sd_dir = tmp.path().join("sd_active");
+    std::fs::create_dir_all(&sd_dir).unwrap();
+    std::fs::write(sd_dir.join("resurrect.bin"), &payload).unwrap();
+
+    let svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let h_sd = svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta.clone()),
+            save_directory: sd_dir,
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let old_port = h_sd.listen_port();
+    assert!(old_port > 0);
+
+    svc.shutdown().await;
+    assert!(svc.live_telemetry(&h_sd.info_hash_hex).is_none());
+    assert_eq!(h_sd.telemetry().status, TorrentSessionStatus::Stopped);
+    assert_eq!(h_sd.listen_port(), 0);
+    assert!(TcpStream::connect(("127.0.0.1", old_port)).await.is_err());
+
+    let post_add_dir = tmp.path().join("post_shutdown_add");
+    assert!(matches!(
+        svc.add_torrent(AddTorrentRequest {
+            metadata: Some(meta.clone()),
+            save_directory: post_add_dir.clone(),
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await,
+        Err(MhsError::Cancelled)
+    ));
+    assert!(!post_add_dir.exists());
+    assert!(matches!(
+        svc.resume(&h_sd.info_hash_hex).await,
+        Err(MhsError::Cancelled)
+    ));
+    assert!(matches!(
+        svc.pause(&h_sd.info_hash_hex).await,
+        Err(MhsError::Cancelled)
+    ));
+    assert!(matches!(
+        svc.force_recheck(&h_sd.info_hash_hex).await,
+        Err(MhsError::Cancelled)
+    ));
+
+    // 3. Concurrent `shutdown()` racing with `add_torrent`, `resume`, and `force_recheck` leaves zero orphans.
+    for round in 0..8 {
+        let dir_a = tmp.path().join(format!("sd_race_a_{round}"));
+        let dir_b = tmp.path().join(format!("sd_race_b_{round}"));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::write(dir_a.join("resurrect.bin"), &payload).unwrap();
+
+        let svc_r = make_loopback_service(AppConfig {
+            torrent_enable_dht: false,
+            torrent_enable_lsd: false,
+            ..Default::default()
+        });
+        let h_a = svc_r
+            .add_torrent(AddTorrentRequest {
+                metadata: Some(meta.clone()),
+                save_directory: dir_a,
+                keep_seeding: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let port_a = h_a.listen_port();
+
+        let tor_b_bytes = build_torrent_bytes_from_parts(
+            "resurrect_b.bin",
+            vec![(&[][..], payload.len() as u64)],
+            16 * 1024,
+            &sha1_pieces(&payload, 16 * 1024),
+            false,
+            &[],
+            &[],
+        );
+        let meta_b = inspect_torrent_bytes(&tor_b_bytes, "resurrect_b").unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let j_sd = {
+            let s = svc_r.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.shutdown().await;
+            })
+        };
+        let j_add = {
+            let s = svc_r.clone();
+            let m = meta_b.clone();
+            let db = dir_b.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.add_torrent(AddTorrentRequest {
+                    metadata: Some(m),
+                    save_directory: db,
+                    keep_seeding: true,
+                    ..Default::default()
+                })
+                .await
+            })
+        };
+        let j_res = {
+            let s = svc_r.clone();
+            let id = h_a.info_hash_hex.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.resume(&id).await
+            })
+        };
+        let j_chk = {
+            let s = svc_r.clone();
+            let id = h_a.info_hash_hex.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                s.force_recheck(&id).await
+            })
+        };
+
+        let (_, res_add, res_res, res_chk) = tokio::join!(j_sd, j_add, j_res, j_chk);
+        match res_add.unwrap() {
+            Ok(hb) => {
+                assert_eq!(hb.telemetry().status, TorrentSessionStatus::Stopped);
+                assert_eq!(hb.listen_port(), 0);
+            }
+            Err(e) => assert!(
+                matches!(e, MhsError::Cancelled),
+                "unexpected add error: {e:?}"
+            ),
+        }
+        let _ = res_res.unwrap();
+        let _ = res_chk.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(svc_r.live_telemetry(&h_a.info_hash_hex).is_none());
+        assert!(svc_r.live_telemetry(&meta_b.info_hash_hex).is_none());
+        assert!(TcpStream::connect(("127.0.0.1", port_a)).await.is_err());
+    }
+}
