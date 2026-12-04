@@ -1,0 +1,44 @@
+{
+    "seedUser":  "TestUser",
+    "seedMachine":  "WIN11-TESTHOST1",
+    "seedLocalAppData":  "C:\\Users\\TestUser\\AppData\\Local",
+    "vaultEntropy":  "MHS.DownloadManager.ShihabSecretsVault.v2",
+    "vaultKeyBase64":  "DRQbIikwNz5FTFNaYWhvdn2Ei5KZoKeutbzDytHY3+Y=",
+    "vectors":  [
+                    {
+                        "name":  "ascii",
+                        "plain":  "my-secret-token-12345",
+                        "aes3":  "aes3:ePUPYrUq5CZUAJhLp7rg0BnUaJ1d06f1J+BkqMZQw8QFEBsmMTxHUl1oc36JlJ+qsj3XlCO9YddbMWVHtKIec2S6Fk2Nb20hjuok6Xr99Yk=",
+                        "aes2":  "aes2:biuBV5sgVl2/05skQ3zZtRafCSdbWAAxR5ILmtv0RlsFEBsmMTxHUl1oc36JlJ+qLKHbPGnDdAQVWIEPkuNum5yqW7QfQHKJwOITmYe62Ac=",
+                        "dpapi1":  "dpapi:qvh+2piMM7gTZrBshiz5952O/mJWd6edjEGM6+OkJ7M="
+                    },
+                    {
+                        "name":  "one_byte",
+                        "plain":  "A",
+                        "aes3":  "aes3:Esst9yAqUFjJfU9Rc2p3D5S/c1JW603v7fmcvYC/BfoFEBsmMTxHUl1oc36JlJ+qtT88nxLaAu29p6vNjI9vVQ==",
+                        "aes2":  "aes2:mCkyT3Jo57MdMBsozqNYyuMg/XKbJ0tfWU9EfbmHZR8FEBsmMTxHUl1oc36JlJ+qN3yZFyhYUZeguamcTfQ1Rw==",
+                        "dpapi1":  "dpapi:vJUhJrKcS7qvMmqYXSta4g=="
+                    },
+                    {
+                        "name":  "block_16",
+                        "plain":  "0123456789abcdef",
+                        "aes3":  "aes3:e+/l9CaOxHG+s/4wnuH8qOFAnZ1GmcniIGCIPz5IRNwFEBsmMTxHUl1oc36JlJ+qMKGGOtILU3CuTu/bYqXuq0paebWbfANPmbkFp7wn4F0=",
+                        "aes2":  "aes2:CgGn7ailgIqgUipAo4OO71A+Zn04U5DOECpH7vxVui8FEBsmMTxHUl1oc36JlJ+qWHLELTHuYwbg23AlXRpwTg/090E3mFX1hwUWzkiXSgg=",
+                        "dpapi1":  "dpapi:colRUku83Y0vIPsruOOU0hUjRlfkA5bRKrpM2t7xPGc="
+                    },
+                    {
+                        "name":  "unicode_bn",
+                        "plain":  "Shihab-বাংলা-Pass!",
+                        "aes3":  "aes3:Mqoh5UpKhW8N3qnBBar17zGReqk6DUxKkX+oABdGj1kFEBsmMTxHUl1oc36JlJ+q7eI1TM63uiujWAav3uTDiX4ePgphDve87HMDmE6DWWo=",
+                        "aes2":  "aes2:OTMBzNZIkszGmmV6tOJ5Em0IZnqHQIiYb9qPKDjIF0sFEBsmMTxHUl1oc36JlJ+qVqacs2/7gxi7UcWXynqwXBfK//+njKJxrBBwgu0gVlk=",
+                        "dpapi1":  "dpapi:DtNsTKUkzNkZDJeLUUaLVoFJfkrw2uIN/WF5uxemfrQ="
+                    },
+                    {
+                        "name":  "prefix_trick",
+                        "plain":  "dpapi2:raw_user_password",
+                        "aes3":  "aes3:Vm+9wDfqIQpK+NedVKPdGoRmqa3QlgsAw0Dpd0vdFkAFEBsmMTxHUl1oc36JlJ+qZwFWGvKL6Lc3hwgr1ZP6+4zw+9aPvNMCjj5MjgRbfJg=",
+                        "aes2":  "aes2:a6YSnVuE7rDfTQJK8jxOyZVOvUZ6Y/Zb9uPHa4Nlt6sFEBsmMTxHUl1oc36JlJ+qUuEpCInfms506Sy5WTe5SJuaNqdgmM6gd8oJj/FXO2E=",
+                        "dpapi1":  "dpapi:wrQLySkhbM2yNtnrG7/3OnPLt6SvJ2dpNx9B8Gk3l5Q="
+                    }
+                ]
+}

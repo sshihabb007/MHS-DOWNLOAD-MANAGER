@@ -1,0 +1,18 @@
+[
+    {
+        "input":  "C:\\Program Files (x86)\\MHS Download Manager\\extension",
+        "extId":  "ocdoljgldlhgnpabnbpbahhojeolaenp"
+    },
+    {
+        "input":  "C:\\Program Files\\MHS Download Manager\\extension",
+        "extId":  "akmkinolelidikdddkneifhjidkajopl"
+    },
+    {
+        "input":  "c:\\users\\alice\\mdm\\extension\\",
+        "extId":  "dcjkehgmjadjnlganbdlbiblnimeinle"
+    },
+    {
+        "input":  "D:\\xampp\\htdocs\\REA\\ShihabMehediIDM\\extension",
+        "extId":  "ehmlngnkfpfkgimidalpfdpkcehkafnp"
+    }
+]

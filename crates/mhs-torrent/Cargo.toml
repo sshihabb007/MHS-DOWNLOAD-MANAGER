@@ -1,0 +1,21 @@
+[package]
+name = "mhs-torrent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mhs-core.workspace = true
+mhs-win32.workspace = true
+mhs-net.workspace = true
+tokio.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+url.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

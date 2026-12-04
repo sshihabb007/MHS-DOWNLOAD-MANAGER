@@ -1,0 +1,15 @@
+﻿<
+https://cdn.example.com/archive.zip
+referer: https://example.com/downloads
+cookie: session=abc123
+User-Agent: MHS-Test/1.2.4
+>
+<
+magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test
+>
+<
+file:///C:/Windows/System32/calc.exe
+>
+<
+javascript:alert(1)
+>

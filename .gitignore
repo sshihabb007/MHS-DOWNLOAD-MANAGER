@@ -18,3 +18,7 @@ DwnlData/
 .idea/
 Thumbs.db
 .DS_Store
+
+target/
+.superpowers/
+!tests/fixtures/**/*.part

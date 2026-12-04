@@ -1,0 +1,26 @@
+[package]
+name = "mhs-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["torrent"]
+torrent = ["dep:mhs-torrent"]
+
+[dependencies]
+mhs-core.workspace = true
+mhs-win32.workspace = true
+mhs-storage.workspace = true
+mhs-net.workspace = true
+mhs-engine.workspace = true
+mhs-torrent = { workspace = true, optional = true }
+mhs-media.workspace = true
+tokio.workspace = true
+arc-swap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

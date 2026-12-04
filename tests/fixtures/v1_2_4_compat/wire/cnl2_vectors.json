@@ -1,0 +1,7 @@
+{
+    "jk":  "function f(){ return \u00270123456789abcdef0123456789abcdef\u0027; }",
+    "keyHex":  "0123456789abcdef0123456789abcdef",
+    "expectedPlain":  "https://cdn.example.com/file1.zip\r\nhttps://cdn.example.com/file2.zip",
+    "cryptedZeroPad":  "r7C72Gi zTXT1288A8G8N4Trwy40DNs2nh/yUWiUqNAAxDtaDbwej2KNwB41MyFNggiJKt0v1OAEyMxH3sm7b0sq4nced99S248aBizmCT4",
+    "cryptedPkcs7":  "r7C72Gi+zTXT1288A8G8N4Trwy40DNs2nh/yUWiUqNAAxDtaDbwej2KNwB41MyFNggiJKt0v1OAEyMxH3sm7bwQhM6ibZzGQdztLaxC7zoY="
+}

@@ -1,0 +1,20 @@
+[package]
+name = "mhs-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["full"]
+minimal-installer = []
+installer-full = ["minimal-installer", "dep:windows"]
+full = ["installer-full"]
+
+[dependencies]
+thiserror.workspace = true
+zeroize.workspace = true
+windows-sys.workspace = true
+windows = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "mhs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+crc32fast.workspace = true
+url.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+bitflags.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

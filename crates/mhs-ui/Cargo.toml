@@ -1,0 +1,17 @@
+[package]
+name = "mhs-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mhs-core.workspace = true
+mhs-win32.workspace = true
+mhs-storage.workspace = true
+mhs-app.workspace = true
+taffy.workspace = true
+windows.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true

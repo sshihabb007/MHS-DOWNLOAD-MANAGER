@@ -1,0 +1,19 @@
+[package]
+name = "mhs-muxer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mhs-core.workspace = true
+mhs-win32.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+zip.workspace = true
+tar.workspace = true
+trash.workspace = true
+zeroize.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
