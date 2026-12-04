@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -228,6 +228,25 @@ struct ActiveTransferEntry {
     join_handle: Option<JoinHandle<()>>,
 }
 
+struct TransferRegistry {
+    active: HashMap<String, ActiveTransferEntry>,
+    latest_run_ids: HashMap<String, u64>,
+}
+
+impl TransferRegistry {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+            latest_run_ids: HashMap::new(),
+        }
+    }
+
+    fn is_superseded_or_removed(&self, item_id: &str, run_id: u64) -> bool {
+        self.active.get(item_id).is_some_and(|e| e.run_id != run_id)
+            || self.latest_run_ids.get(item_id) != Some(&run_id)
+    }
+}
+
 struct CachedFreeSpace {
     free_bytes: i64,
     updated_at: Instant,
@@ -334,7 +353,7 @@ pub struct AppKernel {
     scheduler: Arc<Mutex<QueueScheduler>>,
     post_processor: Arc<DownloadPostProcessor>,
     theme_registry: ThemeRegistry,
-    active_tokens: Arc<Mutex<HashMap<String, ActiveTransferEntry>>>,
+    active_tokens: Arc<Mutex<TransferRegistry>>,
     next_run_id: AtomicU64,
     snapshot_bus: Arc<SnapshotBus>,
     free_disk_cache: FreeDiskCache,
@@ -409,7 +428,7 @@ impl AppKernel {
             scheduler: Arc::new(Mutex::new(scheduler)),
             post_processor,
             theme_registry,
-            active_tokens: Arc::new(Mutex::new(HashMap::new())),
+            active_tokens: Arc::new(Mutex::new(TransferRegistry::new())),
             next_run_id: AtomicU64::new(1),
             snapshot_bus: Arc::new(SnapshotBus::new(UiSnapshot::default())),
             free_disk_cache,
@@ -449,21 +468,20 @@ impl AppKernel {
     /// Publishes a coalesced (max 60 Hz) [`UiSnapshot`] update if the 16.667 ms gate allows or schedules trailing edge.
     pub fn publish_snapshot_coalesced(&self) {
         let Some(this) = self.upgrade_self() else {
-            let snap = self.build_snapshot();
-            self.snapshot_bus.publish_immediate(snap);
+            self.snapshot_bus
+                .publish_immediate_with(|| self.build_snapshot());
             return;
         };
         let rt_owned = self.effective_runtime_handle();
-        let rebuild: Arc<dyn Fn() -> UiSnapshot + Send + Sync> =
-            Arc::new(move || this.build_snapshot());
         self.snapshot_bus
-            .publish_coalesced(rebuild, rt_owned.as_ref());
+            .publish_coalesced(move || this.build_snapshot(), rt_owned.as_ref());
     }
 
-    /// Publishes an immediate [`UiSnapshot`] update bypassing the 60 Hz progress throttle.
+    /// Publishes an immediate [`UiSnapshot`] update bypassing the 60 Hz progress throttle,
+    /// serialized with snapshot construction so stale snapshots cannot overwrite newer epochs.
     pub fn publish_snapshot_immediate(&self) -> u64 {
-        let snap = self.build_snapshot();
-        self.snapshot_bus.publish_immediate(snap)
+        self.snapshot_bus
+            .publish_immediate_with(|| self.build_snapshot())
     }
 
     pub fn store(&self) -> &Arc<StateStore> {
@@ -811,6 +829,7 @@ impl AppKernel {
             list.insert(0, item.clone());
         }
 
+        self.snapshot_bus.advance_state_epoch();
         self.schedule_downloads_save();
         self.publish_snapshot_immediate();
 
@@ -946,7 +965,7 @@ impl AppKernel {
                 default_free
             };
 
-            let live = active.get(&it.id);
+            let live = active.active.get(&it.id);
             out.push(StatusItemView {
                 id: it.id.clone(),
                 file_name: it.file_name.clone(),
@@ -1126,10 +1145,10 @@ impl AppKernel {
 
     /// Toggles browser integration (`browser_integration_enabled`), persists config, and emits `UiEvent`.
     pub fn toggle_integration(&self) -> MhsResult<bool> {
-        let mut cfg = self.config_snapshot();
-        cfg.browser_integration_enabled = !cfg.browser_integration_enabled;
-        let enabled = cfg.browser_integration_enabled;
-        self.apply_config_change(cfg)?;
+        let enabled = self.modify_config(|cfg| {
+            cfg.browser_integration_enabled = !cfg.browser_integration_enabled;
+            cfg.browser_integration_enabled
+        })?;
         self.snapshot_bus
             .emit_event(UiEvent::IntegrationToggled { enabled });
         Ok(enabled)
@@ -1137,12 +1156,12 @@ impl AppKernel {
 
     /// Updates global speed limit settings, syncs GCRA limiter, persists config, and refreshes snapshot.
     pub fn set_global_speed_limit(&self, enabled: bool, limit_kbps: i32) -> MhsResult<()> {
-        let mut cfg = self.config_snapshot();
-        cfg.global_speed_limiter_enabled = enabled;
-        if limit_kbps > 0 {
-            cfg.global_speed_limit_kb = limit_kbps.min(1_000_000);
-        }
-        self.apply_config_change(cfg)
+        self.modify_config(|cfg| {
+            cfg.global_speed_limiter_enabled = enabled;
+            if limit_kbps > 0 {
+                cfg.global_speed_limit_kb = limit_kbps.min(1_000_000);
+            }
+        })
     }
 
     /// Applies an updated [`AppConfig`], seals secrets, updates network policy & GCRA limiter, and saves atomically.
@@ -1165,6 +1184,7 @@ impl AppKernel {
             self.start_item_by_id(id);
         }
 
+        self.snapshot_bus.advance_state_epoch();
         self.schedule_downloads_save();
         self.publish_snapshot_immediate();
         Ok(items_to_start)
@@ -1208,7 +1228,14 @@ impl AppKernel {
         };
 
         if tick_res.config_mutated {
-            let _ = self.apply_config_change(cfg);
+            let queues = cfg.queues;
+            let quota_history = cfg.quota_history;
+            let _ = self.modify_config(|live_cfg| {
+                live_cfg.queues = queues;
+                if quota_history.len() >= live_cfg.quota_history.len() {
+                    live_cfg.quota_history = quota_history;
+                }
+            });
         }
         if !tick_res.items_to_pause.is_empty() {
             self.pause_resolved_ids(&tick_res.items_to_pause, false);
@@ -1220,21 +1247,27 @@ impl AppKernel {
             self.snapshot_bus
                 .emit_event(UiEvent::QueueCompleted(completion));
         }
+        self.snapshot_bus.advance_state_epoch();
         self.publish_snapshot_immediate();
     }
 
     /// Clears all persisted sign-ins, credentials, paired devices, and download secrets, rotating `bridge.token`.
     pub fn forget_all_sign_ins(&self) -> MhsResult<()> {
-        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cfg = self.config_snapshot();
-        let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
-        SecretsVault::forget_all_sign_ins(&self.store, &mut cfg, &mut items)?;
-        drop(items);
+        {
+            let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = self.config_snapshot();
+            let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+            SecretsVault::forget_all_sign_ins(&self.store, &mut cfg, &mut items)?;
+            drop(items);
 
-        self.policy.update_config(cfg.clone());
-        self.http_engine
-            .set_global_speed_limit_kb(cfg.global_speed_limiter_enabled, cfg.global_speed_limit_kb);
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+            self.policy.update_config(cfg.clone());
+            self.http_engine.set_global_speed_limit_kb(
+                cfg.global_speed_limiter_enabled,
+                cfg.global_speed_limit_kb,
+            );
+            self.snapshot_bus.advance_state_epoch();
+        }
         self.publish_snapshot_immediate();
         Ok(())
     }
@@ -1246,6 +1279,7 @@ impl AppKernel {
             .active_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .active
             .len();
         let upd = self
             .update_status
@@ -1327,6 +1361,7 @@ impl AppKernel {
             .update_status
             .write()
             .unwrap_or_else(|e| e.into_inner()) = status;
+        self.snapshot_bus.advance_state_epoch();
         self.publish_snapshot_immediate();
     }
 
@@ -1337,32 +1372,38 @@ impl AppKernel {
 
         let cancelled_ids = {
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids = Vec::with_capacity(active.len());
-            for (id, entry) in active.drain() {
+            let mut ids = Vec::with_capacity(active.active.len());
+            for (id, entry) in active.active.drain() {
                 entry.cancel.cancel();
                 ids.push(id);
             }
+            active.latest_run_ids.clear();
             ids
         };
 
         if !cancelled_ids.is_empty() {
             let cfg = self.config_snapshot();
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-            for id in &cancelled_ids {
-                sched.mark_item_finished(id, &cfg);
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                for id in &cancelled_ids {
+                    sched.mark_item_finished(id, &cfg);
+                }
             }
-            let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
-            let id_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
-            for it in items.iter_mut() {
-                if id_set.contains(it.id.as_str()) && it.status() != DownloadStatus::Completed {
-                    let label = format!("Paused ({:.1}%)", it.percent());
-                    it.set_status(DownloadStatus::Paused, &label);
+            {
+                let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                let id_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
+                for it in items.iter_mut() {
+                    if id_set.contains(it.id.as_str()) && it.status() != DownloadStatus::Completed {
+                        let label = format!("Paused ({:.1}%)", it.percent());
+                        it.set_status(DownloadStatus::Paused, &label);
+                    }
                 }
             }
         }
 
         self.flush_downloads_now()?;
         self.flush_config_now()?;
+        self.snapshot_bus.advance_state_epoch();
         self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
         self.publish_snapshot_immediate();
         Ok(())
@@ -1375,15 +1416,16 @@ impl AppKernel {
 
         let (cancelled_ids, handles) = {
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ids = Vec::with_capacity(active.len());
-            let mut handles = Vec::with_capacity(active.len());
-            for (id, mut entry) in active.drain() {
+            let mut ids = Vec::with_capacity(active.active.len());
+            let mut handles = Vec::with_capacity(active.active.len());
+            for (id, mut entry) in active.active.drain() {
                 entry.cancel.cancel();
                 ids.push(id);
                 if let Some(h) = entry.join_handle.take() {
                     handles.push(h);
                 }
             }
+            active.latest_run_ids.clear();
             (ids, handles)
         };
 
@@ -1398,22 +1440,27 @@ impl AppKernel {
 
         if !cancelled_ids.is_empty() {
             let cfg = self.config_snapshot();
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-            for id in &cancelled_ids {
-                sched.mark_item_finished(id, &cfg);
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                for id in &cancelled_ids {
+                    sched.mark_item_finished(id, &cfg);
+                }
             }
-            let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
-            let id_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
-            for it in items.iter_mut() {
-                if id_set.contains(it.id.as_str()) && it.status() != DownloadStatus::Completed {
-                    let label = format!("Paused ({:.1}%)", it.percent());
-                    it.set_status(DownloadStatus::Paused, &label);
+            {
+                let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                let id_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
+                for it in items.iter_mut() {
+                    if id_set.contains(it.id.as_str()) && it.status() != DownloadStatus::Completed {
+                        let label = format!("Paused ({:.1}%)", it.percent());
+                        it.set_status(DownloadStatus::Paused, &label);
+                    }
                 }
             }
         }
 
         self.flush_downloads_now()?;
         self.flush_config_now()?;
+        self.snapshot_bus.advance_state_epoch();
         self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
         self.publish_snapshot_immediate();
         Ok(())
@@ -1434,24 +1481,39 @@ impl AppKernel {
         self.store.save_config(&cfg)
     }
 
-    fn apply_config_change(&self, mut new_cfg: AppConfig) -> MhsResult<()> {
-        self.vault.seal_config_in_place(&mut new_cfg)?;
-        {
-            let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn apply_config_change(&self, new_cfg: AppConfig) -> MhsResult<()> {
+        self.modify_config(|cfg| {
+            *cfg = new_cfg;
+        })
+    }
+
+    /// Serializes the full `AppConfig` read-modify-write cycle (read -> mutate -> seal -> disk save ->
+    /// in-memory swap -> subsystem sync) under `persist_lock` in strict global lock order.
+    fn modify_config<F, R>(&self, mutate: F) -> MhsResult<R>
+    where
+        F: FnOnce(&mut AppConfig) -> R,
+    {
+        let result = {
+            let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut new_cfg = self.config_snapshot();
+            let result = mutate(&mut new_cfg);
+            self.vault.seal_config_in_place(&mut new_cfg)?;
             self.store.save_config(&new_cfg)?;
-        }
-        self.policy.update_config(new_cfg.clone());
-        self.http_engine.set_global_speed_limit_kb(
-            new_cfg.global_speed_limiter_enabled,
-            new_cfg.global_speed_limit_kb,
-        );
-        {
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-            sched.sync_power_guard(&new_cfg);
-        }
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg;
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = new_cfg.clone();
+            self.policy.update_config(new_cfg.clone());
+            self.http_engine.set_global_speed_limit_kb(
+                new_cfg.global_speed_limiter_enabled,
+                new_cfg.global_speed_limit_kb,
+            );
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                sched.sync_power_guard(&new_cfg);
+            }
+            self.snapshot_bus.advance_state_epoch();
+            result
+        };
         self.publish_snapshot_immediate();
-        Ok(())
+        Ok(result)
     }
 
     fn schedule_downloads_save(&self) {
@@ -1565,6 +1627,7 @@ impl AppKernel {
                     it.set_status(DownloadStatus::Paused, "Paused (Quota limit reached)");
                 }
             }
+            self.snapshot_bus.advance_state_epoch();
             self.schedule_downloads_save();
             self.publish_snapshot_immediate();
             return;
@@ -1580,14 +1643,15 @@ impl AppKernel {
             }
 
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            if active.contains_key(id) {
+            if active.active.contains_key(id) {
                 return;
             }
 
             let run_id = self.next_run_id.fetch_add(1, Ordering::AcqRel);
             let cancel = CancellationToken::new();
             let initial_bytes = it.downloaded_bytes.max(0) as u64;
-            active.insert(
+            active.latest_run_ids.insert(id.to_string(), run_id);
+            active.active.insert(
                 id.to_string(),
                 ActiveTransferEntry {
                     run_id,
@@ -1615,6 +1679,7 @@ impl AppKernel {
             return;
         };
 
+        self.snapshot_bus.advance_state_epoch();
         self.publish_snapshot_immediate();
 
         if let (Some(rt), Some(kernel)) = (self.effective_runtime_handle(), self.upgrade_self()) {
@@ -1623,7 +1688,7 @@ impl AppKernel {
                 kernel.run_transfer_task(work_item, run_id, cancel).await;
             });
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = active.get_mut(&id_owned)
+            if let Some(entry) = active.active.get_mut(&id_owned)
                 && entry.run_id == run_id
             {
                 entry.join_handle = Some(handle);
@@ -1658,22 +1723,24 @@ impl AppKernel {
             .execute_transfer_pipeline(&mut work_item, &mut work_cfg, run_id, &cancel)
             .await;
 
-        let was_current = {
+        let (was_current, superseded_or_removed) = {
             let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            match active.get(&item_id) {
+            let current = match active.active.get(&item_id) {
                 Some(entry) if entry.run_id == run_id => {
-                    active.remove(&item_id);
+                    active.active.remove(&item_id);
                     true
                 }
                 _ => false,
-            }
+            };
+            let stale = active.is_superseded_or_removed(&item_id, run_id);
+            (current, stale)
         };
 
         let cfg_latest = self.config_snapshot();
 
         match transfer_res {
             Ok(_final_path) => {
-                if !was_current {
+                if !was_current || superseded_or_removed {
                     return;
                 }
                 {
@@ -1692,14 +1759,18 @@ impl AppKernel {
                     }
                 };
 
-                if work_cfg.saved_archive_passwords != cfg_latest.saved_archive_passwords {
-                    let mut updated = cfg_latest;
-                    updated.saved_archive_passwords = work_cfg.saved_archive_passwords;
-                    let _ = self.apply_config_change(updated);
+                if !work_cfg.saved_archive_passwords.is_empty()
+                    && work_cfg.saved_archive_passwords != cfg_latest.saved_archive_passwords
+                {
+                    let pwds = work_cfg.saved_archive_passwords;
+                    let _ = self.modify_config(|cfg| {
+                        cfg.saved_archive_passwords = pwds;
+                    });
                 }
 
                 self.persist_debouncer.clear_pending();
                 let _ = self.flush_downloads_now();
+                self.snapshot_bus.advance_state_epoch();
                 self.publish_snapshot_immediate();
                 self.snapshot_bus.emit_event(UiEvent::DownloadCompleted {
                     id: item_id,
@@ -1710,27 +1781,46 @@ impl AppKernel {
             Err(err) => {
                 let is_cancelled = matches!(err, MhsError::Cancelled) || cancel.is_cancelled();
                 if is_cancelled {
-                    if was_current {
-                        let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-                        sched.mark_item_finished(&item_id, &cfg_latest);
+                    if superseded_or_removed {
+                        return;
                     }
-                    let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(it) = items.iter_mut().find(|i| i.id == item_id) {
-                        sync_partial_transfer_fields(it, &work_item);
-                        if it.status() != DownloadStatus::Paused
-                            && it.status() != DownloadStatus::Completed
-                        {
-                            let label = format!("Paused ({:.1}%)", it.percent());
-                            it.set_status(DownloadStatus::Paused, &label);
+                    let updated = {
+                        let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+                        let still_latest = {
+                            let active =
+                                self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                            !active.is_superseded_or_removed(&item_id, run_id)
+                        };
+                        if !still_latest {
+                            false
+                        } else if let Some(it) = items.iter_mut().find(|i| i.id == item_id) {
+                            if was_current {
+                                let mut sched =
+                                    self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                                sched.mark_item_finished(&item_id, &cfg_latest);
+                            }
+                            sync_partial_transfer_fields(it, &work_item);
+                            if it.status() != DownloadStatus::Paused
+                                && it.status() != DownloadStatus::Completed
+                            {
+                                let label = format!("Paused ({:.1}%)", it.percent());
+                                it.set_status(DownloadStatus::Paused, &label);
+                            }
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if !updated {
+                        return;
                     }
-                    drop(items);
                     let _ = self.flush_downloads_now();
+                    self.snapshot_bus.advance_state_epoch();
                     self.publish_snapshot_immediate();
                     return;
                 }
 
-                if !was_current {
+                if !was_current || superseded_or_removed {
                     return;
                 }
 
@@ -1738,12 +1828,12 @@ impl AppKernel {
                 let file_name = {
                     let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(it) = items.iter_mut().find(|i| i.id == item_id) {
-                        sync_partial_transfer_fields(it, &work_item);
                         {
                             let mut sched =
                                 self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                             sched.mark_item_failed(it, &cfg_latest, Utc::now());
                         }
+                        sync_partial_transfer_fields(it, &work_item);
                         let label = if work_item.status() == DownloadStatus::Error
                             && !work_item.status_text.is_empty()
                         {
@@ -1760,6 +1850,7 @@ impl AppKernel {
 
                 self.persist_debouncer.clear_pending();
                 let _ = self.flush_downloads_now();
+                self.snapshot_bus.advance_state_epoch();
                 self.publish_snapshot_immediate();
                 self.snapshot_bus.emit_event(UiEvent::DownloadFailed {
                     id: item_id,
@@ -1853,7 +1944,7 @@ impl AppKernel {
                     .active_tokens
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let Some(entry) = active.get_mut(&item_id) else {
+                let Some(entry) = active.active.get_mut(&item_id) else {
                     return;
                 };
                 if entry.run_id != run_id {
@@ -1912,6 +2003,7 @@ impl AppKernel {
                 }
             }
 
+            kernel.snapshot_bus.advance_state_epoch();
             if quota_tripped {
                 cancel.cancel();
                 kernel.publish_snapshot_immediate();
@@ -1926,6 +2018,7 @@ impl AppKernel {
             self.active_tokens
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .active
                 .keys()
                 .filter(|id| id.as_str() != exclude_id)
                 .cloned()
@@ -1950,29 +2043,29 @@ impl AppKernel {
         let cfg = self.config_snapshot();
         let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
 
-        {
-            let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            for id in ids {
-                if let Some(entry) = active.remove(id) {
-                    entry.cancel.cancel();
-                }
-            }
-        }
-
-        {
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-            for id in ids {
-                if mark_explicit {
-                    sched.mark_item_explicitly_paused(id, true, &cfg);
-                } else {
-                    sched.mark_item_finished(id, &cfg);
-                }
-            }
-        }
-
         let mut count = 0usize;
         {
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                for id in ids {
+                    if let Some(entry) = active.active.remove(id) {
+                        entry.cancel.cancel();
+                    }
+                }
+            }
+
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                for id in ids {
+                    if mark_explicit {
+                        sched.mark_item_explicitly_paused(id, true, &cfg);
+                    } else {
+                        sched.mark_item_finished(id, &cfg);
+                    }
+                }
+            }
+
             for it in items.iter_mut() {
                 if id_set.contains(it.id.as_str()) {
                     if it.status() != DownloadStatus::Completed {
@@ -1985,6 +2078,7 @@ impl AppKernel {
         }
 
         if count > 0 {
+            self.snapshot_bus.advance_state_epoch();
             let _ = self.flush_downloads_now();
             self.publish_snapshot_immediate();
         }
@@ -2000,8 +2094,8 @@ impl AppKernel {
         let mut to_start = Vec::new();
 
         {
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             for it in items.iter_mut() {
                 if id_set.contains(it.id.as_str()) && it.status() != DownloadStatus::Completed {
                     sched.mark_item_explicitly_paused(&it.id, false, &cfg);
@@ -2014,6 +2108,7 @@ impl AppKernel {
         for id in &to_start {
             self.start_item_by_id(id);
         }
+        self.snapshot_bus.advance_state_epoch();
         self.publish_snapshot_immediate();
         to_start.len()
     }
@@ -2026,42 +2121,34 @@ impl AppKernel {
         let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
 
         let mut active_handles = Vec::new();
-        {
-            let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-            for id in ids {
-                if let Some(mut entry) = active.remove(id) {
-                    entry.cancel.cancel();
-                    if let Some(h) = entry.join_handle.take() {
-                        active_handles.push(h);
-                    }
-                }
-            }
-        }
-
-        {
-            let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-            for id in ids {
-                sched.mark_item_finished(id, &cfg);
-            }
-        }
-
         let mut files_to_delete = Vec::new();
         let removed_count = {
             let mut items = self.items.write().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                for id in ids {
+                    active.latest_run_ids.remove(id);
+                    if let Some(mut entry) = active.active.remove(id) {
+                        entry.cancel.cancel();
+                        if let Some(h) = entry.join_handle.take() {
+                            active_handles.push(h);
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                for id in ids {
+                    sched.mark_item_finished(id, &cfg);
+                }
+            }
+
             let before = items.len();
             items.retain(|it| {
                 if id_set.contains(it.id.as_str()) {
                     if delete_file {
-                        if !it.save_directory.trim().is_empty() {
-                            let dir = Path::new(it.save_directory.trim());
-                            let safe_name = sanitize_file_name(&it.file_name);
-                            if let Ok(target) = resolve_path_strictly_under_root(dir, &safe_name) {
-                                files_to_delete.push(target);
-                            }
-                        }
-                        if !it.part_file_path.trim().is_empty() {
-                            files_to_delete.push(PathBuf::from(it.part_file_path.trim()));
-                        }
+                        collect_safe_item_delete_targets(it, &mut files_to_delete);
                     }
                     false
                 } else {
@@ -2074,10 +2161,7 @@ impl AppKernel {
         if delete_file && !files_to_delete.is_empty() {
             let mut retry_paths = Vec::new();
             for path in files_to_delete {
-                if !has_reparse_point_in_path(&path)
-                    && path.is_file()
-                    && std::fs::remove_file(&path).is_err()
-                {
+                if is_safe_regular_file_for_delete(&path) && std::fs::remove_file(&path).is_err() {
                     retry_paths.push(path);
                 }
             }
@@ -2093,7 +2177,7 @@ impl AppKernel {
                     })
                     .await;
                     for path in retry_paths {
-                        if !has_reparse_point_in_path(&path) && path.is_file() {
+                        if is_safe_regular_file_for_delete(&path) {
                             let _ = std::fs::remove_file(&path);
                         }
                     }
@@ -2102,6 +2186,7 @@ impl AppKernel {
         }
 
         if removed_count > 0 {
+            self.snapshot_bus.advance_state_epoch();
             let _ = self.flush_downloads_now();
             self.publish_snapshot_immediate();
         }
@@ -2110,88 +2195,114 @@ impl AppKernel {
 
     fn build_snapshot(&self) -> UiSnapshot {
         let cfg = self.config_snapshot();
-        let items = self.items.read().unwrap_or_else(|e| e.into_inner());
-        let active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-        let update_status = self
-            .update_status
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (
+            rows,
+            active_count,
+            queued_count,
+            paused_count,
+            completed_count,
+            error_count,
+            global_speed_bps,
+            active_socket_count,
+            queues,
+            update_status,
+        ) = {
+            let items = self.items.read().unwrap_or_else(|e| e.into_inner());
+            let active = self.active_tokens.lock().unwrap_or_else(|e| e.into_inner());
+            let sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            let update_status = self
+                .update_status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
 
-        let mut rows = Vec::with_capacity(items.len());
-        let mut active_count = 0usize;
-        let mut queued_count = 0usize;
-        let mut paused_count = 0usize;
-        let mut completed_count = 0usize;
-        let mut error_count = 0usize;
-        let mut global_speed_bps = 0.0f64;
-        let mut active_socket_count = 0usize;
+            let mut rows = Vec::with_capacity(items.len());
+            let mut active_count = 0usize;
+            let mut queued_count = 0usize;
+            let mut paused_count = 0usize;
+            let mut completed_count = 0usize;
+            let mut error_count = 0usize;
+            let mut global_speed_bps = 0.0f64;
+            let mut active_socket_count = 0usize;
 
-        for it in items.iter() {
-            let live = active.get(&it.id);
-            let row = self.project_row(it, live);
-            if row.is_active {
-                active_count += 1;
-                global_speed_bps += row.speed_bps;
-                active_socket_count = active_socket_count.saturating_add(row.active_workers);
+            for it in items.iter() {
+                let live = active.active.get(&it.id);
+                let row = self.project_row(it, live);
+                if row.is_active {
+                    active_count += 1;
+                    global_speed_bps += row.speed_bps;
+                    active_socket_count = active_socket_count.saturating_add(row.active_workers);
+                }
+                match row.status {
+                    DownloadStatus::Queued => queued_count += 1,
+                    DownloadStatus::Paused => paused_count += 1,
+                    DownloadStatus::Completed => completed_count += 1,
+                    DownloadStatus::Error => error_count += 1,
+                    _ => {}
+                }
+                rows.push(row);
             }
-            match row.status {
-                DownloadStatus::Queued => queued_count += 1,
-                DownloadStatus::Paused => paused_count += 1,
-                DownloadStatus::Completed => completed_count += 1,
-                DownloadStatus::Error => error_count += 1,
-                _ => {}
-            }
-            rows.push(row);
-        }
 
-        let mut queues = Vec::with_capacity(cfg.queues.len());
-        for q in &cfg.queues {
-            let canonical = resolve_canonical_queue_name(&q.queue_name);
-            let mut q_total = 0usize;
-            let mut q_active = 0usize;
-            let mut q_queued = 0usize;
-            let mut q_paused = 0usize;
-            let mut q_completed = 0usize;
-            let mut q_error = 0usize;
+            let mut queues = Vec::with_capacity(cfg.queues.len());
+            for q in &cfg.queues {
+                let canonical = resolve_canonical_queue_name(&q.queue_name);
+                let mut q_total = 0usize;
+                let mut q_active = 0usize;
+                let mut q_queued = 0usize;
+                let mut q_paused = 0usize;
+                let mut q_completed = 0usize;
+                let mut q_error = 0usize;
 
-            for row in &rows {
-                if !row.queue_name.trim().is_empty()
-                    && resolve_canonical_queue_name(&row.queue_name)
-                        .eq_ignore_ascii_case(&canonical)
-                {
-                    q_total += 1;
-                    if row.is_active {
-                        q_active += 1;
-                    }
-                    match row.status {
-                        DownloadStatus::Queued => q_queued += 1,
-                        DownloadStatus::Paused => q_paused += 1,
-                        DownloadStatus::Completed => q_completed += 1,
-                        DownloadStatus::Error => q_error += 1,
-                        _ => {}
+                for row in &rows {
+                    if !row.queue_name.trim().is_empty()
+                        && resolve_canonical_queue_name(&row.queue_name)
+                            .eq_ignore_ascii_case(&canonical)
+                    {
+                        q_total += 1;
+                        if row.is_active {
+                            q_active += 1;
+                        }
+                        match row.status {
+                            DownloadStatus::Queued => q_queued += 1,
+                            DownloadStatus::Paused => q_paused += 1,
+                            DownloadStatus::Completed => q_completed += 1,
+                            DownloadStatus::Error => q_error += 1,
+                            _ => {}
+                        }
                     }
                 }
+
+                queues.push(QueueSummaryView {
+                    queue_name: q.queue_name.clone(),
+                    is_running: sched.is_queue_running(&q.queue_name),
+                    max_concurrent_files: q.max_concurrent_files,
+                    total_items: q_total,
+                    active_items: q_active,
+                    queued_items: q_queued,
+                    paused_items: q_paused,
+                    completed_items: q_completed,
+                    error_items: q_error,
+                    enable_scheduled_start: q.enable_scheduled_start,
+                    start_time_hhmm: q.start_time_hhmm.clone(),
+                    enable_scheduled_stop: q.enable_scheduled_stop,
+                    stop_time_hhmm: q.stop_time_hhmm.clone(),
+                    enable_periodic_sync: q.enable_periodic_sync,
+                });
             }
 
-            queues.push(QueueSummaryView {
-                queue_name: q.queue_name.clone(),
-                is_running: sched.is_queue_running(&q.queue_name),
-                max_concurrent_files: q.max_concurrent_files,
-                total_items: q_total,
-                active_items: q_active,
-                queued_items: q_queued,
-                paused_items: q_paused,
-                completed_items: q_completed,
-                error_items: q_error,
-                enable_scheduled_start: q.enable_scheduled_start,
-                start_time_hhmm: q.start_time_hhmm.clone(),
-                enable_scheduled_stop: q.enable_scheduled_stop,
-                stop_time_hhmm: q.stop_time_hhmm.clone(),
-                enable_periodic_sync: q.enable_periodic_sync,
-            });
-        }
+            (
+                rows,
+                active_count,
+                queued_count,
+                paused_count,
+                completed_count,
+                error_count,
+                global_speed_bps,
+                active_socket_count,
+                queues,
+                update_status,
+            )
+        };
 
         let default_folder = cfg
             .categories
@@ -2296,9 +2407,10 @@ impl Drop for AppKernel {
         self.shutting_down.store(true, Ordering::Release);
         self.persist_debouncer.clear_pending();
         if let Ok(mut active) = self.active_tokens.lock() {
-            for (_id, entry) in active.drain() {
+            for (_id, entry) in active.active.drain() {
                 entry.cancel.cancel();
             }
+            active.latest_run_ids.clear();
         }
     }
 }
@@ -2561,9 +2673,138 @@ fn ensure_safe_directory_exists(dir: &Path) -> MhsResult<()> {
     Ok(())
 }
 
+fn collect_safe_item_delete_targets(it: &DownloadItem, out: &mut Vec<PathBuf>) {
+    let Some(norm_dir) = normalize_delete_root_dir(&it.save_directory) else {
+        return;
+    };
+
+    let safe_name = sanitize_file_name(&it.file_name);
+    if let Ok(target) = resolve_path_strictly_under_root(&norm_dir, &safe_name)
+        && let Some(norm_target) = normalize_and_verify_under_dir(&norm_dir, &target)
+    {
+        out.push(norm_target);
+    }
+
+    if let Some(safe_part) = resolve_part_file_strictly_under_dir(&norm_dir, &it.part_file_path) {
+        out.push(safe_part);
+    }
+}
+
+fn normalize_delete_root_dir(raw_dir: &str) -> Option<PathBuf> {
+    let trimmed = raw_dir.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || has_control_or_newline(trimmed)
+        || is_unc_or_device_path(raw_dir)
+        || is_unc_or_device_path(trimmed)
+        || !is_rooted_drive_path(trimmed)
+    {
+        return None;
+    }
+
+    let long_path = get_long_path_no_verbatim(Path::new(trimmed)).ok()?;
+    let long_str = strip_verbatim_prefix(long_path.to_str()?);
+    if is_unc_or_device_path(long_str) {
+        return None;
+    }
+    let trimmed_root = if long_str.len() > 3 {
+        long_str.trim_end_matches(['\\', '/'])
+    } else {
+        long_str
+    };
+    let root_path = Path::new(trimmed_root);
+    if has_reparse_point_in_path(root_path) {
+        return None;
+    }
+    Some(root_path.to_path_buf())
+}
+
+fn resolve_part_file_strictly_under_dir(norm_dir: &Path, raw_part: &str) -> Option<PathBuf> {
+    let trimmed = raw_part.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('"')
+        || has_control_or_newline(trimmed)
+        || is_unc_or_device_path(trimmed)
+    {
+        return None;
+    }
+
+    if !is_rooted_drive_path(trimmed) {
+        if trimmed.starts_with(['\\', '/']) || trimmed.contains(':') {
+            return None;
+        }
+        let resolved = resolve_path_strictly_under_root(norm_dir, trimmed).ok()?;
+        return normalize_and_verify_under_dir(norm_dir, &resolved);
+    }
+
+    if trimmed.get(2..).is_some_and(|tail| tail.contains(':')) {
+        return None;
+    }
+    normalize_and_verify_under_dir(norm_dir, Path::new(trimmed))
+}
+
+fn normalize_and_verify_under_dir(norm_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let long_cand = get_long_path_no_verbatim(candidate).ok()?;
+    let long_str = strip_verbatim_prefix(long_cand.to_str()?);
+    if long_str.len() <= 3
+        || is_unc_or_device_path(long_str)
+        || long_str.get(2..).is_some_and(|tail| tail.contains(':'))
+    {
+        return None;
+    }
+    let norm_cand = PathBuf::from(long_str);
+    if !strictly_contained_under_dir(norm_dir, &norm_cand) || has_reparse_point_in_path(&norm_cand)
+    {
+        return None;
+    }
+    Some(norm_cand)
+}
+
+fn strictly_contained_under_dir(dir: &Path, cand: &Path) -> bool {
+    let Some(dir_comps) = normalized_components_lower(dir) else {
+        return false;
+    };
+    let Some(cand_comps) = normalized_components_lower(cand) else {
+        return false;
+    };
+    cand_comps.len() > dir_comps.len() && cand_comps[..dir_comps.len()] == dir_comps[..]
+}
+
+fn normalized_components_lower(path: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(pref) => {
+                out.push(pref.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            Component::RootDir => {
+                out.push("\\".to_string());
+            }
+            Component::Normal(seg) => {
+                let lower = seg.to_string_lossy().to_ascii_lowercase();
+                if lower.contains(':') || lower == "." || lower == ".." {
+                    return None;
+                }
+                out.push(lower);
+            }
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn is_safe_regular_file_for_delete(path: &Path) -> bool {
+    !has_reparse_point_in_path(path)
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+}
+
 fn sync_partial_transfer_fields(dst: &mut DownloadItem, src: &DownloadItem) {
-    dst.downloaded_bytes = src.downloaded_bytes;
-    dst.total_bytes = src.total_bytes;
+    if src.downloaded_bytes > dst.downloaded_bytes {
+        dst.downloaded_bytes = src.downloaded_bytes;
+    }
+    if src.total_bytes > 0 {
+        dst.total_bytes = src.total_bytes;
+    }
     dst.resume_supported = src.resume_supported;
     dst.segments = src.segments.clone();
     dst.part_file_path = src.part_file_path.clone();

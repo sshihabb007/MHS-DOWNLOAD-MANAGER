@@ -8,7 +8,7 @@ use mhs_app::kernel::{
     AddDownloadRequest, AppKernel, BatchCaptureRequest, BatchLinkEntry, StatusFilter,
     normalize_safe_capture_save_directory,
 };
-use mhs_app::snapshot::{CommandOutcome, EngineCommand, UiEvent};
+use mhs_app::snapshot::{CommandOutcome, EngineCommand, SnapshotBus, UiEvent, UiSnapshot};
 use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
 use mhs_core::secret::SecretString;
 use mhs_net::LoopbackPolicy;
@@ -834,4 +834,429 @@ async fn kernel_security_savedir_status_wire_schema_config_theme_and_forget_sign
         .dispatch(EngineCommand::Shutdown)
         .expect("dispatch Shutdown");
     assert!(kernel.snapshot().shutting_down);
+}
+
+#[tokio::test]
+async fn round1_remove_delete_file_confines_part_path_and_blocks_reparse_and_unc() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let dl_dir = tmp.path().join("dl");
+    let sibling_dir = tmp.path().join("dl_evil");
+    let junc_target = tmp.path().join("junc_target");
+    std::fs::create_dir_all(dl_dir.join("sub")).expect("mkdir dl/sub");
+    std::fs::create_dir_all(&sibling_dir).expect("mkdir dl_evil");
+    std::fs::create_dir_all(&junc_target).expect("mkdir junc_target");
+
+    let outside_abs = tmp.path().join("outside_secret.txt");
+    let outside_trav = tmp.path().join("outside_traversal.txt");
+    let sibling_file = sibling_dir.join("sibling.part");
+    let junc_victim = junc_target.join("victim.part");
+    let unc_victim_guard = tmp.path().join("unc_unrelated.txt");
+    std::fs::write(&outside_abs, b"keep-abs").expect("write outside_abs");
+    std::fs::write(&outside_trav, b"keep-trav").expect("write outside_trav");
+    std::fs::write(&sibling_file, b"keep-sibling").expect("write sibling");
+    std::fs::write(&junc_victim, b"keep-junc").expect("write junc_victim");
+    std::fs::write(&unc_victim_guard, b"keep-unc").expect("write unc_victim_guard");
+
+    // Create directory junction `dl/junc -> junc_target` if NTFS permits.
+    let junc_path = dl_dir.join("junc");
+    let mklink_ok = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junc_path.to_string_lossy(),
+            &junc_target.to_string_lossy(),
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let legit_final = dl_dir.join("legit.bin");
+    let legit_part_abs = dl_dir.join("legit.bin.mhs.part");
+    let legit_part_rel = dl_dir.join("sub").join("rel_legit.mhs.part");
+    std::fs::write(&legit_final, b"delete-final").expect("write legit_final");
+    std::fs::write(&legit_part_abs, b"delete-part-abs").expect("write legit_part_abs");
+    std::fs::write(&legit_part_rel, b"delete-part-rel").expect("write legit_part_rel");
+
+    let items = vec![
+        DownloadItem {
+            id: "11111111111111111111111111111111".into(),
+            url: "https://example.com/1.bin".into(),
+            file_name: "nope1.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: outside_abs.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "22222222222222222222222222222222".into(),
+            url: "https://example.com/2.bin".into(),
+            file_name: "nope2.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: r"..\outside_traversal.txt".into(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "33333333333333333333333333333333".into(),
+            url: "https://example.com/3.bin".into(),
+            file_name: "nope3.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: sibling_file.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "44444444444444444444444444444444".into(),
+            url: "https://example.com/4.bin".into(),
+            file_name: "nope4.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: r"\\127.0.0.1\c$\outside.part".into(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "55555555555555555555555555555555".into(),
+            url: "https://example.com/5.bin".into(),
+            file_name: "nope5.bin".into(),
+            save_directory: r"\\127.0.0.1\c$\dl".into(),
+            part_file_path: r"\\127.0.0.1\c$\dl\file.part".into(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "66666666666666666666666666666666".into(),
+            url: "https://example.com/6.bin".into(),
+            file_name: "nope6.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: junc_path.join("victim.part").to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "77777777777777777777777777777777".into(),
+            url: "https://example.com/7.bin".into(),
+            file_name: "legit.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: legit_part_abs.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        DownloadItem {
+            id: "88888888888888888888888888888888".into(),
+            url: "https://example.com/8.bin".into(),
+            file_name: "missing_rel.bin".into(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            part_file_path: r"sub\rel_legit.mhs.part".into(),
+            ..Default::default()
+        },
+    ];
+    store.save_downloads(&items, false).expect("seed items");
+
+    let kernel =
+        AppKernel::with_store(store, LoopbackPolicy::AllowLoopbackLiteral).expect("kernel init");
+
+    for id in [
+        "11111111111111111111111111111111",
+        "22222222222222222222222222222222",
+        "33333333333333333333333333333333",
+        "44444444444444444444444444444444",
+        "55555555555555555555555555555555",
+        "66666666666666666666666666666666",
+        "77777777777777777777777777777777",
+        "88888888888888888888888888888888",
+    ] {
+        assert_eq!(kernel.remove(id, true).expect("remove item"), 1);
+    }
+
+    assert!(
+        outside_abs.exists(),
+        "outside absolute part_file_path deleted"
+    );
+    assert!(outside_trav.exists(), "traversal part_file_path deleted");
+    assert!(sibling_file.exists(), "sibling-prefix path deleted");
+    assert!(unc_victim_guard.exists());
+    if mklink_ok {
+        assert!(
+            junc_victim.exists(),
+            "junction target victim.part must NOT be deleted"
+        );
+    }
+    assert!(!legit_final.exists(), "in-dir final file should be deleted");
+    assert!(
+        !legit_part_abs.exists(),
+        "in-dir abs part should be deleted"
+    );
+    assert!(
+        !legit_part_rel.exists(),
+        "in-dir rel part should be deleted"
+    );
+
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_concurrent_resume_snapshot_scheduler_and_shutdown_no_deadlock() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let dl_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir dl");
+
+    let mut seeded = Vec::new();
+    for idx in 0..8usize {
+        let mut it = DownloadItem {
+            id: format!("{idx:032x}"),
+            url: format!("http://127.0.0.1:1/unreachable_{idx}.bin"),
+            file_name: format!("file_{idx}.bin"),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            queue_name: "Main Download Queue".into(),
+            ..Default::default()
+        };
+        it.set_status(DownloadStatus::Paused, "Paused");
+        seeded.push(it);
+    }
+    store.save_downloads(&seeded, false).expect("seed");
+
+    let kernel =
+        AppKernel::with_store(store, LoopbackPolicy::AllowLoopbackLiteral).expect("kernel init");
+
+    let k1 = Arc::clone(&kernel);
+    let t_resume = std::thread::spawn(move || {
+        for round in 0..25usize {
+            let id = format!("{:032x}", round % 8);
+            let _ = k1.resume(&id);
+            let _ = k1.pause(&id);
+        }
+    });
+
+    let k2 = Arc::clone(&kernel);
+    let t_snap = std::thread::spawn(move || {
+        for _ in 0..40 {
+            let _ = k2.publish_snapshot_immediate();
+            let _ = k2.status_items(&StatusFilter::default());
+        }
+    });
+
+    let k3 = Arc::clone(&kernel);
+    let t_sched = std::thread::spawn(move || {
+        for _ in 0..25 {
+            k3.tick_scheduler();
+            let _ = k3.start_queue("Main Download Queue");
+            let _ = k3.stop_queue("Main Download Queue");
+        }
+    });
+
+    let join_fut = tokio::task::spawn_blocking(move || {
+        t_resume.join().expect("t_resume panicked");
+        t_snap.join().expect("t_snap panicked");
+        t_sched.join().expect("t_sched panicked");
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), join_fut)
+        .await
+        .expect("timed out — potential lock-order deadlock")
+        .expect("join blocking");
+
+    tokio::time::timeout(Duration::from_secs(5), kernel.shutdown_cleanly_async())
+        .await
+        .expect("shutdown timed out")
+        .expect("shutdown cleanly");
+    assert!(kernel.snapshot().shutting_down);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round1_concurrent_config_rmw_preserves_all_mutations_in_memory_and_disk() {
+    for round in 0..10i32 {
+        let tmp = TempDir::new().expect("temp dir");
+        let store = make_test_store(&tmp);
+        let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral)
+            .expect("kernel init");
+
+        let expected_limit = 4000 + round;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let k_a = Arc::clone(&kernel);
+        let b_a = Arc::clone(&barrier);
+        let t_a = std::thread::spawn(move || {
+            b_a.wait();
+            k_a.toggle_integration().expect("toggle_integration")
+        });
+
+        let k_b = Arc::clone(&kernel);
+        let b_b = Arc::clone(&barrier);
+        let t_b = std::thread::spawn(move || {
+            b_b.wait();
+            k_b.set_global_speed_limit(true, expected_limit)
+                .expect("set_global_speed_limit");
+        });
+
+        let new_enabled = t_a.join().expect("t_a");
+        t_b.join().expect("t_b");
+        assert!(!new_enabled);
+
+        let mem_cfg = kernel.config_snapshot();
+        assert!(
+            !mem_cfg.browser_integration_enabled,
+            "round {round}: integration toggle lost in memory"
+        );
+        assert!(
+            mem_cfg.global_speed_limiter_enabled,
+            "round {round}: speed limiter flag lost in memory"
+        );
+        assert_eq!(
+            mem_cfg.global_speed_limit_kb, expected_limit,
+            "round {round}: speed limit lost in memory"
+        );
+
+        let disk_cfg = store.load_config().expect("reload config");
+        assert_eq!(
+            disk_cfg.browser_integration_enabled, mem_cfg.browser_integration_enabled,
+            "round {round}: disk integration state drifted from memory"
+        );
+        assert_eq!(
+            disk_cfg.global_speed_limiter_enabled, mem_cfg.global_speed_limiter_enabled,
+            "round {round}: disk limiter flag drifted from memory"
+        );
+        assert_eq!(
+            disk_cfg.global_speed_limit_kb, mem_cfg.global_speed_limit_kb,
+            "round {round}: disk speed limit drifted from memory"
+        );
+
+        kernel.shutdown_cleanly_async().await.expect("shutdown");
+    }
+}
+
+#[test]
+fn round1_snapshot_bus_epoch_guard_rejects_out_of_order_commits() {
+    let bus = SnapshotBus::new(UiSnapshot::default());
+    let epoch1 = bus.advance_state_epoch();
+    let epoch2 = bus.advance_state_epoch();
+    assert_eq!(epoch1, 1);
+    assert_eq!(epoch2, 2);
+
+    let stale_snap = UiSnapshot {
+        active_theme_name: "StaleEpoch1".into(),
+        paused_count: 99,
+        ..Default::default()
+    };
+    let newer_snap = UiSnapshot {
+        active_theme_name: "FreshEpoch2".into(),
+        completed_count: 7,
+        ..Default::default()
+    };
+
+    let hook_gens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook_clone = Arc::clone(&hook_gens);
+    bus.set_wakeup_hook(Some(Arc::new(move |gen_id| {
+        hook_clone.lock().unwrap().push(gen_id);
+    })));
+
+    let gen2 = bus
+        .publish_at_epoch(newer_snap, epoch2)
+        .expect("newer epoch commits");
+    assert_eq!(bus.committed_state_epoch(), epoch2);
+
+    // Out-of-order commit from earlier epoch MUST be rejected without mutating ArcSwap or firing hooks.
+    assert_eq!(bus.publish_at_epoch(stale_snap, epoch1), None);
+
+    let current = bus.load();
+    assert_eq!(current.generation, gen2);
+    assert_eq!(current.active_theme_name, "FreshEpoch2");
+    assert_eq!(current.completed_count, 7);
+    assert_eq!(current.paused_count, 0);
+    assert_eq!(bus.committed_state_epoch(), epoch2);
+    assert_eq!(*hook_gens.lock().unwrap(), vec![gen2]);
+}
+
+#[tokio::test]
+async fn round1_superseded_cancelled_transfer_cannot_overwrite_resumed_run() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel =
+        AppKernel::with_store(store, LoopbackPolicy::AllowLoopbackLiteral).expect("kernel init");
+
+    let payload: Vec<u8> = (0..65_536u32).map(|i| (i % 199) as u8).collect();
+    let payload_arc = Arc::new(payload.clone());
+    let conn_counter = Arc::new(AtomicU64::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock http");
+    let addr = listener.local_addr().expect("local addr");
+    let srv = tokio::spawn({
+        let payload_arc = Arc::clone(&payload_arc);
+        let conn_counter = Arc::clone(&conn_counter);
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_no = conn_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let data = Arc::clone(&payload_arc);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let is_head = req_str.starts_with("HEAD ");
+                    if conn_no == 1 {
+                        // Delay first run slightly so pause/resume supersedes it mid-flight.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(&data).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let dl_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir downloads");
+
+    let mut ev_rx = kernel.subscribe_events();
+    let added = kernel
+        .add_capture(AddDownloadRequest {
+            url: format!("http://127.0.0.1:{}/supersede.bin", addr.port()),
+            save_directory: Some(dl_dir.to_string_lossy().into_owned()),
+            file_name: Some("supersede.bin".into()),
+            start_immediately: true,
+            ..Default::default()
+        })
+        .expect("add capture");
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    kernel.pause(&added.id).expect("pause initial run");
+    kernel.resume(&added.id).expect("resume newer run");
+
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::DownloadCompleted { id, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            && id == added.id
+        {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "resumed run must complete");
+
+    // Wait beyond the delayed cancelled connection so any stale teardown would have fired.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let item = kernel
+        .items_snapshot()
+        .into_iter()
+        .find(|i| i.id == added.id)
+        .expect("item present");
+    assert_eq!(item.status(), DownloadStatus::Completed);
+    assert_eq!(
+        std::fs::read(dl_dir.join("supersede.bin")).expect("read completed file"),
+        payload
+    );
+
+    srv.abort();
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

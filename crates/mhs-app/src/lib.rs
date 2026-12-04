@@ -18,5 +18,5 @@ pub use kernel::{
 };
 pub use snapshot::{
     CommandOutcome, DownloadRowView, EngineCommand, MIN_SNAPSHOT_INTERVAL, QueueSummaryView,
-    SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateStatusView,
+    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateStatusView,
 };

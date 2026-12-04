@@ -236,14 +236,22 @@ pub type SnapshotWakeupHook = Arc<dyn Fn(u64) + Send + Sync>;
 struct CoalesceState {
     last_publish_at: Option<Instant>,
     trailing_dirty: bool,
+    dirty_epoch: u64,
     trailing_task_active: bool,
 }
 
+struct CommitState {
+    committed_epoch: u64,
+}
+
 /// Lock-free `ArcSwap<UiSnapshot>` publisher with max-60 Hz coalescing for high-frequency
-/// progress updates and immediate zero-delay publication for structural state transitions.
-pub(crate) struct SnapshotBus {
+/// progress updates, monotonic state-epoch protection, and serialized build+commit transitions.
+pub struct SnapshotBus {
     snapshots: ArcSwap<UiSnapshot>,
     generation: AtomicU64,
+    state_epoch: AtomicU64,
+    build_commit_lock: Mutex<()>,
+    commit_state: Mutex<CommitState>,
     watch_tx: watch::Sender<u64>,
     events_tx: broadcast::Sender<UiEvent>,
     coalesce: Mutex<CoalesceState>,
@@ -251,58 +259,108 @@ pub(crate) struct SnapshotBus {
 }
 
 impl SnapshotBus {
-    pub(crate) fn new(initial: UiSnapshot) -> Self {
+    pub fn new(initial: UiSnapshot) -> Self {
         let initial_gen = initial.generation;
         let (watch_tx, _) = watch::channel(initial_gen);
         let (events_tx, _) = broadcast::channel(256);
         Self {
             snapshots: ArcSwap::from_pointee(initial),
             generation: AtomicU64::new(initial_gen),
+            state_epoch: AtomicU64::new(0),
+            build_commit_lock: Mutex::new(()),
+            commit_state: Mutex::new(CommitState { committed_epoch: 0 }),
             watch_tx,
             events_tx,
             coalesce: Mutex::new(CoalesceState {
                 last_publish_at: None,
                 trailing_dirty: false,
+                dirty_epoch: 0,
                 trailing_task_active: false,
             }),
             wakeup_hook: Mutex::new(None),
         }
     }
 
-    pub(crate) fn load(&self) -> Arc<UiSnapshot> {
+    pub fn load(&self) -> Arc<UiSnapshot> {
         self.snapshots.load_full()
     }
 
-    pub(crate) fn subscribe_watch(&self) -> watch::Receiver<u64> {
+    pub fn subscribe_watch(&self) -> watch::Receiver<u64> {
         self.watch_tx.subscribe()
     }
 
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
+    pub fn subscribe_events(&self) -> broadcast::Receiver<UiEvent> {
         self.events_tx.subscribe()
     }
 
-    pub(crate) fn emit_event(&self, event: UiEvent) {
+    pub fn emit_event(&self, event: UiEvent) {
         let _ = self.events_tx.send(event);
     }
 
-    pub(crate) fn set_wakeup_hook(&self, hook: Option<SnapshotWakeupHook>) {
+    pub fn set_wakeup_hook(&self, hook: Option<SnapshotWakeupHook>) {
         *self.wakeup_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
-    pub(crate) fn publish_immediate(&self, mut snap: UiSnapshot) -> u64 {
-        {
-            let mut st = self.coalesce.lock().unwrap_or_else(|e| e.into_inner());
-            st.last_publish_at = Some(Instant::now());
-            st.trailing_dirty = false;
-        }
-        self.commit_snapshot(&mut snap)
+    /// Advances and returns the monotonic state epoch whenever kernel state mutates.
+    pub fn advance_state_epoch(&self) -> u64 {
+        self.state_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub(crate) fn publish_coalesced(
+    /// Returns the latest monotonic state epoch.
+    pub fn current_state_epoch(&self) -> u64 {
+        self.state_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the highest state epoch committed to `ArcSwap`.
+    pub fn committed_state_epoch(&self) -> u64 {
+        self.commit_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committed_epoch
+    }
+
+    /// Commits a pre-built snapshot only if `epoch >= committed_epoch`, rejecting stale out-of-order builds.
+    pub fn publish_at_epoch(&self, mut snap: UiSnapshot, epoch: u64) -> Option<u64> {
+        let _build_guard = self
+            .build_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let committed = self.try_commit_at_epoch_locked(&mut snap, epoch, false);
+        drop(_build_guard);
+        if let Some(new_gen) = committed {
+            self.invoke_wakeup_hook(new_gen);
+        }
+        committed
+    }
+
+    /// Serializes `build` + `commit` under the snapshot bus lock and publishes unconditionally for the current epoch.
+    pub fn publish_immediate_with<F>(&self, build: F) -> u64
+    where
+        F: FnOnce() -> UiSnapshot,
+    {
+        let _build_guard = self
+            .build_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = self.current_state_epoch();
+        let mut snap = build();
+        let committed = self
+            .try_commit_at_epoch_locked(&mut snap, epoch, true)
+            .unwrap_or_else(|| self.load().generation);
+        drop(_build_guard);
+        self.invoke_wakeup_hook(committed);
+        committed
+    }
+
+    pub fn publish_coalesced<F>(
         self: &Arc<Self>,
-        rebuild: Arc<dyn Fn() -> UiSnapshot + Send + Sync>,
+        rebuild: F,
         runtime: Option<&tokio::runtime::Handle>,
-    ) {
+    ) where
+        F: Fn() -> UiSnapshot + Send + Sync + 'static,
+    {
+        let rebuild: Arc<dyn Fn() -> UiSnapshot + Send + Sync> = Arc::new(rebuild);
+        let dirty_epoch = self.current_state_epoch();
         let delay_needed = {
             let mut st = self.coalesce.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -311,13 +369,13 @@ impl SnapshotBus {
                     let elapsed = now.saturating_duration_since(last);
                     let remaining = MIN_SNAPSHOT_INTERVAL.saturating_sub(elapsed);
                     st.trailing_dirty = true;
+                    st.dirty_epoch = st.dirty_epoch.max(dirty_epoch);
                     if st.trailing_task_active {
                         None
                     } else if runtime.is_some() {
                         st.trailing_task_active = true;
                         Some(remaining)
                     } else {
-                        // Without an active Tokio runtime, publish synchronously only if no timer can run.
                         st.last_publish_at = Some(now);
                         st.trailing_dirty = false;
                         Some(Duration::ZERO)
@@ -336,8 +394,8 @@ impl SnapshotBus {
         };
 
         if delay.is_zero() {
-            let mut snap = rebuild();
-            self.commit_snapshot(&mut snap);
+            let rebuild_ref = Arc::clone(&rebuild);
+            self.publish_immediate_with(move || rebuild_ref());
             return;
         }
 
@@ -372,8 +430,8 @@ impl SnapshotBus {
                     match next {
                         None => break,
                         Some(d) if d.is_zero() => {
-                            let mut snap = rebuild();
-                            bus.commit_snapshot(&mut snap);
+                            let rebuild_ref = Arc::clone(&rebuild);
+                            bus.publish_immediate_with(move || rebuild_ref());
                             break;
                         }
                         Some(d) => {
@@ -385,7 +443,23 @@ impl SnapshotBus {
         }
     }
 
-    fn commit_snapshot(&self, snap: &mut UiSnapshot) -> u64 {
+    fn try_commit_at_epoch_locked(
+        &self,
+        snap: &mut UiSnapshot,
+        epoch: u64,
+        clamp_to_committed: bool,
+    ) -> Option<u64> {
+        let mut commit_st = self.commit_state.lock().unwrap_or_else(|e| e.into_inner());
+        let effective_epoch = if clamp_to_committed {
+            epoch.max(commit_st.committed_epoch)
+        } else {
+            if epoch < commit_st.committed_epoch {
+                return None;
+            }
+            epoch
+        };
+
+        commit_st.committed_epoch = effective_epoch;
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         snap.generation = new_gen;
         self.snapshots.store(Arc::new(snap.clone()));
@@ -393,14 +467,24 @@ impl SnapshotBus {
         let _ = self.events_tx.send(UiEvent::SnapshotUpdated {
             generation: new_gen,
         });
+        drop(commit_st);
+
+        let mut coal = self.coalesce.lock().unwrap_or_else(|e| e.into_inner());
+        coal.last_publish_at = Some(Instant::now());
+        if coal.dirty_epoch <= effective_epoch {
+            coal.trailing_dirty = false;
+        }
+        Some(new_gen)
+    }
+
+    fn invoke_wakeup_hook(&self, generation: u64) {
         let hook = self
             .wakeup_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(cb) = hook {
-            cb(new_gen);
+            cb(generation);
         }
-        new_gen
     }
 }
