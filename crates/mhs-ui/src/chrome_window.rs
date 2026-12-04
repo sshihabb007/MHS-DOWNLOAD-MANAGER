@@ -21,17 +21,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsWindowVisible, IsZoomed,
-    LoadCursorW, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, RegisterClassExW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
-    WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
+    IsWindowVisible, IsZoomed, LoadCursorW, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -335,6 +335,9 @@ pub enum ChromeAction {
     Resized { width: u32, height: u32 },
 }
 
+/// Optional Win32 message filter installed on [`ChromeWindow`].
+pub type WindowMessageHook = Rc<dyn Fn(HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>>;
+
 /// Creation parameters for [`ChromeWindow`].
 #[derive(Debug, Clone)]
 pub struct ChromeWindowConfig {
@@ -347,6 +350,7 @@ pub struct ChromeWindowConfig {
     pub resize_border_dip: f32,
     pub resizable: bool,
     pub visible: bool,
+    pub intercept_close: bool,
 }
 
 impl Default for ChromeWindowConfig {
@@ -361,6 +365,7 @@ impl Default for ChromeWindowConfig {
             resize_border_dip: DEFAULT_RESIZE_BORDER_DIP,
             resizable: true,
             visible: true,
+            intercept_close: false,
         }
     }
 }
@@ -375,6 +380,7 @@ struct ChromeWindowInner {
     pressed_button: Option<CaptionButton>,
     tracking_mouse_leave: bool,
     pending_actions: Vec<ChromeAction>,
+    message_hook: Option<WindowMessageHook>,
     destroyed: bool,
     attached_to_hwnd: AtomicBool,
 }
@@ -451,6 +457,7 @@ impl ChromeWindow {
             pressed_button: None,
             tracking_mouse_leave: false,
             pending_actions: Vec::new(),
+            message_hook: None,
             destroyed: false,
             attached_to_hwnd: AtomicBool::new(false),
         }));
@@ -592,6 +599,40 @@ impl ChromeWindow {
     /// Drains pending [`ChromeAction`]s emitted by caption buttons, hotkeys, or DPI changes.
     pub fn take_actions(&mut self) -> Vec<ChromeAction> {
         std::mem::take(&mut self.inner.borrow_mut().pending_actions)
+    }
+
+    /// Installs or clears an optional message hook invoked after custom chrome hit-testing.
+    pub fn set_message_hook(&mut self, hook: Option<WindowMessageHook>) {
+        self.inner.borrow_mut().message_hook = hook;
+    }
+
+    /// Shows or hides the underlying Win32 window without destroying it.
+    pub fn set_visible(&self, visible: bool) {
+        let hwnd = self.inner.borrow().hwnd;
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
+
+    /// Returns the physical client pixel dimensions (`width`, `height`) and current DPI.
+    pub fn client_size_and_dpi(&self) -> (u32, u32, f32) {
+        let st = self.inner.borrow();
+        let rect = window_rect_px(st.hwnd).unwrap_or_else(|| {
+            let s = (st.dpi / DEFAULT_DPI) * st.palette.scale_factor();
+            RectPx::new(
+                0,
+                0,
+                (st.config.width_dip * s).round() as i32,
+                (st.config.height_dip * s).round() as i32,
+            )
+        });
+        (
+            rect.width().max(1) as u32,
+            rect.height().max(1) as u32,
+            st.dpi,
+        )
     }
 
     /// Returns the current [`CaptionLayout`] in client-relative pixels (`origin = (0, 0)`).
@@ -940,7 +981,7 @@ fn register_chrome_window_class(hinstance: HINSTANCE) -> MhsResult<()> {
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: Default::default(),
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(chrome_wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -1227,6 +1268,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
             LRESULT(0)
         }
         WM_THEMECHANGED | WM_SETTINGCHANGE => {
@@ -1237,6 +1281,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             apply_dwm_chrome_attributes(hwnd, dwm_colors);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1251,6 +1298,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                         width: w,
                         height: h,
                     });
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
             }
             LRESULT(0)
         }
@@ -1295,6 +1345,11 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
+            if hit.is_none()
+                && let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam)
+            {
+                return res;
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -1312,6 +1367,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
             }
             LRESULT(0)
         }
@@ -1337,6 +1395,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return LRESULT(0);
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1366,6 +1427,9 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 dispatch_caption_button_click(hwnd, inner, btn);
                 return LRESULT(0);
             }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
@@ -1385,12 +1449,46 @@ unsafe fn chrome_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                         .pending_actions
                         .push(ChromeAction::BackgroundMinimize);
                 }
+                if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                    return res;
+                }
+                return LRESULT(0);
+            }
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            let intercept = inner.borrow().config.intercept_close;
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            if intercept {
+                inner.borrow_mut().pending_actions.push(ChromeAction::Close);
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            if let Some(res) = invoke_message_hook(inner, hwnd, msg, wparam, lparam) {
+                return res;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
+}
+
+#[inline]
+fn invoke_message_hook(
+    inner: &RefCell<ChromeWindowInner>,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    let hook = { inner.borrow().message_hook.clone() };
+    hook.and_then(|h| h(hwnd, msg, wparam, lparam))
 }
 
 fn hit_test_client_caption_button(

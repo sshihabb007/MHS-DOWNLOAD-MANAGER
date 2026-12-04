@@ -1,20 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mhs_app::{
-    AddDownloadRequest, AppKernel, LaunchMode, ParsedCliArgs, UiEvent,
+    AddDownloadRequest, AppKernel, EngineCommand, LaunchMode, ParsedCliArgs, UiEvent,
     resolve_youtube_streams_blocking,
 };
-use mhs_core::error::MhsResult;
+use mhs_core::error::{MhsError, MhsResult};
 use mhs_servers::{
-    BridgeHooks, BridgeServerOptions, Cnl2ServerOptions, DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT,
-    DEFAULT_REMOTE_UI_PORT, MAIN_QUEUE_NAME, NativeHostOptions, RemoteUiServerOptions,
+    BridgeHooks, BridgeServerHandle, BridgeServerOptions, Cnl2ServerHandle, Cnl2ServerOptions,
+    DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT, DEFAULT_REMOTE_UI_PORT, MAIN_QUEUE_NAME,
+    NativeHostOptions, RemoteUiServerHandle, RemoteUiServerOptions,
     forward_cli_to_running_instance, run_cli_subcommand, run_mcp_stdio_server,
     run_native_messaging_loop_with_options, start_bridge_server_with_options,
     start_cnl2_server_with_options, start_remote_ui_server_with_options,
@@ -24,13 +26,23 @@ use mhs_win32::{
     InstanceMutex, attach_parent_console_if_not_redirected, run_crash_watchdog, suspend_system,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "gui")]
-#[allow(unused_imports)]
-use mhs_ui as _;
+use mhs_ui::windows::{
+    DesktopGuiOptions, query_performance_counter, query_performance_frequency,
+    run_bench_first_paint, run_desktop_gui,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn main() -> ExitCode {
-    match run_entry() {
+    #[cfg(feature = "gui")]
+    let (start_qpc, qpc_freq) = (query_performance_counter(), query_performance_frequency());
+    #[cfg(not(feature = "gui"))]
+    let (start_qpc, qpc_freq) = (0i64, 1i64);
+
+    match run_entry(start_qpc, qpc_freq) {
         Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
         Err(err) => {
             eprintln!("mdm error: {err}");
@@ -39,7 +51,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_entry() -> MhsResult<i32> {
+fn run_entry(start_qpc: i64, qpc_freq: i64) -> MhsResult<i32> {
     let parsed = ParsedCliArgs::parse_from_env();
     let custom_dir = parsed.custom_config_dir.as_deref();
 
@@ -88,7 +100,13 @@ fn run_entry() -> MhsResult<i32> {
         return run_cli_subcommand(cmd, custom_dir);
     }
 
-    // 6. Single-instance mutex check (`Local\ShihabMehediIDM_Instance_<port>`).
+    // 6. `--bench-first-paint` cold Win32 + Direct2D first-paint QPC probe (exits immediately after Present).
+    if parsed.bench_first_paint {
+        attach_parent_console_if_not_redirected();
+        return run_bench_probe(start_qpc, qpc_freq, custom_dir);
+    }
+
+    // 7. Single-instance mutex check (`Local\ShihabMehediIDM_Instance_<port>`).
     let bridge_port = resolve_configured_bridge_port(custom_dir)?;
     let wait_ms = if parsed.updated_from_version.is_some() {
         20_000
@@ -96,24 +114,95 @@ fn run_entry() -> MhsResult<i32> {
         0
     };
     let Some(_instance_guard) = InstanceMutex::try_acquire(bridge_port, wait_ms)
-        .map_err(|e| mhs_core::error::MhsError::Io(std::io::Error::other(e.to_string())))?
+        .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?
     else {
         let _ = forward_cli_to_running_instance(&parsed, custom_dir, bridge_port);
         return Ok(0);
     };
 
-    // 7. Headless Daemon Mode (`--headless`).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    // 8. Headless Daemon Mode (`--headless`).
     if matches!(parsed.launch_mode, LaunchMode::HeadlessDaemon) {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
         return rt.block_on(run_headless_daemon(&parsed, bridge_port));
     }
 
-    // 8. Default Desktop GUI Mode (Phase 6 wires `mhs-ui` Win32 + Direct2D window here).
+    // 9. Default Desktop GUI Mode: native Win32 + Direct2D main window on STA thread + Tokio services.
+    run_full_desktop_gui(&rt, &parsed, bridge_port)
+}
+
+#[cfg(feature = "gui")]
+fn run_bench_probe(start_qpc: i64, qpc_freq: i64, custom_dir: Option<&Path>) -> MhsResult<i32> {
+    let store = StateStore::new(custom_dir)?;
+    let cfg = store.load_config()?;
+    let metrics = run_bench_first_paint(start_qpc, qpc_freq, &cfg, Some(store.base_dir()))?;
+    println!("FIRST_PAINT_MS={:.3}", metrics.first_paint_ms);
+    println!("WORKING_SET_MIB={:.2}", metrics.working_set_mib);
+    Ok(0)
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_bench_probe(_start_qpc: i64, _qpc_freq: i64, _custom_dir: Option<&Path>) -> MhsResult<i32> {
+    Err(MhsError::Internal(
+        "mdm was built without the 'gui' feature".into(),
+    ))
+}
+
+#[cfg(feature = "gui")]
+fn run_full_desktop_gui(
+    rt: &tokio::runtime::Runtime,
+    parsed: &ParsedCliArgs,
+    bridge_port: u16,
+) -> MhsResult<i32> {
+    let services = rt.block_on(RunningServices::start(parsed, bridge_port, false))?;
+    let cfg = services.kernel.config_snapshot();
+
+    if cfg.crash_monitor_enabled
+        && parsed.auto_close_ms == 0
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let pid_str = std::process::id().to_string();
+        let data_dir = services.kernel.store().base_dir().to_path_buf();
+        let _ = Command::new(exe)
+            .args([
+                "--crash-monitor".to_string(),
+                pid_str,
+                data_dir.to_string_lossy().into_owned(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
+    let _rt_guard = rt.enter();
+    let gui_res = run_desktop_gui(
+        services.kernel.clone(),
+        DesktopGuiOptions {
+            start_minimized: parsed.start_minimized,
+            from_host_stealth: parsed.from_host_stealth,
+            prefer_warp: false,
+            auto_close_ms: parsed.auto_close_ms,
+            initial_url: (!parsed.direct_url.trim().is_empty())
+                .then(|| parsed.direct_url.trim().to_string()),
+            base_dir: Some(services.kernel.store().base_dir().to_path_buf()),
+        },
+    );
+
+    services.request_shutdown();
+    rt.block_on(services.shutdown());
+    gui_res
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_full_desktop_gui(
+    _rt: &tokio::runtime::Runtime,
+    _parsed: &ParsedCliArgs,
+    _bridge_port: u16,
+) -> MhsResult<i32> {
     attach_parent_console_if_not_redirected();
     println!(
-        "MHS Download Manager v{} GUI runtime will be wired in Phase 6; use --headless, --cli, or --mcp.",
+        "MHS Download Manager v{} built without GUI feature; use --headless, --cli, or --mcp.",
         env!("CARGO_PKG_VERSION")
     );
     Ok(0)
@@ -128,105 +217,178 @@ fn resolve_configured_bridge_port(custom_dir: Option<&Path>) -> MhsResult<u16> {
         .unwrap_or(DEFAULT_BRIDGE_PORT))
 }
 
-async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsResult<i32> {
-    let kernel = AppKernel::open(parsed.custom_config_dir.as_deref())?;
-    let _ = kernel.store().load_or_create_bridge_token()?;
-    let cfg = kernel.config_snapshot();
+struct RunningServices {
+    kernel: Arc<AppKernel>,
+    exit_notify: Arc<Notify>,
+    bridge_handle: BridgeServerHandle,
+    remote_handle: Option<RemoteUiServerHandle>,
+    cnl2_handle: Option<Cnl2ServerHandle>,
+    loop_task: Option<JoinHandle<()>>,
+}
 
-    let exit_notify = Arc::new(Notify::new());
-    let exit_hook_notify = exit_notify.clone();
+impl RunningServices {
+    async fn start(
+        parsed: &ParsedCliArgs,
+        bridge_port: u16,
+        handle_auto_close_in_loop: bool,
+    ) -> MhsResult<Self> {
+        let kernel = AppKernel::open(parsed.custom_config_dir.as_deref())?;
+        let _ = kernel.store().load_or_create_bridge_token()?;
+        let cfg = kernel.config_snapshot();
 
-    let bridge_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bridge_port);
-    let bridge_handle = start_bridge_server_with_options(
-        kernel.clone(),
-        BridgeServerOptions {
-            bind_addr: bridge_addr,
-            hooks: BridgeHooks {
-                on_exit: Some(Arc::new(move || {
-                    exit_hook_notify.notify_waiters();
-                })),
+        let exit_notify = Arc::new(Notify::new());
+        let exit_hook_notify = exit_notify.clone();
+        let exit_hook_kernel = kernel.clone();
+
+        let bridge_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bridge_port);
+        let bridge_handle = start_bridge_server_with_options(
+            kernel.clone(),
+            BridgeServerOptions {
+                bind_addr: bridge_addr,
+                hooks: BridgeHooks {
+                    on_exit: Some(Arc::new(move || {
+                        let _ = exit_hook_kernel.dispatch(EngineCommand::Shutdown);
+                        exit_hook_notify.notify_waiters();
+                    })),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let remote_handle = if cfg.remote_web_enabled {
-        let remote_port = u16::try_from(cfg.remote_web_port)
-            .ok()
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_REMOTE_UI_PORT);
-        let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), remote_port);
-        Some(
-            start_remote_ui_server_with_options(
-                kernel.clone(),
-                RemoteUiServerOptions {
-                    bind_addr: remote_addr,
-                    ..Default::default()
-                },
-            )
-            .await?,
         )
-    } else {
-        None
-    };
+        .await?;
 
-    let cnl2_handle = if cfg.enable_click_n_load {
-        let cnl_port = u16::try_from(cfg.click_n_load_port)
-            .ok()
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_CNL2_PORT);
-        let cnl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cnl_port);
-        Some(
-            start_cnl2_server_with_options(
-                kernel.clone(),
-                Cnl2ServerOptions {
-                    bind_addr: cnl_addr,
-                    ..Default::default()
-                },
+        let remote_handle = if cfg.remote_web_enabled {
+            let remote_port = u16::try_from(cfg.remote_web_port)
+                .ok()
+                .filter(|&p| p > 0)
+                .unwrap_or(DEFAULT_REMOTE_UI_PORT);
+            let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), remote_port);
+            Some(
+                start_remote_ui_server_with_options(
+                    kernel.clone(),
+                    RemoteUiServerOptions {
+                        bind_addr: remote_addr,
+                        ..Default::default()
+                    },
+                )
+                .await?,
             )
-            .await?,
-        )
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
-    for q in &cfg.queues {
-        if q.start_on_startup {
-            let _ = kernel.start_queue(&q.queue_name);
+        let cnl2_handle = if cfg.enable_click_n_load {
+            let cnl_port = u16::try_from(cfg.click_n_load_port)
+                .ok()
+                .filter(|&p| p > 0)
+                .unwrap_or(DEFAULT_CNL2_PORT);
+            let cnl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cnl_port);
+            Some(
+                start_cnl2_server_with_options(
+                    kernel.clone(),
+                    Cnl2ServerOptions {
+                        bind_addr: cnl_addr,
+                        ..Default::default()
+                    },
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        for q in &cfg.queues {
+            if q.start_on_startup {
+                let _ = kernel.start_queue(&q.queue_name);
+            }
         }
+
+        if parsed.has_actionable_command {
+            if !parsed.direct_url.trim().is_empty()
+                && (handle_auto_close_in_loop || parsed.silent_no_prompt)
+            {
+                let _ = kernel.add_capture(AddDownloadRequest {
+                    url: parsed.direct_url.trim().to_string(),
+                    file_name: (!parsed.local_file_name.trim().is_empty())
+                        .then(|| parsed.local_file_name.clone()),
+                    save_directory: (!parsed.local_save_path.trim().is_empty())
+                        .then(|| parsed.local_save_path.clone()),
+                    silent_mode: parsed.silent_no_prompt,
+                    exit_when_done: parsed.exit_on_done,
+                    start_immediately: !parsed.add_to_queue_only,
+                    ..Default::default()
+                });
+            }
+            if parsed.start_main_queue {
+                let _ = kernel.start_queue(MAIN_QUEUE_NAME);
+            }
+        }
+
+        let auto_close_ms = if handle_auto_close_in_loop {
+            parsed.auto_close_ms
+        } else {
+            0
+        };
+        let loop_kernel = kernel.clone();
+        let loop_exit = exit_notify.clone();
+        let loop_task = tokio::spawn(async move {
+            run_background_service_loop(loop_kernel, loop_exit, auto_close_ms).await;
+        });
+
+        Ok(Self {
+            kernel,
+            exit_notify,
+            bridge_handle,
+            remote_handle,
+            cnl2_handle,
+            loop_task: Some(loop_task),
+        })
     }
 
-    if parsed.has_actionable_command {
-        if !parsed.direct_url.trim().is_empty() {
-            let _ = kernel.add_capture(AddDownloadRequest {
-                url: parsed.direct_url.trim().to_string(),
-                file_name: (!parsed.local_file_name.trim().is_empty())
-                    .then(|| parsed.local_file_name.clone()),
-                save_directory: (!parsed.local_save_path.trim().is_empty())
-                    .then(|| parsed.local_save_path.clone()),
-                silent_mode: parsed.silent_no_prompt,
-                exit_when_done: parsed.exit_on_done,
-                start_immediately: !parsed.add_to_queue_only,
-                ..Default::default()
-            });
-        }
-        if parsed.start_main_queue {
-            let _ = kernel.start_queue(MAIN_QUEUE_NAME);
-        }
+    fn request_shutdown(&self) {
+        self.exit_notify.notify_waiters();
     }
 
+    async fn shutdown(mut self) {
+        self.exit_notify.notify_waiters();
+        if let Some(handle) = self.loop_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
+        if let Some(cnl) = self.cnl2_handle.take() {
+            cnl.shutdown_wait().await;
+        }
+        if let Some(remote) = self.remote_handle.take() {
+            remote.shutdown_wait().await;
+        }
+        self.bridge_handle.shutdown_wait().await;
+        let _ = self.kernel.shutdown_cleanly_async().await;
+    }
+}
+
+async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsResult<i32> {
+    let mut services = RunningServices::start(parsed, bridge_port, true).await?;
+    if let Some(handle) = services.loop_task.take() {
+        let _ = handle.await;
+    }
+    services.shutdown().await;
+    Ok(0)
+}
+
+async fn run_background_service_loop(
+    kernel: Arc<AppKernel>,
+    exit_notify: Arc<Notify>,
+    auto_close_ms: u32,
+) {
     let mut events_rx = kernel.subscribe_events();
     let mut scheduler_tick = tokio::time::interval(Duration::from_secs(5));
     scheduler_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut rss_tick_counter: u32 = 0;
     let rss_polling = Arc::new(AtomicBool::new(false));
-    let mut update_tick_counter: u32 = if parsed.auto_close_ms == 0 { 4319 } else { 0 };
+    let mut update_tick_counter: u32 = if auto_close_ms == 0 { 4319 } else { 0 };
     let update_polling = Arc::new(AtomicBool::new(false));
 
-    let auto_close_sleep = (parsed.auto_close_ms > 0)
-        .then(|| tokio::time::sleep(Duration::from_millis(u64::from(parsed.auto_close_ms))));
+    let auto_close_sleep = (auto_close_ms > 0)
+        .then(|| tokio::time::sleep(Duration::from_millis(u64::from(auto_close_ms))));
     tokio::pin!(auto_close_sleep);
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -236,6 +398,7 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
         tokio::select! {
             biased;
             _ = &mut ctrl_c => {
+                let _ = kernel.dispatch(EngineCommand::Shutdown);
                 break;
             }
             _ = exit_notify.notified() => {
@@ -248,6 +411,7 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
                     std::future::pending::<()>().await;
                 }
             } => {
+                let _ = kernel.dispatch(EngineCommand::Shutdown);
                 break;
             }
             _ = scheduler_tick.tick() => {
@@ -296,6 +460,7 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
                             let _ = suspend_system(true);
                         }
                         if actions.exit_app_when_done {
+                            let _ = kernel.dispatch(EngineCommand::Shutdown);
                             break;
                         }
                     }
@@ -305,14 +470,4 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
             }
         }
     }
-
-    if let Some(cnl) = cnl2_handle {
-        cnl.shutdown_wait().await;
-    }
-    if let Some(remote) = remote_handle {
-        remote.shutdown_wait().await;
-    }
-    bridge_handle.shutdown_wait().await;
-    let _ = kernel.shutdown_cleanly_async().await;
-    Ok(0)
 }

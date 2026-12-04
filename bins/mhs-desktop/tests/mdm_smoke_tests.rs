@@ -131,4 +131,53 @@ fn mdm_cli_mcp_forget_and_headless_smoke() {
         "mdm --headless failed: {}",
         String::from_utf8_lossy(&headless_out.stderr)
     );
+
+    // 5. `--bench-first-paint` creates real MainWindow + D2D frame, prints QPC & working set metrics, exits 0
+    let bench_out = Command::new(mdm_exe)
+        .args([
+            "--shihab-config-dir",
+            cfg_dir.path.to_str().unwrap(),
+            "--bench-first-paint",
+        ])
+        .output()
+        .expect("spawn mdm --bench-first-paint");
+    assert!(
+        bench_out.status.success(),
+        "mdm --bench-first-paint failed: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let bench_stdout = String::from_utf8(bench_out.stdout).expect("utf8 bench stdout");
+    let first_paint_ms: f64 = bench_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("FIRST_PAINT_MS="))
+        .expect("FIRST_PAINT_MS line")
+        .trim()
+        .parse()
+        .expect("FIRST_PAINT_MS float");
+    let working_set_mib: f64 = bench_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("WORKING_SET_MIB="))
+        .expect("WORKING_SET_MIB line")
+        .trim()
+        .parse()
+        .expect("WORKING_SET_MIB float");
+    assert!(first_paint_ms >= 0.0 && first_paint_ms.is_finite());
+    assert!(working_set_mib > 0.1 && working_set_mib.is_finite());
+
+    // 6. Full GUI mode (`--shihab-minimized --shihab-auto-close-ms 250`) runs STA message loop + servers cleanly
+    let gui_out = Command::new(mdm_exe)
+        .args([
+            "--shihab-config-dir",
+            cfg_dir.path.to_str().unwrap(),
+            "--shihab-minimized",
+            "--shihab-auto-close-ms",
+            "250",
+        ])
+        .output()
+        .expect("spawn mdm full GUI");
+    assert!(
+        gui_out.status.success(),
+        "mdm full GUI failed: {}",
+        String::from_utf8_lossy(&gui_out.stderr)
+    );
 }

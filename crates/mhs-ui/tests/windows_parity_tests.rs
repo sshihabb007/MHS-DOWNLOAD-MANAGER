@@ -1,0 +1,930 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use mhs_app::{
+    DownloadRowView, EngineCommand, GitHubReleaseAsset, InstallMode, QueueSummaryView, UiSnapshot,
+    UpdateCheckResult,
+};
+use mhs_core::models::{
+    AppConfig, DownloadStatus, PairedRemoteDevice, SegmentChunk, SiteLoginCredential,
+};
+use mhs_core::secret::SecretString;
+use mhs_storage::ThemeRegistry;
+use mhs_ui::widgets::{DrawList, MemoryClipboard, PieceState, SpeedUnit};
+use mhs_ui::windows::{
+    AboutDialog, AddDownloadDialog, AddDownloadMode, AutoUpdaterDialog, AutoUpdaterStage,
+    BatchDownloadDialog, BrowserIntegrationModal, CategoryEditorModal, ChecksumToolDialog,
+    CompletionPopupDialog, CrashRecoveryDialog, CreateTorrentDialog, CustomThemeWcagModal,
+    DebridAccountModal, DeleteConfirmDialog, DialogId, DropTargetState, DuplicateCheckResult,
+    FileTypesExclusionsModal, FloatingDropTarget, ImportExportDialog, LanRemotePairingDialog,
+    MAX_BATCH_URLS, MainWindow, MainWindowConfig, MainWindowController, MediaHelpersDialog,
+    MediaHelpersTab, NetworkDiagnosticsDialog, OptionsDialog, OptionsOutcome, OptionsTab,
+    ProgressDialog, ProgressTab, PropertiesDialog, ProxyBypassModal, QuickAddDialog,
+    RegistrationDialog, RepaintTimerDirective, RssFeedManagerDialog, SchedulerDialog,
+    SiteGrabberDialog, SiteGrabberFilter, SiteLoginModal, SnoozeChoice, SpeedLimiterDialog,
+    SpeedTestDialog, TellAFriendDialog, TorrentInspectorDialog, TorrentInspectorTab,
+    TrayIconController, TrayIconState, TrayMenuCommand, UiRouter, run_bench_first_paint,
+    validate_hhmm, validate_port,
+};
+use mhs_ui::{RectPx, ThemePaletteRuntime};
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+};
+
+static WIN32_SOAK_LOCK: Mutex<()> = Mutex::new(());
+
+fn pump_thread_messages() {
+    let mut msg = MSG::default();
+    let mut count = 0u32;
+    while count < 256 && unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+        count += 1;
+    }
+}
+
+fn sample_row(id: &str, status: DownloadStatus, is_torrent: bool) -> DownloadRowView {
+    DownloadRowView {
+        id: id.to_string(),
+        url: format!("https://cdn.example.com/releases/{id}.zip"),
+        file_name: format!("{id}.zip"),
+        save_directory: "C:\\Users\\Test\\Downloads".to_string(),
+        category_name: if is_torrent {
+            "Torrents".to_string()
+        } else {
+            "Compressed".to_string()
+        },
+        queue_name: "Main Download Queue".to_string(),
+        status,
+        status_text: format!("{status:?}"),
+        total_bytes: 10_485_760,
+        downloaded_bytes: if status == DownloadStatus::Completed {
+            10_485_760
+        } else {
+            5_242_880
+        },
+        percent: if status == DownloadStatus::Completed {
+            100.0
+        } else {
+            50.0
+        },
+        speed_bps: if status == DownloadStatus::Downloading {
+            2_097_152.0
+        } else {
+            0.0
+        },
+        eta_seconds: if status == DownloadStatus::Downloading {
+            3
+        } else {
+            -1
+        },
+        date_added: "2026-12-04 10:00:00".to_string(),
+        last_try_date: "2026-12-04 10:00:00".to_string(),
+        checksum_status: String::new(),
+        expected_checksum: String::new(),
+        computed_checksum: String::new(),
+        sha256_hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        is_active: matches!(
+            status,
+            DownloadStatus::Downloading | DownloadStatus::Connecting | DownloadStatus::Rebuilding
+        ),
+        is_private: false,
+        is_hls: false,
+        is_torrent,
+        is_ytdlp: false,
+        is_gallery: false,
+        resume_supported: true,
+        max_connections: 8,
+        use_item_speed_limit: false,
+        item_speed_limit_kb: 512,
+        server_ip: "93.184.216.34".to_string(),
+        server_country_code: "US".to_string(),
+        torrent_uploaded_bytes: if is_torrent { 1_048_576 } else { 0 },
+        torrent_upload_speed_bps: if is_torrent { 131_072.0 } else { 0.0 },
+        torrent_active_peers: if is_torrent { 14 } else { 0 },
+        torrent_listen_port: if is_torrent { 51413 } else { 0 },
+        active_workers: if status == DownloadStatus::Downloading {
+            4
+        } else {
+            0
+        },
+        segments: vec![
+            SegmentChunk {
+                segment_index: 0,
+                start_byte: 0,
+                end_byte: 5_242_879,
+                downloaded_bytes: 5_242_880,
+                segment_state: "completed".to_string(),
+                ..Default::default()
+            },
+            SegmentChunk {
+                segment_index: 1,
+                start_byte: 5_242_880,
+                end_byte: 10_485_759,
+                downloaded_bytes: 1_048_576,
+                segment_state: "downloading".to_string(),
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+fn sample_snapshot(active_count: usize) -> UiSnapshot {
+    let mut items = vec![
+        sample_row("done-001", DownloadStatus::Completed, false),
+        sample_row("paused-002", DownloadStatus::Paused, false),
+    ];
+    for idx in 0..active_count {
+        items.push(sample_row(
+            &format!("active-{idx}"),
+            DownloadStatus::Downloading,
+            idx % 2 == 1,
+        ));
+    }
+    UiSnapshot {
+        generation: 42,
+        total_count: items.len(),
+        active_count,
+        queued_count: 1,
+        paused_count: 1,
+        completed_count: 1,
+        error_count: 0,
+        global_speed_bps: (active_count as f64) * 2_097_152.0,
+        active_socket_count: active_count * 4,
+        queues: vec![
+            QueueSummaryView {
+                queue_name: "Main Download Queue".to_string(),
+                is_running: active_count > 0,
+                max_concurrent_files: 4,
+                total_items: items.len(),
+                active_items: active_count,
+                queued_items: 1,
+                paused_items: 1,
+                completed_items: 1,
+                error_items: 0,
+                enable_scheduled_start: false,
+                start_time_hhmm: "01:00".to_string(),
+                enable_scheduled_stop: false,
+                stop_time_hhmm: "07:00".to_string(),
+                enable_periodic_sync: false,
+            },
+            QueueSummaryView {
+                queue_name: "Synchronization Queue".to_string(),
+                is_running: false,
+                max_concurrent_files: 2,
+                total_items: 0,
+                active_items: 0,
+                queued_items: 0,
+                paused_items: 0,
+                completed_items: 0,
+                error_items: 0,
+                enable_scheduled_start: false,
+                start_time_hhmm: "02:00".to_string(),
+                enable_scheduled_stop: false,
+                stop_time_hhmm: "06:00".to_string(),
+                enable_periodic_sync: true,
+            },
+        ],
+        free_disk_bytes: 120 * 1024 * 1024 * 1024,
+        items,
+        ..Default::default()
+    }
+}
+
+// ============================================================================
+// Suite 1: All 11 Options Tabs + 7 Sub-Modals + Cancel Deep-Copy Rollback
+// ============================================================================
+#[test]
+fn options_11_tabs_and_7_submodals_cancel_rollback_and_apply() {
+    assert_eq!(OptionsTab::ALL.len(), 11);
+
+    let mut live_cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    let baseline = live_cfg.clone();
+
+    // 1. Open OptionsDialog, mutate every single one of the 11 tabs + all 7 sub-modals, then CANCEL!
+    let mut dlg = OptionsDialog::new(&live_cfg, None);
+    for (idx, tab) in OptionsTab::ALL.iter().enumerate() {
+        dlg.select_tab(*tab);
+        assert_eq!(dlg.active_tab(), *tab);
+        assert_eq!(dlg.tab_strip.selected_index(), idx);
+    }
+
+    // Mutate across all 11 tabs in draft only:
+    dlg.draft.monitor_clipboard = true; // Tab 1: General
+    dlg.draft.default_max_connections = 64; // Tab 2: Connection
+    dlg.draft.allow_more_than_32_connections = true;
+    dlg.draft.auto_extract_archives = true; // Tab 3: Save To / Categories
+    dlg.draft.use_http_proxy = true; // Tab 4: Proxy / VPN
+    dlg.draft.proxy_address = "10.20.30.40".to_string();
+    dlg.draft.proxy_port = 8888;
+    dlg.draft.dns_mode = "EncryptedDoH".to_string(); // Tab 5: DNS & Privacy
+    dlg.draft.site_logins.push(SiteLoginCredential {
+        server_pattern: "members.example.com".to_string(),
+        user_name: "alice".to_string(),
+        password: SecretString::new_plain("secret".to_string()),
+        ..Default::default()
+    }); // Tab 6: Site Logins
+    dlg.draft.local_bridge_port = 45880; // Tab 7: Browser Integration
+    dlg.draft.torrent_listen_port = 51415; // Tab 8: BitTorrent
+    dlg.draft.play_sound_complete = true; // Tab 9: Media & Debrid
+    dlg.draft.theme_name = "Midnight Nord".to_string(); // Tab 10: Appearance & Themes
+    dlg.draft.ui_scale_percent = 125;
+    dlg.draft.remote_web_enabled = true; // Tab 11: Advanced & Automation
+
+    // Exercise all 7 sub-modals against the draft:
+    let mut login_modal = SiteLoginModal::new(None);
+    login_modal.server_input.set_text("dl.example.org");
+    login_modal.user_input.set_text("bob");
+    login_modal.password_input.set_text("pw123");
+    login_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply site login modal");
+
+    let mut cat_modal = CategoryEditorModal::new(None, &PathBuf::from("C:\\Downloads"));
+    cat_modal.name_input.set_text("ISOs");
+    cat_modal.extensions_input.set_text("iso img");
+    cat_modal.folder_input.set_text("C:\\Downloads\\ISOs");
+    cat_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply category modal");
+
+    let mut proxy_modal = ProxyBypassModal::new(&dlg.draft);
+    proxy_modal
+        .excluded_sites_input
+        .set_text("localhost *.corp.internal");
+    proxy_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply proxy bypass modal");
+
+    let mut filetypes_modal = FileTypesExclusionsModal::new(&dlg.draft);
+    filetypes_modal.extensions_input.set_text("zip rar iso");
+    filetypes_modal.capture_min_size_kb = 1024;
+    filetypes_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply filetypes modal");
+
+    let mut debrid_modal = DebridAccountModal::new("Real-Debrid", None);
+    debrid_modal.enabled.checked = true;
+    debrid_modal.username_input.set_text("debrid_user");
+    debrid_modal.token_input.set_text("tok_123456");
+    debrid_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply debrid modal");
+
+    let mut browser_modal = BrowserIntegrationModal::new(&dlg.draft);
+    browser_modal.prevent_key = "Ctrl".to_string();
+    browser_modal.force_key = "Shift+Alt".to_string();
+    browser_modal.min_video_kb = 500;
+    browser_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply browser integration modal");
+
+    // Low contrast custom theme MUST fail closed WCAG check!
+    let mut bad_theme_modal = CustomThemeWcagModal::new("LowContrast");
+    bad_theme_modal.bg_main_input.set_text("#FFFFFF");
+    bad_theme_modal.text_primary_input.set_text("#EEEEEE");
+    assert!(
+        bad_theme_modal.validate_wcag().is_err(),
+        "WCAG low contrast preset must fail validation"
+    );
+    assert!(bad_theme_modal.primary_contrast_ratio().unwrap() < 4.5);
+
+    // High contrast valid custom theme passes WCAG check:
+    let mut good_theme_modal = CustomThemeWcagModal::new("OceanNight");
+    good_theme_modal.bg_main_input.set_text("#0B1622");
+    good_theme_modal.bg_card_input.set_text("#122335");
+    good_theme_modal.bg_sidebar_input.set_text("#09111B");
+    good_theme_modal.accent_input.set_text("#38BDF8");
+    good_theme_modal.text_primary_input.set_text("#F0F9FF");
+    good_theme_modal.text_secondary_input.set_text("#94A3B8");
+    good_theme_modal.grid_alt_input.set_text("#162A40");
+    good_theme_modal
+        .validate_wcag()
+        .expect("high-contrast theme passes WCAG");
+    assert!(good_theme_modal.primary_contrast_ratio().unwrap() >= 4.5);
+    assert!(good_theme_modal.wcag_status_label().contains("PASS"));
+    good_theme_modal
+        .apply_to_draft(&mut dlg.draft)
+        .expect("apply custom theme modal");
+
+    // Cancel discards ALL draft edits cleanly -> zero mutations on live_cfg!
+    let outcome = dlg.cancel();
+    assert!(matches!(outcome, OptionsOutcome::Cancelled));
+    assert_eq!(
+        live_cfg, baseline,
+        "Cancel must leave live AppConfig completely unchanged"
+    );
+
+    // 2. Apply emits EngineCommand::UpdateConfig with validated mutations!
+    let mut dlg2 = OptionsDialog::new(&live_cfg, None);
+    dlg2.draft.theme_name = "Midnight Nord".to_string();
+    dlg2.draft.ui_scale_percent = 125;
+    dlg2.draft.proxy_port = 99999;
+    assert!(dlg2.apply().is_err(), "invalid proxy port must fail apply");
+    dlg2.draft.proxy_port = 8080;
+
+    let cmd = dlg2.apply().expect("valid draft applies cleanly");
+    match cmd {
+        EngineCommand::UpdateConfig(updated) => {
+            assert_eq!(updated.theme_name, "Midnight Nord");
+            assert_eq!(updated.ui_scale_percent, 125);
+            live_cfg = *updated;
+        }
+        other => panic!("expected EngineCommand::UpdateConfig, got {other:?}"),
+    }
+    assert_ne!(live_cfg, baseline);
+    assert_eq!(live_cfg.theme_name, "Midnight Nord");
+
+    // Verify DrawList renders without panic for each of the 11 tabs using ThemePaletteRuntime
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let mut dl = DrawList::new();
+    for tab in OptionsTab::ALL {
+        dlg2.select_tab(tab);
+        dl.clear();
+        dlg2.build_draw_list(
+            mhs_ui::RectF::new(20.0, 20.0, 680.0, 560.0),
+            &palette,
+            &mut dl,
+        )
+        .expect("render options tab");
+        assert!(!dl.commands().is_empty());
+    }
+}
+
+// ============================================================================
+// Suite 2: All 20+ Dialog Families Instantiate, Validate, Render & Emit Commands
+// ============================================================================
+#[test]
+fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
+    let mut cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let bounds = mhs_ui::RectF::new(10.0, 10.0, 760.0, 540.0);
+    let base_dir = PathBuf::from("C:\\Users\\Test\\Downloads");
+    let mut dl = DrawList::new();
+
+    // Common invalid validator assertions
+    assert!(validate_port(0).is_err());
+    assert!(validate_port(65536).is_err());
+    assert!(validate_port(8463).is_ok());
+    assert!(validate_hhmm("25:99").is_err());
+    assert!(validate_hhmm("abc").is_err());
+    assert_eq!(validate_hhmm("7:5").unwrap(), "07:05");
+
+    // 1. AddDownloadDialog (Add & Edit + Duplicate check + category auto-match)
+    let mut add_dlg = AddDownloadDialog::new_add(&cfg, Some("javascript:alert(1)"), &base_dir);
+    assert!(
+        add_dlg.validate(&cfg).is_err(),
+        "javascript: scheme must fail"
+    );
+    add_dlg
+        .url_input
+        .set_text("https://cdn.example.com/archive.zip");
+    add_dlg.auto_match_category_and_path(&cfg, &base_dir);
+    assert_eq!(add_dlg.selected_category(), "Compressed");
+    let existing = [sample_row("existing-1", DownloadStatus::Completed, false)];
+    let mut dup_dlg = AddDownloadDialog::new_add(
+        &cfg,
+        Some("https://cdn.example.com/releases/existing-1.zip"),
+        &base_dir,
+    );
+    assert!(matches!(
+        dup_dlg.check_duplicate(&existing),
+        DuplicateCheckResult::DuplicateCompleted { .. }
+    ));
+    let add_cmd = add_dlg
+        .to_engine_command(true, &cfg, &base_dir)
+        .expect("valid add download command");
+    assert!(matches!(add_cmd, EngineCommand::AddDownload(_)));
+    let edit_dlg = AddDownloadDialog::new_edit(&existing[0], &cfg);
+    assert!(matches!(
+        edit_dlg.mode,
+        AddDownloadMode::EditDownload { .. }
+    ));
+    dl.clear();
+    add_dlg.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(!dl.commands().is_empty());
+
+    // 2. ProgressDialog (3+3 tabs, unit toggle, speed limit validation, pause/resume/cancel)
+    let tor_row = sample_row("tor-1", DownloadStatus::Downloading, true);
+    let mut prog = ProgressDialog::new(&tor_row, SpeedUnit::MegaBytesPerSec);
+    assert_eq!(prog.tabs.tabs().len(), 6, "torrent row exposes 3+3=6 tabs");
+    prog.update_from_row(&tor_row, Some(&[PieceState::Completed, PieceState::Active]));
+    assert_eq!(prog.toggle_speed_unit(), SpeedUnit::MegaBitsPerSec);
+    assert!(prog.set_item_speed_limit_kbps(0).is_err());
+    assert!(prog.set_item_speed_limit_kbps(512).is_ok());
+    assert!(matches!(prog.pause_command(), EngineCommand::Pause { .. }));
+    assert!(matches!(
+        prog.resume_command(),
+        EngineCommand::Resume { .. }
+    ));
+    assert!(matches!(
+        prog.cancel_command(false),
+        EngineCommand::Remove { .. }
+    ));
+    prog.select_tab(ProgressTab::Files);
+    dl.clear();
+    prog.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(!dl.commands().is_empty());
+
+    // 3. PropertiesDialog (validate bad URL, copy hash, render)
+    let mut props = PropertiesDialog::new(&tor_row, &cfg);
+    props.url_input.set_text("file:///C:/Windows/win.ini");
+    assert!(props.validate(&cfg).is_err());
+    props
+        .url_input
+        .set_text("https://cdn.example.com/releases/tor-1.zip");
+    assert!(props.validate(&cfg).is_ok());
+    let mut clip = MemoryClipboard::default();
+    assert!(props.copy_hash_to_clipboard(&mut clip));
+    assert_eq!(clip.text(), tor_row.sha256_hex);
+    dl.clear();
+    props.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(!dl.commands().is_empty());
+
+    // 4. AboutDialog
+    let about = AboutDialog::new(&cfg, false, 12);
+    dl.clear();
+    about.build_draw_list(bounds, &palette, &mut dl).unwrap();
+    assert!(dl.contains_text("Mehedi Hasan Shihab"));
+
+    // 5. QuickAddDialog
+    let mut quick = QuickAddDialog::new();
+    quick.url_input.set_text("javascript:alert(1)");
+    assert!(quick.to_engine_command(&cfg, &base_dir).is_err());
+    quick.url_input.set_text("https://example.org/file.exe");
+    assert!(matches!(
+        quick.to_engine_command(&cfg, &base_dir).unwrap(),
+        EngineCommand::AddDownload(_)
+    ));
+    dl.clear();
+    quick.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 6. SpeedLimiterDialog
+    let mut lim = SpeedLimiterDialog::new(false, 2048);
+    lim.enabled.checked = true;
+    lim.limit_input.set_text("0");
+    assert!(lim.to_engine_command().is_err());
+    lim.limit_input.set_text("4096");
+    assert!(matches!(
+        lim.to_engine_command().unwrap(),
+        EngineCommand::SetGlobalSpeedLimit {
+            enabled: true,
+            limit_kbps: 4096
+        }
+    ));
+    dl.clear();
+    lim.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 7. CompletionPopupDialog
+    let mut comp = CompletionPopupDialog::new(vec![existing[0].clone()], &cfg);
+    comp.set_snooze(SnoozeChoice::UntilRestart, &mut cfg);
+    assert_eq!(cfg.complete_dialog_snooze_until_utc, "RESTART");
+    comp.set_snooze(SnoozeChoice::NoSnooze, &mut cfg);
+    assert!(cfg.complete_dialog_snooze_until_utc.is_empty());
+    dl.clear();
+    comp.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 8. DeleteConfirmDialog
+    let mut del_dlg = DeleteConfirmDialog::new(vec![existing[0].clone()], false);
+    del_dlg.also_delete_disk_files.checked = true;
+    let del_cmds = del_dlg.to_engine_commands();
+    assert_eq!(del_cmds.len(), 1);
+    assert!(matches!(
+        del_cmds[0],
+        EngineCommand::Remove {
+            delete_file: true,
+            ..
+        }
+    ));
+
+    // 9. RegistrationDialog & 10. TellAFriendDialog
+    let reg = RegistrationDialog::new(&cfg);
+    assert!(matches!(
+        reg.check_updates_command(),
+        EngineCommand::TriggerUpdateCheck
+    ));
+    let mut tell = TellAFriendDialog::new(&cfg);
+    assert!(tell.copy_link(&mut clip));
+    assert!(clip.text().contains("github.com"));
+
+    // 11. SchedulerDialog
+    let mut sched = SchedulerDialog::new(&cfg, &existing);
+    sched.start_time_input.set_text("99:99");
+    assert!(sched.validate_selected().is_err());
+    sched.start_time_input.set_text("02:30");
+    sched.stop_time_input.set_text("06:45");
+    sched.once_date_input.set_text("2026-12-31");
+    assert!(sched.apply_to_config(&mut cfg).is_ok());
+    dl.clear();
+    sched.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 12. BatchDownloadDialog + 13. SiteGrabberDialog + 14. ImportExportDialog
+    let grab = SiteGrabberDialog::new("https://example.org/files/");
+    assert_eq!(SiteGrabberFilter::ALL.len(), 6);
+    dl.clear();
+    grab.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    let ie = ImportExportDialog::new(&existing);
+    let ef2 = ie.export_ef2_text();
+    let parsed_ef2 = ImportExportDialog::import_text(&ef2).expect("parse exported ef2");
+    assert_eq!(parsed_ef2.len(), 1);
+    assert_eq!(parsed_ef2[0].url, existing[0].url);
+    assert!(matches!(
+        ie.to_engine_command(false).unwrap(),
+        EngineCommand::AddBatch(_)
+    ));
+
+    // 15. TorrentInspectorDialog (3 tabs + selective files + 512-bucket PieceMap)
+    let mut tor_insp = TorrentInspectorDialog::new(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
+    );
+    tor_insp.select_tab(TorrentInspectorTab::PeersTrackersPieceMap);
+    tor_insp.pieces = vec![
+        PieceState::Completed,
+        PieceState::Active,
+        PieceState::Missing,
+    ];
+    assert!(matches!(
+        tor_insp.to_engine_command(true, &cfg).unwrap(),
+        EngineCommand::AddDownload(_)
+    ));
+    dl.clear();
+    tor_insp.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 16. CreateTorrentDialog
+    let mut ctor = CreateTorrentDialog::new();
+    assert!(ctor.validate().is_err(), "empty source path must fail");
+    ctor.source_path_input.set_text("C:\\temp\\payload.iso");
+    ctor.output_path_input
+        .set_text("C:\\temp\\payload.iso.torrent");
+    assert!(ctor.validate().is_ok());
+    dl.clear();
+    ctor.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 17. MediaHelpersDialog (3 tabs + 4 managed helpers)
+    let mut media = MediaHelpersDialog::new(&base_dir);
+    assert_eq!(media.helper_rows.len(), 4);
+    media.select_tab(MediaHelpersTab::ManagedHelpers);
+    dl.clear();
+    media.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 18. RssFeedManagerDialog
+    let mut rss = RssFeedManagerDialog::new(&cfg);
+    assert!(rss.add_feed("ftp://bad-feed", "*", "", 30).is_err());
+    rss.add_feed("https://example.com/feed.xml", "*.mkv", "sample", 15)
+        .expect("valid RSS feed");
+    assert_eq!(rss.feeds.len(), 1);
+    assert!(matches!(
+        rss.apply_config(&cfg),
+        EngineCommand::UpdateConfig(_)
+    ));
+
+    // 19. LanRemotePairingDialog (QR matrix + 8-digit pairing + 10-min countdown + device revoke)
+    cfg.paired_remote_devices.push(PairedRemoteDevice {
+        device_id: "dev-1".to_string(),
+        device_name: "Pixel".to_string(),
+        token_hash: "abc".to_string(),
+        paired_date: "2026-12-04 10:00:00".to_string(),
+        last_seen_ip: "192.168.1.40".to_string(),
+        ..Default::default()
+    });
+    let mut pairing = LanRemotePairingDialog::new(&mut cfg);
+    assert_eq!(pairing.pairing_code.len(), 8);
+    assert!(!pairing.qr_matrix.is_empty());
+    assert!(pairing.countdown_seconds_remaining() > 0);
+    assert!(pairing.revoke_device("dev-1"));
+    assert!(pairing.paired_devices.is_empty());
+    dl.clear();
+    pairing.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // 20. NetworkDiagnosticsDialog + 21. SpeedTestDialog + 22. ChecksumToolDialog + 23. CrashRecoveryDialog
+    let diag = NetworkDiagnosticsDialog::new(&cfg, true);
+    dl.clear();
+    diag.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    let mut spd_test = SpeedTestDialog::new();
+    spd_test.test_url_input.set_text("javascript:bad");
+    assert!(spd_test.validate().is_err());
+    spd_test
+        .test_url_input
+        .set_text("https://speed.cloudflare.com/__down?bytes=10485760");
+    assert!(spd_test.validate().is_ok());
+
+    let mut cksum = ChecksumToolDialog::new();
+    assert!(cksum.verify_file().is_err());
+
+    let crash = CrashRecoveryDialog::new(vec![existing[0].clone()]);
+    assert_eq!(crash.resume_all_commands().len(), 1);
+
+    // 24. AutoUpdaterDialog
+    let upd_info = UpdateCheckResult {
+        ok: true,
+        update_available: true,
+        current_version: "2.0.0".to_string(),
+        latest_version: "2.1.0".to_string(),
+        tag_name: "v2.1.0".to_string(),
+        release_title: "v2.1.0".to_string(),
+        release_notes: "Faster D2D UI & QUIC".to_string(),
+        html_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v2.1.0"
+            .to_string(),
+        published_at: "2026-12-04T00:00:00Z".to_string(),
+        is_prerelease: false,
+        install_mode: InstallMode::Portable,
+        primary_asset: Some(GitHubReleaseAsset {
+            name: "mdm-portable.zip".to_string(),
+            browser_download_url: "https://github.com/test/mdm.zip".to_string(),
+            size: 12_582_912,
+            content_type: "application/zip".to_string(),
+            digest: String::new(),
+        }),
+        sha256_sums_asset: None,
+        extension_zip_asset: None,
+        error_message: String::new(),
+    };
+    let mut updater = AutoUpdaterDialog::new(upd_info);
+    updater.start_install_and_restart();
+    assert!(matches!(
+        updater.stage,
+        AutoUpdaterStage::Downloading { .. }
+    ));
+    assert!(matches!(
+        updater.skip_this_version(&mut cfg),
+        EngineCommand::UpdateConfig(_)
+    ));
+    assert_eq!(cfg.skipped_update_version, "2.1.0");
+    dl.clear();
+    updater.build_draw_list(bounds, &palette, &mut dl).unwrap();
+
+    // Ensure UiRouter opens and renders every DialogId cleanly
+    let mut router = UiRouter::new();
+    for id in [
+        DialogId::AddDownload,
+        DialogId::About,
+        DialogId::QuickAdd,
+        DialogId::SpeedLimiter,
+        DialogId::Registration,
+        DialogId::TellAFriend,
+        DialogId::Options,
+        DialogId::Scheduler,
+        DialogId::BatchDownload,
+        DialogId::SiteGrabber,
+        DialogId::ImportExport,
+        DialogId::TorrentInspector,
+        DialogId::CreateTorrent,
+        DialogId::MediaHelpers,
+        DialogId::RssFeedManager,
+        DialogId::LanRemotePairing,
+        DialogId::NetworkDiagnostics,
+        DialogId::SpeedTest,
+        DialogId::ChecksumTool,
+    ] {
+        router.open(id, &cfg, None);
+        assert!(router.is_open());
+    }
+}
+
+// ============================================================================
+// Suite 3: Batch Expansion ([01-05], [a-c], and MAX_BATCH_URLS = 5_000 Cap)
+// ============================================================================
+#[test]
+fn batch_expansion_padded_numeric_alphabetic_and_oversized_cap() {
+    let urls = BatchDownloadDialog::expand_pattern("https://cdn.example.com/archive_[01-05].zip")
+        .expect("padded numeric expansion");
+    assert_eq!(
+        urls,
+        vec![
+            "https://cdn.example.com/archive_01.zip",
+            "https://cdn.example.com/archive_02.zip",
+            "https://cdn.example.com/archive_03.zip",
+            "https://cdn.example.com/archive_04.zip",
+            "https://cdn.example.com/archive_05.zip",
+        ]
+    );
+
+    let alpha = BatchDownloadDialog::expand_pattern("https://cdn.example.com/part_[a-c].bin")
+        .expect("alphabetic expansion");
+    assert_eq!(
+        alpha,
+        vec![
+            "https://cdn.example.com/part_a.bin",
+            "https://cdn.example.com/part_b.bin",
+            "https://cdn.example.com/part_c.bin",
+        ]
+    );
+
+    // Undersized / reversed / invalid scheme fails closed
+    assert!(BatchDownloadDialog::expand_pattern("https://cdn.example.com/p_[05-01].bin").is_err());
+    assert!(BatchDownloadDialog::expand_pattern("javascript:alert([01-03])").is_err());
+
+    // Oversized cap (> MAX_BATCH_URLS = 5_000) MUST fail closed cleanly!
+    assert_eq!(MAX_BATCH_URLS, 5_000);
+    let err = BatchDownloadDialog::expand_pattern("https://cdn.example.com/f_[0001-99999].zip")
+        .expect_err("oversized batch range must fail closed");
+    assert!(err.contains("5000") || err.contains("exceed") || err.contains("limit"));
+}
+
+// ============================================================================
+// Suite 4: MainWindowController Active/Idle Zero-Timer Policy & 600ms Coalescing
+// ============================================================================
+#[test]
+fn main_window_controller_zero_idle_timers_600ms_coalescing_tray_and_drop() {
+    let cfg = AppConfig::default();
+    let mut ctrl = MainWindowController::new(&cfg);
+
+    // Visible + 0 active -> timer stopped!
+    let idle_snap = sample_snapshot(0);
+    assert_eq!(
+        ctrl.sync_from_snapshot(&idle_snap, &cfg),
+        RepaintTimerDirective::Unchanged
+    );
+    assert!(!ctrl.should_run_repaint_timer());
+
+    // Active download while visible -> 60 Hz timer starts!
+    let active_snap = sample_snapshot(2);
+    assert_eq!(
+        ctrl.sync_from_snapshot(&active_snap, &cfg),
+        RepaintTimerDirective::Start60Hz
+    );
+    assert!(ctrl.should_run_repaint_timer());
+
+    // Minimize or hide to tray even while active -> timer STOPS immediately (zero idle wakeups!)
+    assert_eq!(
+        ctrl.set_window_visibility(true, true),
+        RepaintTimerDirective::Stop
+    );
+    assert!(!ctrl.should_run_repaint_timer());
+    assert_eq!(
+        ctrl.set_window_visibility(false, false),
+        RepaintTimerDirective::Unchanged
+    );
+    assert!(!ctrl.should_run_repaint_timer());
+
+    // Restore visible while still active -> timer restarts
+    assert_eq!(
+        ctrl.set_window_visibility(true, false),
+        RepaintTimerDirective::Start60Hz
+    );
+    assert!(ctrl.should_run_repaint_timer());
+
+    // Drop to 0 active -> timer stops!
+    assert_eq!(
+        ctrl.sync_from_snapshot(&idle_snap, &cfg),
+        RepaintTimerDirective::Stop
+    );
+    assert!(!ctrl.should_run_repaint_timer());
+
+    // 600 ms completion popup coalescing!
+    let t0 = Instant::now();
+    ctrl.on_download_completed(sample_row("f1", DownloadStatus::Completed, false), &cfg, t0);
+    assert!(
+        ctrl.poll_completion_coalesce(&cfg, t0 + Duration::from_millis(300))
+            .is_none(),
+        "must wait 600 ms coalescing window"
+    );
+    ctrl.on_download_completed(
+        sample_row("f2", DownloadStatus::Completed, false),
+        &cfg,
+        t0 + Duration::from_millis(400),
+    );
+    assert!(
+        ctrl.poll_completion_coalesce(&cfg, t0 + Duration::from_millis(700))
+            .is_none(),
+        "second completion within 600 ms resets coalesce timer cleanly"
+    );
+    let popup = ctrl
+        .poll_completion_coalesce(&cfg, t0 + Duration::from_millis(1050))
+        .expect("coalesced multi-file popup after 600 ms");
+    assert_eq!(popup.files.len(), 2);
+
+    // Tray & Floating Drop Target states
+    let mut tray = TrayIconState::new(true);
+    tray.update_from_snapshot(&active_snap, SpeedUnit::MegaBytesPerSec);
+    assert!(tray.tooltip.contains("2 active"));
+    let menu = tray.menu_entries();
+    assert!(menu.iter().any(|(cmd, _, _)| *cmd == TrayMenuCommand::Exit));
+    assert!(
+        menu.iter()
+            .any(|(cmd, _, _)| *cmd == TrayMenuCommand::Options)
+    );
+
+    let mut drop_state = DropTargetState::new(-1, -1, RectPx::new(0, 0, 1920, 1040));
+    drop_state.update_from_snapshot(&active_snap, SpeedUnit::MegaBytesPerSec);
+    assert_ne!(drop_state.speed_label, "Drop URL");
+    let mut dl = DrawList::new();
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    drop_state.build_draw_list(&palette, &mut dl);
+    assert!(!dl.commands().is_empty());
+}
+
+// ============================================================================
+// Suite 5: Real Win32 MainWindow + Tray + FloatingDropTarget Handle Soak & Bench
+// ============================================================================
+#[test]
+fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
+    let _guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let cfg = AppConfig::default();
+    let dark = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let light = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Classic Light", 125);
+    let snap = sample_snapshot(1);
+
+    // Warm up once so process-wide D3D11/DXGI/DirectWrite/Shell caches settle.
+    {
+        let mut win = MainWindow::new(
+            MainWindowConfig {
+                visible: false,
+                prefer_warp: true,
+                enable_tray: true,
+                enable_drop_target: true,
+                ..Default::default()
+            },
+            &cfg,
+            dark.clone(),
+        )
+        .expect("warmup MainWindow");
+        win.render_frame(&snap, &cfg).expect("warmup render_frame");
+        win.open_dialog(DialogId::Options, &cfg, None);
+        win.render_frame(&snap, &cfg)
+            .expect("warmup modal render_frame");
+        drop(win);
+        pump_thread_messages();
+    }
+
+    let proc_handle = unsafe { GetCurrentProcess() };
+    let gdi_before = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    let user_before = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+
+    for i in 0..8u32 {
+        let palette = if i % 2 == 0 {
+            dark.clone()
+        } else {
+            light.clone()
+        };
+        let mut win = MainWindow::new(
+            MainWindowConfig {
+                visible: false,
+                prefer_warp: true,
+                enable_tray: true,
+                enable_drop_target: true,
+                ..Default::default()
+            },
+            &cfg,
+            palette,
+        )
+        .expect("soak MainWindow");
+        win.render_frame(&snap, &cfg).expect("soak render_frame");
+        win.open_dialog(DialogId::LanRemotePairing, &cfg, None);
+        win.render_frame(&snap, &cfg)
+            .expect("soak dialog render_frame");
+        drop(win);
+        pump_thread_messages();
+
+        // Also soak standalone TrayIconController & FloatingDropTarget lifecycle cleanly
+        let dummy_drop =
+            FloatingDropTarget::new(-1, -1, dark.clone(), true).expect("soak FloatingDropTarget");
+        let _ = dummy_drop.render_frame(&dark);
+        let tray = TrayIconController::new(dummy_drop.hwnd(), true, false)
+            .expect("soak TrayIconController");
+        drop(tray);
+        drop(dummy_drop);
+        pump_thread_messages();
+    }
+
+    let gdi_after = unsafe { GetGuiResources(proc_handle, GR_GDIOBJECTS) };
+    let user_after = unsafe { GetGuiResources(proc_handle, GR_USEROBJECTS) };
+    assert_eq!(
+        gdi_after, gdi_before,
+        "GDI handle leak detected: before={gdi_before}, after={gdi_after}"
+    );
+    assert_eq!(
+        user_after, user_before,
+        "USER handle leak detected: before={user_before}, after={user_after}"
+    );
+
+    // Exercise run_bench_first_paint QPC probe directly
+    let qpc_start = mhs_ui::windows::query_performance_counter();
+    let qpc_freq = mhs_ui::windows::query_performance_frequency();
+    let bench = run_bench_first_paint(qpc_start, qpc_freq, &cfg, None)
+        .expect("run_bench_first_paint succeeds");
+    assert!(bench.first_paint_ms >= 0.0 && bench.first_paint_ms.is_finite());
+    assert!(bench.working_set_mib > 0.1 && bench.working_set_mib.is_finite());
+}

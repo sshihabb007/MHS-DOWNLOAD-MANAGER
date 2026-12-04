@@ -9,15 +9,25 @@ mhs-core.workspace = true
 mhs-win32.workspace = true
 mhs-storage.workspace = true
 mhs-app.workspace = true
+mhs-servers.workspace = true
 taffy.workspace = true
+qrcode.workspace = true
+url.workspace = true
+chrono.workspace = true
+tokio.workspace = true
 windows = { workspace = true, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
 ] }
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+] }
 
 [dev-dependencies]
 criterion.workspace = true

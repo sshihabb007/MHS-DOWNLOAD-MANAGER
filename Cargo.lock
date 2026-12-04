@@ -1528,12 +1528,17 @@ dependencies = [
 name = "mhs-ui"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "criterion",
  "mhs-app",
  "mhs-core",
+ "mhs-servers",
  "mhs-storage",
  "mhs-win32",
+ "qrcode",
  "taffy",
+ "tokio",
+ "url",
  "windows 0.61.3",
  "windows-sys 0.59.0",
 ]
