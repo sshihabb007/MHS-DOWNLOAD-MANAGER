@@ -326,11 +326,11 @@ impl NetworkPolicyManager {
             cfg.proxy_address.trim()
         };
 
-        if (proxy_mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy)
-            && !socks_host.is_empty()
-        {
+        if proxy_mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy {
             let clean_host = sanitize_host_token(socks_host).ok_or_else(|| {
-                MhsError::InvalidUrl(format!("invalid SOCKS5 host: {socks_host:?}"))
+                MhsError::InvalidUrl(format!(
+                    "SOCKS5 proxy enabled without a valid socks_host: {socks_host:?}"
+                ))
             })?;
             let port = if cfg.socks_port > 0 && cfg.socks_port <= 65535 {
                 cfg.socks_port as u16
@@ -345,12 +345,12 @@ impl NetworkPolicyManager {
                 proxy = proxy.basic_auth(cfg.proxy_user.trim(), cfg.proxy_password.expose());
             }
             builder = builder.proxy(proxy);
-        } else if (proxy_mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
-            && !cfg.proxy_address.trim().is_empty()
-        {
+        } else if proxy_mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy {
             let raw_host = cfg.proxy_address.trim();
             let clean_host = sanitize_host_token(raw_host).ok_or_else(|| {
-                MhsError::InvalidUrl(format!("invalid HTTP proxy host: {raw_host:?}"))
+                MhsError::InvalidUrl(format!(
+                    "Manual HTTP proxy enabled without a valid proxy_address: {raw_host:?}"
+                ))
             })?;
             let port = if cfg.proxy_port > 0 && cfg.proxy_port <= 65535 {
                 cfg.proxy_port as u16
@@ -463,9 +463,11 @@ impl NetworkPolicyManager {
             cfg.proxy_address.trim()
         };
 
-        if (mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy) && !socks_host.is_empty() {
+        if mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy {
             let clean = sanitize_host_token(socks_host).ok_or_else(|| {
-                MhsError::InvalidUrl(format!("invalid SOCKS5 host: {socks_host:?}"))
+                MhsError::InvalidUrl(format!(
+                    "SOCKS5 proxy enabled without a valid socks_host: {socks_host:?}"
+                ))
             })?;
             if let Ok(ip) = clean.trim_matches(['[', ']']).parse::<IpAddr>()
                 && !binding.supports_family(IpFamily::from_addr(ip))
@@ -475,11 +477,12 @@ impl NetworkPolicyManager {
                     binding.adapter_name
                 )));
             }
-        } else if (mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
-            && !cfg.proxy_address.trim().is_empty()
-        {
+        } else if mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy {
             let clean = sanitize_host_token(cfg.proxy_address.trim()).ok_or_else(|| {
-                MhsError::InvalidUrl(format!("invalid HTTP proxy host: {:?}", cfg.proxy_address))
+                MhsError::InvalidUrl(format!(
+                    "Manual HTTP proxy enabled without a valid proxy_address: {:?}",
+                    cfg.proxy_address
+                ))
             })?;
             if let Ok(ip) = clean.trim_matches(['[', ']']).parse::<IpAddr>()
                 && !binding.supports_family(IpFamily::from_addr(ip))

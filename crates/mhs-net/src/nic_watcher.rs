@@ -208,12 +208,15 @@ pub fn bound_socket_bind_count() -> u64 {
     BOUND_SOCKET_BIND_COUNT.load(Ordering::Relaxed)
 }
 
-/// Binds a `socket2::Socket` strictly to `binding` using BOTH Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`
-/// and `socket.bind(local_ip)`, failing closed with [`MhsError::VpnKillSwitch`] on family mismatch.
-pub fn bind_socket_to_nic(
+/// Binds a `socket2::Socket` strictly to `binding` at `port` (`0` for ephemeral) using BOTH Windows
+/// `IP_UNICAST_IF`/`IPV6_UNICAST_IF` and `socket.bind((local_ip, port))`, incrementing
+/// [`bound_socket_bind_count`]. Returns `MhsError::Io` when an explicit `port > 0` collides
+/// (`AddrInUse`), and fails closed with [`MhsError::VpnKillSwitch`] on adapter/family/socket failures.
+pub fn bind_socket_to_nic_with_port(
     socket: &Socket,
     binding: &ResolvedNicBinding,
     target_family: IpFamily,
+    port: u16,
 ) -> MhsResult<()> {
     let local_ip = binding.local_ip_for(target_family)?;
     let if_index = binding.if_index_for(target_family)?;
@@ -265,15 +268,29 @@ pub fn bind_socket_to_nic(
     }
 
     socket
-        .bind(&SocketAddr::new(local_ip, 0).into())
+        .bind(&SocketAddr::new(local_ip, port).into())
         .map_err(|e| {
-            MhsError::VpnKillSwitch(format!(
-                "socket bind to '{}' ({local_ip}) failed: {e}",
-                binding.adapter_name
-            ))
+            if port > 0 && e.kind() == std::io::ErrorKind::AddrInUse {
+                MhsError::Io(e)
+            } else {
+                MhsError::VpnKillSwitch(format!(
+                    "socket bind to '{}' ({local_ip}:{port}) failed: {e}",
+                    binding.adapter_name
+                ))
+            }
         })?;
     BOUND_SOCKET_BIND_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// Binds a `socket2::Socket` strictly to `binding` using BOTH Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`
+/// and `socket.bind(local_ip)`, failing closed with [`MhsError::VpnKillSwitch`] on family mismatch.
+pub fn bind_socket_to_nic(
+    socket: &Socket,
+    binding: &ResolvedNicBinding,
+    target_family: IpFamily,
+) -> MhsResult<()> {
+    bind_socket_to_nic_with_port(socket, binding, target_family, 0)
 }
 
 /// Convenience helper binding an IPv4 `socket2::Socket` via [`bind_socket_to_nic`].

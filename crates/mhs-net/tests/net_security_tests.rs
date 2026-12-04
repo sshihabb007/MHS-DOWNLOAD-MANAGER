@@ -18,10 +18,10 @@ use mhs_net::{
     AdapterSource, DnsLookupBackend, HickorySsrfResolver, HttpRequestSpec, IpFamily,
     LoopbackPolicy, NetworkAdapterInfo, NetworkEvent, NetworkPolicyManager, NicBindingManager,
     PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
-    bind_socket_to_nic, bound_socket_bind_count, evaluate_pac_find_proxy_for_url,
-    format_country_badge_text, is_trusted_same_cluster_cookie_redirect,
-    is_unexpected_html_error_payload, lookup_geoip_code, parse_content_disposition_name,
-    parse_pac_route,
+    bind_socket_to_nic, bind_socket_to_nic_with_port, bound_socket_bind_count,
+    evaluate_pac_find_proxy_for_url, format_country_badge_text,
+    is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
+    parse_content_disposition_name, parse_pac_route,
 };
 use reqwest::Method;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -2077,4 +2077,112 @@ async fn nic_watcher_drop_safe_after_os_watcher_start() {
     clone.notify_adapter_changed();
     drop(clone);
     drop(nic);
+}
+
+#[tokio::test]
+async fn round1_empty_socks5_and_manual_proxy_fail_closed_and_port_unicast_if() {
+    // 1. SOCKS5 or Manual proxy enabled with empty/invalid host MUST fail closed (never clearnet no_proxy!)
+    for (mode, use_socks, use_http, socks_host, proxy_addr) in [
+        ("SOCKS5", false, false, "", ""),
+        ("None", true, false, "   ", ""),
+        ("Manual", false, false, "", ""),
+        ("None", false, true, "", "   "),
+        ("SOCKS5", true, false, "bad host!", ""),
+    ] {
+        let cfg = AppConfig {
+            proxy_mode: mode.to_string(),
+            use_socks_proxy: use_socks,
+            use_http_proxy: use_http,
+            socks_host: socks_host.to_string(),
+            proxy_address: proxy_addr.to_string(),
+            ..Default::default()
+        };
+        let unbound = NetworkPolicyManager::with_components(
+            cfg.clone(),
+            Arc::new(NicBindingManager::with_source(
+                "",
+                Arc::new(MockAdapterSource::new(vec![])),
+            )),
+            LoopbackPolicy::AllowLoopbackLiteral,
+        );
+        assert!(
+            matches!(unbound.build_client(), Err(MhsError::InvalidUrl(_))),
+            "expected fail-closed InvalidUrl on unbound {mode} empty proxy"
+        );
+
+        let bound = NetworkPolicyManager::with_components(
+            cfg,
+            Arc::new(NicBindingManager::with_source(
+                "VPN0",
+                Arc::new(MockAdapterSource::new(vec![make_adapter(
+                    "VPN0",
+                    true,
+                    vec![Ipv4Addr::new(10, 8, 0, 2)],
+                    17,
+                    vec![],
+                    0,
+                )])),
+            )),
+            LoopbackPolicy::Deny,
+        );
+        assert!(
+            matches!(bound.build_client(), Err(MhsError::InvalidUrl(_))),
+            "expected fail-closed InvalidUrl on VPN-bound {mode} empty proxy"
+        );
+    }
+
+    // 2. bind_socket_to_nic_with_port sets IP_UNICAST_IF for port > 0, bumps bound_socket_bind_count,
+    //    returns AddrInUse on collision, and VpnKillSwitch on family mismatch.
+    let adapters = Win32AdapterSource::new().list_adapters().unwrap();
+    if let Some(up_v4) = adapters
+        .iter()
+        .find(|a| a.is_up && !a.is_loopback && !a.ipv4_addrs.is_empty() && a.if_index_v4 > 0)
+    {
+        let binding = ResolvedNicBinding {
+            adapter_name: up_v4.name.clone(),
+            adapter_id: up_v4.adapter_id.clone(),
+            ipv4: Some(up_v4.ipv4_addrs[0]),
+            ipv6: up_v4.ipv6_addrs.first().copied(),
+            if_index_v4: up_v4.if_index_v4,
+            if_index_v6: up_v4.if_index_v6,
+        };
+        // Reserve a free port on up_v4.ipv4_addrs[0] temporarily, release, and re-bind via explicit port > 0
+        let probe = TcpListener::bind((up_v4.ipv4_addrs[0], 0)).await.unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let before = bound_socket_bind_count();
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        bind_socket_to_nic_with_port(&sock, &binding, IpFamily::V4, free_port).unwrap();
+        assert!(bound_socket_bind_count() > before);
+        assert_eq!(
+            sock.local_addr().unwrap().as_socket_ipv4().unwrap().port(),
+            free_port
+        );
+
+        let mut opt_val: u32 = 0;
+        let mut opt_len: i32 = std::mem::size_of::<u32>() as i32;
+        // SAFETY: Querying `IP_UNICAST_IF` into a valid `u32` buffer.
+        let rc = unsafe {
+            getsockopt(
+                sock.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&mut opt_val as *mut u32).cast::<u8>(),
+                &mut opt_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(opt_val, up_v4.if_index_v4);
+
+        // Collision on explicit port > 0 returns MhsError::Io(AddrInUse) (NOT masked as VpnKillSwitch!)
+        sock.listen(8).unwrap();
+        let collide = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let err =
+            bind_socket_to_nic_with_port(&collide, &binding, IpFamily::V4, free_port).unwrap_err();
+        assert!(
+            matches!(err, MhsError::Io(ref e) if e.kind() == std::io::ErrorKind::AddrInUse),
+            "expected AddrInUse on explicit port collision, got {err:?}"
+        );
+    }
 }

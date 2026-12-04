@@ -270,25 +270,31 @@ async fn resolve_effective_route(
         } else {
             cfg.proxy_address.trim()
         };
-        if let Some(host) = sanitize_host_token(raw_host) {
-            let port = if cfg.socks_port > 0 && cfg.socks_port <= 65535 {
-                cfg.socks_port as u16
-            } else {
-                1080
-            };
-            return Ok(UpstreamRoute::Socks5 {
-                host,
-                port,
-                user,
-                pass,
-            });
-        }
+        let host = sanitize_host_token(raw_host).ok_or_else(|| {
+            MhsError::InvalidUrl(format!(
+                "SOCKS5 proxy enabled without a valid socks_host: {raw_host:?}"
+            ))
+        })?;
+        let port = if cfg.socks_port > 0 && cfg.socks_port <= 65535 {
+            cfg.socks_port as u16
+        } else {
+            1080
+        };
+        return Ok(UpstreamRoute::Socks5 {
+            host,
+            port,
+            user,
+            pass,
+        });
     }
 
-    if (mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
-        && !cfg.proxy_address.trim().is_empty()
-        && let Some(host) = sanitize_host_token(&cfg.proxy_address)
-    {
+    if mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy {
+        let host = sanitize_host_token(cfg.proxy_address.trim()).ok_or_else(|| {
+            MhsError::InvalidUrl(format!(
+                "Manual HTTP proxy enabled without a valid proxy_address: {:?}",
+                cfg.proxy_address
+            ))
+        })?;
         let port = if cfg.proxy_port > 0 && cfg.proxy_port <= 65535 {
             cfg.proxy_port as u16
         } else {

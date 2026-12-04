@@ -31,9 +31,11 @@ use mhs_torrent::session::{
     AddTorrentRequest, TorrentService, inspect_torrent_bytes, parse_magnet_uri,
 };
 use mhs_torrent::telemetry::TorrentSessionStatus;
+use mhs_torrent::webseed::{MAX_PIECE_BYTES, build_webseed_file_url, fetch_webseed_piece};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_util::sync::CancellationToken;
 
 struct MockAdapterSource {
     adapters: RwLock<Vec<NetworkAdapterInfo>>,
@@ -1917,4 +1919,654 @@ async fn t14_blocklist_drops_blocked_peer_in_live_swarm() {
         0,
         "blocklisted peer IP must never be dialed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Round 1 Security, Privacy & Protocol Regression Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn t15_round1_concurrent_multipeer_swarm_cancel_safe_framing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed1_dir = tmp.path().join("seed1");
+    let seed2_dir = tmp.path().join("seed2");
+    let leech1_dir = tmp.path().join("leech1");
+    let leech2_dir = tmp.path().join("leech2");
+    for d in [&seed1_dir, &seed2_dir, &leech1_dir, &leech2_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // 12 pieces * 16 KiB = 192 KiB to heavily exercise concurrent Have / Unchoke / Block framing
+    let payload = deterministic_bytes(12 * 16 * 1024 + 513, 0x6A);
+    std::fs::write(seed1_dir.join("swarm.bin"), &payload).unwrap();
+    std::fs::write(seed2_dir.join("swarm.bin"), &payload).unwrap();
+
+    let tor_bytes = build_torrent_bytes_from_parts(
+        "swarm.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let tor_path = tmp.path().join("swarm.torrent");
+    std::fs::write(&tor_path, &tor_bytes).unwrap();
+
+    let cfg = AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    };
+    let s1_svc = make_loopback_service(cfg.clone());
+    let s2_svc = make_loopback_service(cfg.clone());
+    let l1_svc = make_loopback_service(cfg.clone());
+    let l2_svc = make_loopback_service(cfg);
+
+    let s1_h = s1_svc
+        .add_torrent(AddTorrentRequest {
+            target: Some(tor_path.to_string_lossy().into_owned()),
+            save_directory: seed1_dir,
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let s2_h = s2_svc
+        .add_torrent(AddTorrentRequest {
+            target: Some(tor_path.to_string_lossy().into_owned()),
+            save_directory: seed2_dir,
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let peers = vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), s1_h.listen_port()),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), s2_h.listen_port()),
+    ];
+
+    let l1_h = l1_svc
+        .add_torrent(AddTorrentRequest {
+            target: Some(tor_path.to_string_lossy().into_owned()),
+            save_directory: leech1_dir.clone(),
+            direct_peers: peers.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let l2_h = l2_svc
+        .add_torrent(AddTorrentRequest {
+            target: Some(tor_path.to_string_lossy().into_owned()),
+            save_directory: leech2_dir.clone(),
+            direct_peers: peers,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (r1, r2) = tokio::join!(
+        l1_svc.wait_for_completion(&l1_h.info_hash_hex, Duration::from_secs(20)),
+        l2_svc.wait_for_completion(&l2_h.info_hash_hex, Duration::from_secs(20))
+    );
+    assert_eq!(r1.unwrap().status, TorrentSessionStatus::Completed);
+    assert_eq!(r2.unwrap().status, TorrentSessionStatus::Completed);
+    assert_eq!(
+        std::fs::read(leech1_dir.join("swarm.bin")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        std::fs::read(leech2_dir.join("swarm.bin")).unwrap(),
+        payload
+    );
+
+    s1_svc.shutdown().await;
+    s2_svc.shutdown().await;
+    l1_svc.shutdown().await;
+    l2_svc.shutdown().await;
+}
+
+#[test]
+fn t16_round1_non_ascii_40_byte_btih_rejected_without_panic() {
+    // 1 ASCII + 2-byte UTF-8 'é' + 37 ASCII '0' = exact byte len 40 with non-ASCII boundary at index 1..3
+    let raw_40 = format!("a\u{00E9}{}", "0".repeat(37));
+    assert_eq!(raw_40.len(), 40);
+    let err = decode_btih_hex_or_base32(&raw_40).unwrap_err();
+    assert!(matches!(err, MhsError::InvalidUrl(_)));
+
+    let magnet = format!("magnet:?xt=urn:btih:a%C3%A9{}", "0".repeat(37));
+    let m_err = parse_magnet_uri(&magnet).unwrap_err();
+    assert!(matches!(m_err, MhsError::InvalidUrl(_)));
+
+    // 2-byte UTF-8 'é' + 30 ASCII 'A' = exact byte len 32 (non-ASCII Base32)
+    let raw_32 = format!("\u{00E9}{}", "A".repeat(30));
+    assert_eq!(raw_32.len(), 32);
+    let b32_err = decode_btih_hex_or_base32(&raw_32).unwrap_err();
+    assert!(matches!(b32_err, MhsError::InvalidUrl(_)));
+}
+
+#[tokio::test]
+async fn t17_round1_empty_socks5_fails_closed_across_torrent_methods() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = deterministic_bytes(16 * 1024, 0x33);
+    let tor = build_torrent_bytes_from_parts(
+        "socks_fail.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let tor_path = tmp.path().join("socks_fail.torrent");
+    std::fs::write(&tor_path, &tor).unwrap();
+
+    let empty_socks_cfg = AppConfig {
+        proxy_mode: "SOCKS5".to_string(),
+        use_socks_proxy: true,
+        socks_host: String::new(),
+        socks_port: 1080,
+        torrent_blocklist_url: "https://example.com/blocklist.txt".to_string(),
+        ..Default::default()
+    };
+    let svc = make_loopback_service(empty_socks_cfg.clone());
+
+    assert!(matches!(
+        svc.inspect_target("https://example.com/test.torrent").await,
+        Err(MhsError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        svc.inspect_target(tor_path.to_str().unwrap()).await,
+        Err(MhsError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        svc.reload_blocklist_from_config().await,
+        Err(MhsError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        svc.add_torrent(AddTorrentRequest {
+            target: Some(tor_path.to_string_lossy().into_owned()),
+            save_directory: tmp.path().join("out"),
+            ..Default::default()
+        })
+        .await,
+        Err(MhsError::InvalidUrl(_))
+    ));
+
+    // Also verify `resume` rejects empty SOCKS5 after config update!
+    let meta = inspect_torrent_bytes(&tor, "socks_fail").unwrap();
+    let direct_svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let h = direct_svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta),
+            save_directory: tmp.path().join("resume_out"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    direct_svc.pause(&h.info_hash_hex).await.unwrap();
+    direct_svc.update_config(empty_socks_cfg);
+    assert!(matches!(
+        direct_svc.resume(&h.info_hash_hex).await,
+        Err(MhsError::InvalidUrl(_))
+    ));
+    direct_svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn t18_round1_bound_listen_port_unicast_if_live_kill_switch_and_update_config_socks5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = deterministic_bytes(16 * 1024, 0x77);
+    let tor = build_torrent_bytes_from_parts(
+        "live_ctrl.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let meta = inspect_torrent_bytes(&tor, "live_ctrl").unwrap();
+
+    // 1. Live `update_config` enabling SOCKS5 mid-seeding tears down inbound listener cleanly!
+    let seed_dir = tmp.path().join("seed_cfg");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::write(seed_dir.join("live_ctrl.bin"), &payload).unwrap();
+
+    let svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let h = svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta.clone()),
+            save_directory: seed_dir,
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let active_port = h.listen_port();
+    assert!(active_port > 0);
+    assert!(
+        TcpStream::connect(("127.0.0.1", active_port)).await.is_ok(),
+        "seeder listener must accept TCP before SOCKS5 switch"
+    );
+
+    svc.update_config(AppConfig {
+        proxy_mode: "SOCKS5".to_string(),
+        use_socks_proxy: true,
+        socks_host: "127.0.0.1".to_string(),
+        socks_port: 1080,
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut switched = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(snap) = svc.live_telemetry(&h.info_hash_hex)
+            && snap.listen_port == 0
+            && h.privacy_policy().zero_udp_leak_enforced
+        {
+            switched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        switched,
+        "mid-session update_config enabling SOCKS5 must tear down listener and enforce zero-UDP-leak"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", active_port))
+            .await
+            .is_err(),
+        "old inbound port must refuse connections after SOCKS5 switch"
+    );
+    svc.shutdown().await;
+
+    // 2. Explicit `torrent_listen_port > 0` with real Windows adapter enforces IP_UNICAST_IF
+    //    AND live VpnKillSwitchTripped cancels active seeder + closes listener!
+    let real_src = Win32AdapterSource::new();
+    if let Some(up_v4) = real_src
+        .list_adapters()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.is_up && !a.is_loopback && !a.ipv4_addrs.is_empty() && a.if_index_v4 > 0)
+    {
+        let nic_ip = up_v4.ipv4_addrs[0];
+        let probe = std::net::TcpListener::bind((nic_ip, 0)).unwrap();
+        let chosen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let vpn_dir = tmp.path().join("seed_vpn");
+        std::fs::create_dir_all(&vpn_dir).unwrap();
+        std::fs::write(vpn_dir.join("live_ctrl.bin"), &payload).unwrap();
+
+        let mock_src = Arc::new(MockAdapterSource::new(vec![up_v4.clone()]));
+        let nic = Arc::new(NicBindingManager::with_source(
+            up_v4.name.clone(),
+            mock_src.clone(),
+        ));
+        let cfg = AppConfig {
+            bound_network_adapter: up_v4.name.clone(),
+            torrent_listen_port: i32::from(chosen_port),
+            torrent_enable_dht: false,
+            torrent_enable_lsd: false,
+            ..Default::default()
+        };
+        let policy =
+            NetworkPolicyManager::with_components(cfg.clone(), nic.clone(), LoopbackPolicy::Deny);
+        let vpn_svc = TorrentService::with_policy(cfg, policy);
+
+        let binds_before = bound_socket_bind_count();
+        let vpn_h = vpn_svc
+            .add_torrent(AddTorrentRequest {
+                metadata: Some(meta),
+                save_directory: vpn_dir,
+                keep_seeding: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(vpn_h.listen_port(), chosen_port);
+        assert!(
+            bound_socket_bind_count() > binds_before,
+            "explicit torrent_listen_port > 0 must call bind_socket_to_nic_with_port (IP_UNICAST_IF)"
+        );
+
+        // Wait until seeding is active, then drop adapter -> live VpnKillSwitchTripped!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        mock_src.set_adapters(vec![make_adapter(
+            &up_v4.name,
+            false,
+            vec![],
+            up_v4.if_index_v4,
+            vec![],
+            0,
+        )]);
+        nic.notify_adapter_changed();
+
+        let ks_err = vpn_svc
+            .wait_for_completion(&vpn_h.info_hash_hex, Duration::from_secs(4))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ks_err, MhsError::VpnKillSwitch(_)),
+            "live adapter drop must fail active session with VpnKillSwitch, got {ks_err:?}"
+        );
+        let snap = vpn_svc.live_telemetry(&vpn_h.info_hash_hex).unwrap();
+        assert_eq!(snap.listen_port, 0);
+        assert!(TcpStream::connect((nic_ip, chosen_port)).await.is_err());
+        vpn_svc.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn t19_round1_webseed_content_range_path_and_max_piece_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = deterministic_bytes(16 * 1024, 0x55);
+    let tor = build_torrent_bytes_from_parts(
+        "range_check.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let meta = inspect_torrent_bytes(&tor, "range_check").unwrap();
+
+    // 1. Mismatched Content-Range on HTTP 206 must fail closed!
+    let body_bad = Arc::new(payload.clone());
+    let app = Router::new()
+        .route(
+            "/bad_range",
+            get({
+                let b = body_bad.clone();
+                move || {
+                    let b = b.clone();
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("content-range", "bytes 0-100/16384")
+                            .header("content-length", b.len().to_string())
+                            .body(Body::from((*b).clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/missing_range",
+            get(move || {
+                let b = body_bad.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-length", b.len().to_string())
+                        .body(Body::from((*b).clone()))
+                        .unwrap()
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cfg = AppConfig::default();
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy =
+        NetworkPolicyManager::with_components(cfg, nic, LoopbackPolicy::AllowLoopbackLiteral);
+    let client = policy.http_client().unwrap();
+    let cancel = CancellationToken::new();
+
+    let err_bad = fetch_webseed_piece(
+        &client,
+        &format!("http://127.0.0.1:{port}/bad_range"),
+        &meta,
+        0,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_bad, MhsError::Io(_)));
+
+    let err_missing = fetch_webseed_piece(
+        &client,
+        &format!("http://127.0.0.1:{port}/missing_range"),
+        &meta,
+        0,
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_missing, MhsError::Io(_)));
+
+    // 2. WebSeed path traversal URL segment rejection
+    assert!(matches!(
+        build_webseed_file_url("https://cdn.example.com/files/", "ok", true, "../evil.exe"),
+        Err(MhsError::PathUnsafe(_))
+    ));
+    assert!(matches!(
+        build_webseed_file_url("https://cdn.example.com/files/", "..", false, ""),
+        Err(MhsError::PathUnsafe(_))
+    ));
+
+    // 3. Oversized piece_length > MAX_PIECE_BYTES (64 MiB) rejected before allocation
+    let mut big_meta = meta.clone();
+    big_meta.piece_length = MAX_PIECE_BYTES + 1;
+    assert!(matches!(
+        fetch_webseed_piece(
+            &client,
+            &format!("http://127.0.0.1:{port}/bad_range"),
+            &big_meta,
+            0,
+            &cancel,
+        )
+        .await,
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+
+    let svc = make_loopback_service(AppConfig::default());
+    assert!(matches!(
+        svc.add_torrent(AddTorrentRequest {
+            metadata: Some(big_meta),
+            save_directory: tmp.path().join("big_out"),
+            ..Default::default()
+        })
+        .await,
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+    let oversized_tor = build_torrent_bytes_from_parts(
+        "huge_piece.bin",
+        vec![(&[][..], 16 * 1024)],
+        128 * 1024 * 1024,
+        &[0x11u8; 20],
+        false,
+        &[],
+        &[],
+    );
+    assert!(matches!(
+        inspect_torrent_bytes(&oversized_tor, "huge_piece"),
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+}
+
+#[tokio::test]
+async fn t20_round1_drop_teardown_and_safe_remove_with_reparse_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = deterministic_bytes(32 * 1024 + 7, 0x9E);
+
+    // 1. `Drop` on TorrentService cancels active seeding session and frees TCP listen port!
+    let drop_seed_dir = tmp.path().join("drop_seed");
+    std::fs::create_dir_all(&drop_seed_dir).unwrap();
+    std::fs::write(drop_seed_dir.join("drop_me.bin"), &payload).unwrap();
+    let tor_drop = build_torrent_bytes_from_parts(
+        "drop_me.bin",
+        vec![(&[][..], payload.len() as u64)],
+        16 * 1024,
+        &sha1_pieces(&payload, 16 * 1024),
+        false,
+        &[],
+        &[],
+    );
+    let meta_drop = inspect_torrent_bytes(&tor_drop, "drop_me").unwrap();
+    let drop_svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let drop_h = drop_svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta_drop),
+            save_directory: drop_seed_dir,
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let freed_port = drop_h.listen_port();
+    assert!(freed_port > 0);
+    // Keep `drop_h` alive to prove TorrentHandle doesn't leak TorrentServiceLifecycle!
+    drop(drop_svc);
+    let mut rebound = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if std::net::TcpListener::bind(("0.0.0.0", freed_port)).is_ok() {
+            rebound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        rebound,
+        "dropping TorrentService must stop listener and free port {freed_port} even while TorrentHandle exists"
+    );
+    drop(drop_h);
+
+    // 2. Post-transfer `remove(delete_data = true)` deletes files cleanly without ERROR_SHARING_VIOLATION!
+    let seed_dir = tmp.path().join("rm_seed");
+    let leech_dir = tmp.path().join("rm_leech");
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    std::fs::create_dir_all(&leech_dir).unwrap();
+    std::fs::write(seed_dir.join("drop_me.bin"), &payload).unwrap();
+    let meta_rm = inspect_torrent_bytes(&tor_drop, "drop_me").unwrap();
+
+    let s_svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let l_svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let sh = s_svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta_rm.clone()),
+            save_directory: seed_dir.clone(),
+            keep_seeding: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let lh = l_svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(meta_rm),
+            save_directory: leech_dir.clone(),
+            direct_peers: vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                sh.listen_port(),
+            )],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    l_svc
+        .wait_for_completion(&lh.info_hash_hex, Duration::from_secs(10))
+        .await
+        .unwrap();
+    l_svc.remove(&lh.info_hash_hex, true).await.unwrap();
+    s_svc.remove(&sh.info_hash_hex, true).await.unwrap();
+    assert!(!leech_dir.join("drop_me.bin").exists());
+    assert!(!seed_dir.join("drop_me.bin").exists());
+
+    // 3. `remove(delete_data = true)` returns PathUnsafe on planted NTFS junction and preserves victim!
+    let victim_dir = tmp.path().join("victim");
+    std::fs::create_dir_all(&victim_dir).unwrap();
+    std::fs::write(victim_dir.join("secret.txt"), b"DO_NOT_DELETE").unwrap();
+
+    let junc_tor = build_torrent_bytes_from_parts(
+        "bundle_dir",
+        vec![(&["sub", "item.bin"][..], 16 * 1024)],
+        16 * 1024,
+        &[0x22u8; 20],
+        false,
+        &[],
+        &[],
+    );
+    let junc_meta = inspect_torrent_bytes(&junc_tor, "bundle_dir").unwrap();
+    let junc_save = tmp.path().join("junc_save");
+    std::fs::create_dir_all(&junc_save).unwrap();
+    let junc_svc = make_loopback_service(AppConfig {
+        torrent_enable_dht: false,
+        torrent_enable_lsd: false,
+        ..Default::default()
+    });
+    let jh = junc_svc
+        .add_torrent(AddTorrentRequest {
+            metadata: Some(junc_meta),
+            save_directory: junc_save.clone(),
+            create_subfolder: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    junc_svc.pause(&jh.info_hash_hex).await.unwrap();
+
+    let root_folder = junc_save.join("bundle_dir");
+    if root_folder.exists() {
+        mhs_win32::safe_delete_dir_no_follow(&root_folder).unwrap();
+    }
+    let mklink_out = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &root_folder.to_string_lossy(),
+            &victim_dir.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mklink_out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink_out.stderr)
+    );
+
+    let rm_err = junc_svc.remove(&jh.info_hash_hex, true).await.unwrap_err();
+    assert!(
+        matches!(rm_err, MhsError::PathUnsafe(_)),
+        "expected PathUnsafe when deleting through NTFS junction, got {rm_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(victim_dir.join("secret.txt")).unwrap(),
+        b"DO_NOT_DELETE"
+    );
+    let _ = mhs_win32::safe_delete_dir_no_follow(&root_folder);
 }

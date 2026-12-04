@@ -518,9 +518,17 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 pub fn decode_btih_hex_or_base32(raw: &str) -> MhsResult<[u8; 20]> {
     let clean = raw.trim();
     if clean.len() == 40 {
+        if !clean.is_ascii() {
+            return Err(MhsError::InvalidUrl(format!(
+                "invalid non-ASCII hex BTIH: {clean:?}"
+            )));
+        }
         let mut out = [0u8; 20];
-        for i in 0..20 {
-            out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+        let (chunks, _) = clean.as_bytes().as_chunks::<2>();
+        for (slot, pair) in out.iter_mut().zip(chunks.iter()) {
+            let pair_str = std::str::from_utf8(pair)
+                .map_err(|_| MhsError::InvalidUrl(format!("invalid hex BTIH: {clean:?}")))?;
+            *slot = u8::from_str_radix(pair_str, 16)
                 .map_err(|_| MhsError::InvalidUrl(format!("invalid hex BTIH: {clean:?}")))?;
         }
         return Ok(out);

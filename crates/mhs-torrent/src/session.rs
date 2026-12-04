@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -16,9 +16,9 @@ use mhs_core::path_safety::{
 };
 use mhs_core::ssrf::is_disallowed_internal_ip;
 use mhs_net::{
-    IpFamily, LoopbackPolicy, NetworkPolicyManager, NicBindingManager, ResolvedNicBinding,
-    bind_socket_to_nic, dial_tcp_bound, format_country_badge_text, is_any_adapter_spec,
-    lookup_geoip_code,
+    IpFamily, LoopbackPolicy, NetworkEvent, NetworkPolicyManager, NicBindingManager,
+    ResolvedNicBinding, bind_socket_to_nic, bind_socket_to_nic_with_port, dial_tcp_bound,
+    format_country_badge_text, is_any_adapter_spec, lookup_geoip_code,
 };
 use mhs_win32::{
     SparsePartFile, disable_handle_inheritance, has_reparse_point_in_path,
@@ -28,9 +28,10 @@ use rand::RngCore as _;
 use reqwest::Method;
 use sha1::{Digest as _, Sha1};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -46,7 +47,7 @@ use crate::telemetry::{
     TorrentFileTelemetry, TorrentPeerTelemetry, TorrentSessionStatus, TorrentTelemetrySnapshot,
     TorrentTrackerTelemetry, downsample_piece_buckets,
 };
-use crate::webseed::fetch_webseed_piece;
+use crate::webseed::{MAX_PIECE_BYTES, fetch_webseed_piece};
 
 const MAX_TORRENT_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_LOCAL_TORRENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -249,26 +250,60 @@ struct SessionEntry {
     snapshot: RwLock<TorrentTelemetrySnapshot>,
     cancel: Mutex<CancellationToken>,
     task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    op_lock: tokio::sync::Mutex<()>,
     completion_notify: Notify,
+}
+
+struct TorrentServiceLifecycle {
+    inner: Arc<TorrentServiceInner>,
+}
+
+impl Drop for TorrentServiceLifecycle {
+    fn drop(&mut self) {
+        self.inner.cancel_all_sessions();
+    }
 }
 
 /// Asynchronous BitTorrent engine service enforcing VPN `IP_UNICAST_IF`, strict SOCKS5 zero-UDP-leak,
 /// BEP-27 privacy isolation, peer blocklist, BEP-19 WebSeed, and `.mhs.btstate` resume.
 #[derive(Clone)]
 pub struct TorrentService {
-    inner: Arc<TorrentServiceInner>,
+    lifecycle: Arc<TorrentServiceLifecycle>,
 }
 
 struct TorrentServiceInner {
     config: RwLock<AppConfig>,
+    config_tx: watch::Sender<u64>,
     policy: Arc<NetworkPolicyManager>,
     blocklist: RwLock<PeerBlocklist>,
     sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
     dht_bootstrap_override: RwLock<Vec<SocketAddr>>,
     udp_sockets_opened: AtomicU64,
+    shutdown_token: CancellationToken,
+}
+
+impl TorrentServiceInner {
+    fn cancel_all_sessions(&self) {
+        self.shutdown_token.cancel();
+        let entries: Vec<Arc<SessionEntry>> = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            entry
+                .cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+        }
+    }
 }
 
 impl TorrentService {
+    fn inner(&self) -> &Arc<TorrentServiceInner> {
+        &self.lifecycle.inner
+    }
+
     /// Creates a production [`TorrentService`] enforcing [`LoopbackPolicy::Deny`].
     pub fn new(config: AppConfig) -> Self {
         let nic = Arc::new(NicBindingManager::new(config.bound_network_adapter.clone()));
@@ -279,15 +314,19 @@ impl TorrentService {
 
     /// Creates a [`TorrentService`] backed by an explicit [`NetworkPolicyManager`].
     pub fn with_policy(config: AppConfig, policy: Arc<NetworkPolicyManager>) -> Self {
+        let (config_tx, _) = watch::channel(0u64);
+        let inner = Arc::new(TorrentServiceInner {
+            config: RwLock::new(config),
+            config_tx,
+            policy,
+            blocklist: RwLock::new(PeerBlocklist::new()),
+            sessions: Mutex::new(HashMap::new()),
+            dht_bootstrap_override: RwLock::new(Vec::new()),
+            udp_sockets_opened: AtomicU64::new(0),
+            shutdown_token: CancellationToken::new(),
+        });
         Self {
-            inner: Arc::new(TorrentServiceInner {
-                config: RwLock::new(config),
-                policy,
-                blocklist: RwLock::new(PeerBlocklist::new()),
-                sessions: Mutex::new(HashMap::new()),
-                dht_bootstrap_override: RwLock::new(Vec::new()),
-                udp_sockets_opened: AtomicU64::new(0),
-            }),
+            lifecycle: Arc::new(TorrentServiceLifecycle { inner }),
         }
     }
 
@@ -302,16 +341,24 @@ impl TorrentService {
         Self::with_policy(config, policy)
     }
 
-    /// Updates the runtime [`AppConfig`] and propagates changes to [`NetworkPolicyManager`].
+    /// Updates the runtime [`AppConfig`], propagates changes to [`NetworkPolicyManager`],
+    /// and signals active sessions to tear down affected listeners/streams and re-evaluate policy.
     pub fn update_config(&self, config: AppConfig) {
-        *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
-        self.inner.policy.update_config(config);
+        *self
+            .inner()
+            .config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = config.clone();
+        self.inner().policy.update_config(config);
+        self.inner()
+            .config_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// Replaces the active in-memory [`PeerBlocklist`].
     pub fn set_blocklist(&self, blocklist: PeerBlocklist) {
         *self
-            .inner
+            .inner()
             .blocklist
             .write()
             .unwrap_or_else(|e| e.into_inner()) = blocklist;
@@ -320,7 +367,7 @@ impl TorrentService {
     /// Sets explicit DHT bootstrap endpoints (used for isolated local BEP-5 DHT tests).
     pub fn set_dht_bootstrap_override(&self, nodes: Vec<SocketAddr>) {
         *self
-            .inner
+            .inner()
             .dht_bootstrap_override
             .write()
             .unwrap_or_else(|e| e.into_inner()) = nodes;
@@ -328,23 +375,64 @@ impl TorrentService {
 
     /// Returns cumulative UDP sockets opened by this service (must remain `0` under SOCKS5).
     pub fn udp_sockets_opened_count(&self) -> u64 {
-        self.inner.udp_sockets_opened.load(Ordering::Relaxed)
+        self.inner().udp_sockets_opened.load(Ordering::Relaxed)
+    }
+
+    /// Cancels all active torrent sessions and waits for all listeners, peers, and disk handles to stop cleanly.
+    pub async fn shutdown(&self) {
+        self.inner().shutdown_token.cancel();
+        let entries: Vec<Arc<SessionEntry>> = {
+            let mut map = self
+                .inner()
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, e)| e).collect()
+        };
+        for entry in &entries {
+            entry
+                .cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+        }
+        for entry in entries {
+            let _op_guard = entry.op_lock.lock().await;
+            self.stop_entry_task(&entry).await;
+            {
+                let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                if !matches!(
+                    snap.status,
+                    TorrentSessionStatus::Completed | TorrentSessionStatus::Error
+                ) {
+                    snap.status = TorrentSessionStatus::Stopped;
+                }
+                snap.active_peers = 0;
+                snap.download_speed_bps = 0.0;
+                snap.upload_speed_bps = 0.0;
+                snap.listen_port = 0;
+            }
+            entry.completion_notify.notify_waiters();
+        }
     }
 
     /// Loads `config.torrent_blocklist_url` (local path or `http(s)://` URL via `MhsHttpClient`).
     pub async fn reload_blocklist_from_config(&self) -> MhsResult<()> {
-        let src = self
-            .inner
+        let cfg = self
+            .inner()
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .torrent_blocklist_url
             .clone();
+        if is_socks5_configured(&cfg) {
+            validate_socks5_endpoint(&cfg)?;
+        }
+        let src = cfg.torrent_blocklist_url;
         if src.trim().is_empty() {
             self.set_blocklist(PeerBlocklist::new());
             return Ok(());
         }
-        let client = self.inner.policy.http_client()?;
+        let client = self.inner().policy.http_client()?;
         let bl = PeerBlocklist::load_from_source(&src, Some(&client)).await?;
         self.set_blocklist(bl);
         Ok(())
@@ -352,12 +440,26 @@ impl TorrentService {
 
     /// Computes effective [`SwarmPrivacyPolicy`] for `is_private` under current configuration.
     pub fn privacy_policy_for(&self, is_private: bool) -> SwarmPrivacyPolicy {
-        let cfg = self.inner.config.read().unwrap_or_else(|e| e.into_inner());
+        let cfg = self
+            .inner()
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         SwarmPrivacyPolicy::from_config_and_privacy(&cfg, is_private)
     }
 
     /// Inspects a `magnet:?`, `http(s)://` `.torrent`, or local `.torrent` path.
     pub async fn inspect_target(&self, target: &str) -> MhsResult<TorrentMetadata> {
+        let cfg = self
+            .inner()
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if is_socks5_configured(&cfg) {
+            validate_socks5_endpoint(&cfg)?;
+        }
+
         let trimmed = target.trim().trim_matches('"');
         if trimmed.is_empty() {
             return Err(MhsError::InvalidUrl("empty torrent target".into()));
@@ -376,7 +478,7 @@ impl TorrentService {
         if let Ok(parsed_url) = Url::parse(trimmed) {
             let scheme = parsed_url.scheme();
             if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                let client = self.inner.policy.http_client()?;
+                let client = self.inner().policy.http_client()?;
                 let resp = client
                     .send(mhs_net::HttpRequestSpec::new(Method::GET, trimmed))
                     .await?;
@@ -432,7 +534,18 @@ impl TorrentService {
     /// Adds and starts a torrent or magnet download/seeding session.
     pub async fn add_torrent(&self, mut req: AddTorrentRequest) -> MhsResult<TorrentHandle> {
         // Fail-closed VPN kill-switch validation before creating files or sockets.
-        let binding = self.inner.policy.nic_manager().resolve_active_binding()?;
+        let binding = self.inner().policy.nic_manager().resolve_active_binding()?;
+
+        let cfg = self
+            .inner()
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if is_socks5_configured(&cfg) {
+            validate_socks5_endpoint(&cfg)?;
+        }
 
         let meta = if let Some(m) = req.metadata.take() {
             m
@@ -446,17 +559,6 @@ impl TorrentService {
 
         if !meta.is_magnet_pending_metadata {
             validate_metadata_paths(&meta)?;
-        }
-
-        let cfg = self
-            .inner
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        if is_socks5_configured(&cfg) {
-            validate_socks5_endpoint(&cfg)?;
         }
 
         let save_dir_str = req
@@ -525,12 +627,13 @@ impl TorrentService {
             snapshot: RwLock::new(initial_snap),
             cancel: Mutex::new(CancellationToken::new()),
             task_handle: Mutex::new(None),
+            op_lock: tokio::sync::Mutex::new(()),
             completion_notify: Notify::new(),
         });
 
         {
             let mut map = self
-                .inner
+                .inner()
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -555,6 +658,7 @@ impl TorrentService {
     /// Pauses an active torrent session, flushing state to `.mhs.btstate` and closing handles.
     pub async fn pause(&self, info_hash_hex: &str) -> MhsResult<()> {
         let entry = self.get_entry(info_hash_hex)?;
+        let _op_guard = entry.op_lock.lock().await;
         self.stop_entry_task(&entry).await;
         {
             let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
@@ -569,18 +673,19 @@ impl TorrentService {
         Ok(())
     }
 
-    /// Resumes a paused or stopped torrent session (skipping already-verified pieces via `.mhs.btstate`).
-    pub async fn resume(&self, info_hash_hex: &str) -> MhsResult<()> {
-        let entry = self.get_entry(info_hash_hex)?;
-        self.stop_entry_task(&entry).await;
+    async fn resume_locked(&self, entry: &Arc<SessionEntry>) -> MhsResult<()> {
+        self.stop_entry_task(entry).await;
 
-        let binding = self.inner.policy.nic_manager().resolve_active_binding()?;
         let cfg = self
-            .inner
+            .inner()
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if is_socks5_configured(&cfg) {
+            validate_socks5_endpoint(&cfg)?;
+        }
+        let binding = self.inner().policy.nic_manager().resolve_active_binding()?;
         let is_private = entry
             .metadata
             .read()
@@ -609,13 +714,21 @@ impl TorrentService {
             snap.error_message = None;
             snap.status = TorrentSessionStatus::Queued;
         }
-        self.spawn_session_task(entry, listener_opt);
+        self.spawn_session_task(entry.clone(), listener_opt);
         Ok(())
+    }
+
+    /// Resumes a paused or stopped torrent session (skipping already-verified pieces via `.mhs.btstate`).
+    pub async fn resume(&self, info_hash_hex: &str) -> MhsResult<()> {
+        let entry = self.get_entry(info_hash_hex)?;
+        let _op_guard = entry.op_lock.lock().await;
+        self.resume_locked(&entry).await
     }
 
     /// Forces a full SHA-1 piece recheck against disk files and updates `.mhs.btstate` and telemetry.
     pub async fn force_recheck(&self, info_hash_hex: &str) -> MhsResult<()> {
         let entry = self.get_entry(info_hash_hex)?;
+        let _op_guard = entry.op_lock.lock().await;
         let was_active = {
             let status = entry
                 .snapshot
@@ -651,7 +764,7 @@ impl TorrentService {
 
         if !meta.is_magnet_pending_metadata && meta.piece_count > 0 {
             let allow_sparse = self
-                .inner
+                .inner()
                 .config
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -711,7 +824,7 @@ impl TorrentService {
         }
 
         if was_active {
-            self.resume(info_hash_hex).await?;
+            self.resume_locked(&entry).await?;
         }
         Ok(())
     }
@@ -719,16 +832,22 @@ impl TorrentService {
     /// Stops and removes a torrent session, optionally deleting downloaded files and `.mhs.btstate`.
     pub async fn remove(&self, info_hash_hex: &str, delete_data: bool) -> MhsResult<()> {
         let key = info_hash_hex.trim().to_ascii_lowercase();
-        let entry = {
+        let entry = self.get_entry(&key)?;
+        let _op_guard = entry.op_lock.lock().await;
+        {
             let mut map = self
-                .inner
+                .inner()
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key).ok_or_else(|| {
-                MhsError::NotFound(format!("torrent session not found: {info_hash_hex}"))
-            })?
-        };
+            let is_same = map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &entry));
+            if !is_same {
+                return Err(MhsError::NotFound(format!(
+                    "torrent session not found: {info_hash_hex}"
+                )));
+            }
+            map.remove(&key);
+        }
         self.stop_entry_task(&entry).await;
 
         if delete_data {
@@ -748,32 +867,54 @@ impl TorrentService {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
 
-            if let Ok(state_path) =
-                TorrentBtState::state_file_path(&root_save_dir, &meta.info_hash_hex)
-                && state_path.exists()
-                && !has_reparse_point_in_path(&state_path)
-            {
-                let _ = std::fs::remove_file(&state_path);
-            }
+            let state_path = TorrentBtState::state_file_path(&root_save_dir, &meta.info_hash_hex)?;
+            remove_file_if_present_no_follow(&state_path)?;
 
             if !meta.is_magnet_pending_metadata {
                 if meta.is_multi_file && req.create_subfolder {
-                    if root_save_dir.exists() && !has_reparse_point_in_path(&root_save_dir) {
-                        safe_delete_dir_no_follow(&root_save_dir)
-                            .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
+                    if has_reparse_point_in_path(&root_save_dir) {
+                        return Err(MhsError::PathUnsafe(format!(
+                            "unsafe NTFS reparse point in save folder during delete: {}",
+                            root_save_dir.display()
+                        )));
+                    }
+                    match std::fs::symlink_metadata(&root_save_dir) {
+                        Ok(sym) => {
+                            if sym.file_type().is_symlink() {
+                                return Err(MhsError::PathUnsafe(format!(
+                                    "refusing to delete symlink save folder: {}",
+                                    root_save_dir.display()
+                                )));
+                            }
+                            for fe in &meta.files {
+                                if fe.is_padding_file {
+                                    continue;
+                                }
+                                let fp = resolve_path_strictly_under_root(
+                                    &root_save_dir,
+                                    &fe.relative_path,
+                                )?;
+                                if has_reparse_point_in_path(&fp) {
+                                    return Err(MhsError::PathUnsafe(format!(
+                                        "unsafe NTFS reparse point in save subtree during delete: {}",
+                                        fp.display()
+                                    )));
+                                }
+                            }
+                            safe_delete_dir_no_follow(&root_save_dir)
+                                .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(MhsError::Io(e)),
                     }
                 } else {
                     for fe in &meta.files {
                         if fe.is_padding_file {
                             continue;
                         }
-                        if let Ok(fp) =
-                            resolve_path_strictly_under_root(&root_save_dir, &fe.relative_path)
-                            && fp.exists()
-                            && !has_reparse_point_in_path(&fp)
-                        {
-                            let _ = std::fs::remove_file(&fp);
-                        }
+                        let fp =
+                            resolve_path_strictly_under_root(&root_save_dir, &fe.relative_path)?;
+                        remove_file_if_present_no_follow(&fp)?;
                     }
                 }
             }
@@ -785,7 +926,7 @@ impl TorrentService {
     pub fn live_telemetry(&self, info_hash_hex: &str) -> Option<TorrentTelemetrySnapshot> {
         let key = info_hash_hex.trim().to_ascii_lowercase();
         let entry = self
-            .inner
+            .inner()
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -848,7 +989,7 @@ impl TorrentService {
 
     fn get_entry(&self, info_hash_hex: &str) -> MhsResult<Arc<SessionEntry>> {
         let key = info_hash_hex.trim().to_ascii_lowercase();
-        self.inner
+        self.inner()
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -875,15 +1016,38 @@ impl TorrentService {
     }
 
     fn spawn_session_task(&self, entry: Arc<SessionEntry>, listener: Option<TcpListener>) {
-        let cancel = CancellationToken::new();
+        let cancel = self.inner().shutdown_token.child_token();
         *entry.cancel.lock().unwrap_or_else(|e| e.into_inner()) = cancel.clone();
-        let inner = self.inner.clone();
+        let weak_inner = Arc::downgrade(self.inner());
         let entry_task = entry.clone();
         let handle = tokio::spawn(async move {
-            run_session_lifecycle(inner, entry_task.clone(), listener, cancel).await;
+            run_session_lifecycle(weak_inner, entry_task.clone(), listener, cancel).await;
             entry_task.completion_notify.notify_waiters();
         });
         *entry.task_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+}
+
+fn remove_file_if_present_no_follow(path: &Path) -> MhsResult<()> {
+    if has_reparse_point_in_path(path) {
+        return Err(MhsError::PathUnsafe(format!(
+            "unsafe NTFS reparse point detected during delete: {}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() {
+                return Err(MhsError::PathUnsafe(format!(
+                    "refusing to delete symlink path: {}",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(MhsError::Io(e)),
     }
 }
 
@@ -1496,6 +1660,32 @@ fn validate_metadata_paths(meta: &TorrentMetadata) -> MhsResult<()> {
         if !fe.is_padding_file {
             validate_relative_path_segments(&fe.relative_path)?;
         }
+        let end = fe
+            .byte_offset_in_torrent
+            .checked_add(fe.size_bytes)
+            .ok_or_else(|| MhsError::ArchiveUnsafe("torrent file byte offset overflow".into()))?;
+        if end > meta.total_size_bytes {
+            return Err(MhsError::ArchiveUnsafe(
+                "torrent file byte span exceeds total_size_bytes".into(),
+            ));
+        }
+    }
+    if !meta.is_magnet_pending_metadata {
+        if meta.piece_length == 0 || meta.piece_length > MAX_PIECE_BYTES {
+            return Err(MhsError::ArchiveUnsafe(format!(
+                "unsupported torrent piece length {} (must be 1..={MAX_PIECE_BYTES})",
+                meta.piece_length
+            )));
+        }
+        if meta.piece_count == 0
+            || meta.pieces_sha1.len() != meta.piece_count.saturating_mul(20)
+            || meta.total_size_bytes == 0
+            || meta.total_size_bytes.div_ceil(meta.piece_length) != meta.piece_count as u64
+        {
+            return Err(MhsError::ArchiveUnsafe(
+                "invalid torrent pieces_sha1 buffer or piece_count bounds".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1827,6 +2017,7 @@ impl TorrentDiskStorage {
     }
 
     fn close_all(&self) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         for (_, f) in guard.handles.drain() {
@@ -2215,18 +2406,7 @@ fn create_bound_tcp_listener(
         let _ = sock.set_reuse_address(true);
 
         if let Some(b) = binding {
-            if port == 0 {
-                bind_socket_to_nic(&sock, b, family)?;
-            } else {
-                let _ = b.if_index_for(family)?;
-                sock.bind(&SocketAddr::new(bind_ip, port).into())
-                    .map_err(|e| {
-                        MhsError::VpnKillSwitch(format!(
-                            "listener bind to '{}' ({bind_ip}:{port}) failed: {e}",
-                            b.adapter_name
-                        ))
-                    })?;
-            }
+            bind_socket_to_nic_with_port(&sock, b, family, port)?;
         } else {
             sock.bind(&SocketAddr::new(bind_ip, port).into())?;
         }
@@ -2238,7 +2418,11 @@ fn create_bound_tcp_listener(
 
     match bind_attempt(desired_port) {
         Ok(l) => Ok(l),
-        Err(_) if desired_port != 0 => bind_attempt(0),
+        Err(MhsError::Io(ref io_err))
+            if desired_port != 0 && io_err.kind() == io::ErrorKind::AddrInUse =>
+        {
+            bind_attempt(0)
+        }
         Err(e) => Err(e),
     }
 }
@@ -3344,59 +3528,129 @@ fn build_ut_metadata_response_packet(
     frame_wire_message(20, Some(peer_ut_id), &rej_bytes)
 }
 
-async fn read_wire_message(stream: &mut TcpStream) -> MhsResult<Option<(u8, Vec<u8>)>> {
-    let mut len_buf = [0u8; 4];
-    tokio::time::timeout(WIRE_IO_TIMEOUT, stream.read_exact(&mut len_buf))
-        .await
-        .map_err(|_| {
-            MhsError::Io(io::Error::new(io::ErrorKind::TimedOut, "wire read timeout"))
-        })??;
-    let msg_len = u32::from_be_bytes(len_buf) as usize;
-    if msg_len == 0 {
-        return Ok(None); // keep-alive
+enum WireFrame {
+    KeepAlive,
+    Message { id: u8, payload: Vec<u8> },
+}
+
+fn parse_next_wire_frame(buf: &[u8]) -> MhsResult<Option<(usize, WireFrame)>> {
+    if buf.len() < 4 {
+        return Ok(None);
     }
+    let msg_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     if msg_len > MAX_WIRE_MESSAGE_BYTES {
         return Err(MhsError::ArchiveUnsafe("oversized wire message".into()));
     }
-    let mut body = vec![0u8; msg_len];
-    tokio::time::timeout(WIRE_IO_TIMEOUT, stream.read_exact(&mut body))
-        .await
-        .map_err(|_| {
-            MhsError::Io(io::Error::new(io::ErrorKind::TimedOut, "wire body timeout"))
-        })??;
-    let msg_id = body[0];
-    let payload = body[1..].to_vec();
-    Ok(Some((msg_id, payload)))
+    let total = 4 + msg_len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    if msg_len == 0 {
+        return Ok(Some((total, WireFrame::KeepAlive)));
+    }
+    let id = buf[4];
+    let payload = buf[5..total].to_vec();
+    Ok(Some((total, WireFrame::Message { id, payload })))
+}
+
+async fn write_wire_all<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    data: &[u8],
+    cancel: &CancellationToken,
+) -> MhsResult<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(MhsError::Cancelled),
+        res = tokio::time::timeout(WIRE_IO_TIMEOUT, stream.write_all(data)) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(MhsError::Io(e)),
+            Err(_) => Err(MhsError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "wire write timeout",
+            ))),
+        },
+    }
+}
+
+async fn write_all_at(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Option<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        res = tokio::time::timeout_at(deadline, stream.write_all(data)) => res.ok()?.ok(),
+    }
+}
+
+async fn read_exact_at(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Option<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        res = tokio::time::timeout_at(deadline, stream.read_exact(buf)) => {
+            res.ok()?.ok()?;
+            Some(())
+        }
+    }
 }
 
 async fn fetch_magnet_metadata_from_peer(
     peer: SocketAddr,
     info_hash: &[u8; 20],
-    peer_id: &[u8; 20],
-    cfg: &AppConfig,
-    inner: &TorrentServiceInner,
-    privacy: &SwarmPrivacyPolicy,
+    ctx: &MagnetResolveCtx<'_>,
     blocklist: &PeerBlocklist,
-) -> Option<Vec<u8>> {
-    let mut stream = dial_peer_tcp(peer, cfg, &inner.policy, privacy, blocklist)
+) -> MhsResult<Option<Vec<u8>>> {
+    if ctx.cancel.is_cancelled() {
+        return Err(MhsError::Cancelled);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut stream = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(MhsError::Cancelled),
+        res = tokio::time::timeout_at(deadline, dial_peer_tcp(peer, ctx.cfg, &ctx.inner.policy, ctx.privacy, blocklist)) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::InvalidUrl(_) | MhsError::Cancelled))) => {
+                    return Err(e);
+                }
+                Ok(Err(_)) | Err(_) => return Ok(None),
+            }
+        }
+    };
+
+    let hs_deadline = deadline.min(tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    let hs = build_peer_handshake(info_hash, ctx.peer_id, true, false, false);
+    if write_all_at(&mut stream, &hs, hs_deadline, ctx.cancel)
         .await
-        .ok()?;
-    let hs = build_peer_handshake(info_hash, peer_id, true, false, false);
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&hs))
-        .await
-        .ok()?
-        .ok()?;
+        .is_none()
+    {
+        return Ok(None);
+    }
     let mut peer_hs = [0u8; 68];
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut peer_hs))
+    if read_exact_at(&mut stream, &mut peer_hs, hs_deadline, ctx.cancel)
         .await
-        .ok()?
-        .ok()?;
+        .is_none()
+    {
+        return Ok(None);
+    }
     if !validate_peer_handshake(&peer_hs, info_hash) || (peer_hs[25] & 0x10) == 0 {
-        return None;
+        return Ok(None);
     }
 
     let ext_hs = build_extended_handshake_packet(0, 0, false);
-    stream.write_all(&ext_hs).await.ok()?;
+    if write_all_at(&mut stream, &ext_hs, deadline, ctx.cancel)
+        .await
+        .is_none()
+    {
+        return Ok(None);
+    }
 
     let mut peer_ut_meta_id: u8 = 0;
     let mut metadata_size: usize = 0;
@@ -3405,80 +3659,137 @@ async fn fetch_magnet_metadata_from_peer(
     let mut received_count = 0usize;
     let mut total_meta_pieces = 0usize;
     let mut next_to_req = 0usize;
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-    while tokio::time::Instant::now() < deadline {
-        let Some((msg_id, payload)) = read_wire_message(&mut stream).await.ok()? else {
-            continue;
-        };
-        if msg_id != 20 || payload.is_empty() {
-            continue;
-        }
-        let ext_id = payload[0];
-        let rest = &payload[1..];
-        if ext_id == 0 {
-            let (dict, _) = parse_bencode_lenient_prefix(rest).ok()?;
-            if let Some(m) = dict.dict_get_str("m")
-                && let Some(ut) = m.dict_get_str("ut_metadata").and_then(BencodeNode::as_int)
-            {
-                peer_ut_meta_id = u8::try_from(ut).ok()?;
+    while tokio::time::Instant::now() < deadline && !ctx.cancel.is_cancelled() {
+        let mut rx_pos = 0usize;
+        while let Ok(Some((consumed, frame))) = parse_next_wire_frame(&rx_buf[rx_pos..]) {
+            rx_pos += consumed;
+            let WireFrame::Message {
+                id: msg_id,
+                payload,
+            } = frame
+            else {
+                continue;
+            };
+            if msg_id != 20 || payload.is_empty() {
+                continue;
             }
-            if let Some(sz) = dict
-                .dict_get_str("metadata_size")
-                .and_then(BencodeNode::as_int)
-            {
-                metadata_size = usize::try_from(sz).ok()?;
-            }
-            if peer_ut_meta_id == 0 || metadata_size == 0 || metadata_size > 4 * 1024 * 1024 {
-                return None;
-            }
-            assembled = vec![0u8; metadata_size];
-            total_meta_pieces = metadata_size.div_ceil(BLOCK_SIZE);
-            received = vec![false; total_meta_pieces];
-            while next_to_req < total_meta_pieces.min(4) {
-                let req = build_ut_metadata_request_packet(peer_ut_meta_id, next_to_req);
-                stream.write_all(&req).await.ok()?;
-                next_to_req += 1;
-            }
-        } else if ext_id == 2 && !assembled.is_empty() {
-            let (hdr, consumed) = parse_bencode_lenient_prefix(rest).ok()?;
-            let msg_type = hdr.dict_get_str("msg_type").and_then(BencodeNode::as_int)?;
-            if msg_type == 2 {
-                return None;
-            }
-            if msg_type == 1
-                && let Some(piece_i64) = hdr.dict_get_str("piece").and_then(BencodeNode::as_int)
-                && let Ok(p) = usize::try_from(piece_i64)
-                && p < total_meta_pieces
-            {
-                let expected_chunk = if p + 1 == total_meta_pieces {
-                    metadata_size - p * BLOCK_SIZE
-                } else {
-                    BLOCK_SIZE
+            let ext_id = payload[0];
+            let rest = &payload[1..];
+            if ext_id == 0 {
+                let Ok((dict, _)) = parse_bencode_lenient_prefix(rest) else {
+                    return Ok(None);
                 };
-                let data = &rest[consumed..];
-                if data.len() == expected_chunk && !received[p] {
-                    assembled[p * BLOCK_SIZE..p * BLOCK_SIZE + expected_chunk]
-                        .copy_from_slice(data);
-                    received[p] = true;
-                    received_count += 1;
-                    if received_count == total_meta_pieces {
-                        let hash = compute_info_hash_v1(&assembled);
-                        if &hash == info_hash {
-                            return Some(assembled);
-                        }
-                        return None;
+                if let Some(m) = dict.dict_get_str("m")
+                    && let Some(ut) = m.dict_get_str("ut_metadata").and_then(BencodeNode::as_int)
+                    && let Ok(ut_u8) = u8::try_from(ut)
+                {
+                    peer_ut_meta_id = ut_u8;
+                } else {
+                    return Ok(None);
+                }
+                if let Some(sz) = dict
+                    .dict_get_str("metadata_size")
+                    .and_then(BencodeNode::as_int)
+                    && let Ok(sz_usize) = usize::try_from(sz)
+                {
+                    metadata_size = sz_usize;
+                } else {
+                    return Ok(None);
+                }
+                if peer_ut_meta_id == 0 || metadata_size == 0 || metadata_size > 4 * 1024 * 1024 {
+                    return Ok(None);
+                }
+                assembled = vec![0u8; metadata_size];
+                total_meta_pieces = metadata_size.div_ceil(BLOCK_SIZE);
+                received = vec![false; total_meta_pieces];
+                while next_to_req < total_meta_pieces.min(4) {
+                    let req = build_ut_metadata_request_packet(peer_ut_meta_id, next_to_req);
+                    if write_all_at(&mut stream, &req, deadline, ctx.cancel)
+                        .await
+                        .is_none()
+                    {
+                        return Ok(None);
                     }
-                    if next_to_req < total_meta_pieces {
-                        let req = build_ut_metadata_request_packet(peer_ut_meta_id, next_to_req);
-                        stream.write_all(&req).await.ok()?;
-                        next_to_req += 1;
+                    next_to_req += 1;
+                }
+            } else if ext_id == 2 && !assembled.is_empty() {
+                let Ok((hdr, consumed)) = parse_bencode_lenient_prefix(rest) else {
+                    return Ok(None);
+                };
+                let Some(msg_type) = hdr.dict_get_str("msg_type").and_then(BencodeNode::as_int)
+                else {
+                    return Ok(None);
+                };
+                if msg_type == 2 {
+                    return Ok(None);
+                }
+                if msg_type == 1
+                    && let Some(piece_i64) = hdr.dict_get_str("piece").and_then(BencodeNode::as_int)
+                    && let Ok(p) = usize::try_from(piece_i64)
+                    && p < total_meta_pieces
+                {
+                    let expected_chunk = if p + 1 == total_meta_pieces {
+                        metadata_size - p * BLOCK_SIZE
+                    } else {
+                        BLOCK_SIZE
+                    };
+                    let data = &rest[consumed..];
+                    if data.len() == expected_chunk && !received[p] {
+                        assembled[p * BLOCK_SIZE..p * BLOCK_SIZE + expected_chunk]
+                            .copy_from_slice(data);
+                        received[p] = true;
+                        received_count += 1;
+                        if received_count == total_meta_pieces {
+                            let hash = compute_info_hash_v1(&assembled);
+                            if &hash == info_hash {
+                                return Ok(Some(assembled));
+                            }
+                            return Ok(None);
+                        }
+                        if next_to_req < total_meta_pieces {
+                            let req =
+                                build_ut_metadata_request_packet(peer_ut_meta_id, next_to_req);
+                            if write_all_at(&mut stream, &req, deadline, ctx.cancel)
+                                .await
+                                .is_none()
+                            {
+                                return Ok(None);
+                            }
+                            next_to_req += 1;
+                        }
                     }
                 }
             }
         }
+        if rx_pos > 0 {
+            rx_buf.drain(..rx_pos);
+        }
+        if parse_next_wire_frame(&rx_buf).is_err() {
+            return Ok(None);
+        }
+
+        let avail = (MAX_WIRE_MESSAGE_BYTES + 4).saturating_sub(rx_buf.len());
+        if avail == 0 {
+            return Ok(None);
+        }
+        let mut limited = (&mut stream).take(avail as u64);
+        let read_res = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => return Err(MhsError::Cancelled),
+            res = tokio::time::timeout_at(deadline, limited.read_buf(&mut rx_buf)) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(None),
+            Ok(Ok(_)) => {}
+        }
     }
-    None
+    if ctx.cancel.is_cancelled() {
+        Err(MhsError::Cancelled)
+    } else {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3516,10 +3827,10 @@ struct PeerPoolState {
 struct SessionRuntime {
     entry: Arc<SessionEntry>,
     inner: Arc<TorrentServiceInner>,
-    cfg: AppConfig,
+    cfg: RwLock<AppConfig>,
     meta: TorrentMetadata,
     req: AddTorrentRequest,
-    privacy: SwarmPrivacyPolicy,
+    privacy: RwLock<SwarmPrivacyPolicy>,
     peer_id: [u8; 20],
     tracker: Arc<PieceTracker>,
     storage: Arc<TorrentDiskStorage>,
@@ -3532,6 +3843,16 @@ struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    fn cfg_snapshot(&self) -> AppConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn privacy_snapshot(&self) -> SwarmPrivacyPolicy {
+        self.privacy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     fn push_peer(&self, addr: SocketAddr, source: &str) {
         if addr.port() == 0 {
             return;
@@ -3723,6 +4044,7 @@ impl SessionRuntime {
             })
             .collect();
 
+        let privacy = self.privacy_snapshot();
         let snap = TorrentTelemetrySnapshot {
             item_id: self.entry.item_id.clone(),
             info_hash_hex: self.meta.info_hash_hex.clone(),
@@ -3730,10 +4052,10 @@ impl SessionRuntime {
             status: t.status,
             is_private: self.meta.is_private,
             is_seeding: t.is_seeding,
-            dht_enabled: self.privacy.dht_enabled,
-            pex_enabled: self.privacy.pex_enabled,
-            lsd_enabled: self.privacy.lsd_enabled,
-            zero_udp_leak_enforced: self.privacy.zero_udp_leak_enforced,
+            dht_enabled: privacy.dht_enabled,
+            pex_enabled: privacy.pex_enabled,
+            lsd_enabled: privacy.lsd_enabled,
+            zero_udp_leak_enforced: privacy.zero_udp_leak_enforced,
             listen_port: t.listen_port,
             piece_count: self.meta.piece_count,
             completed_pieces,
@@ -3832,18 +4154,61 @@ fn build_initial_snapshot(
     }
 }
 
+fn should_react_to_nic_event(
+    event: &Result<NetworkEvent, broadcast::error::RecvError>,
+    cfg: &AppConfig,
+) -> bool {
+    match event {
+        Ok(NetworkEvent::VpnKillSwitchTripped { .. }) => true,
+        Ok(NetworkEvent::AdapterChanged { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => {
+            !is_any_adapter_spec(&cfg.bound_network_adapter)
+        }
+        Ok(NetworkEvent::NetworkRestored { .. }) | Err(broadcast::error::RecvError::Closed) => {
+            false
+        }
+    }
+}
+
+fn record_session_terminal_error(entry: &SessionEntry, err: &MhsError) {
+    let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+    snap.status = TorrentSessionStatus::Error;
+    snap.active_peers = 0;
+    snap.download_speed_bps = 0.0;
+    snap.upload_speed_bps = 0.0;
+    snap.listen_port = 0;
+    snap.error_message = Some(encode_error_for_snapshot(err));
+}
+
 async fn run_session_lifecycle(
-    inner: Arc<TorrentServiceInner>,
+    weak_inner: Weak<TorrentServiceInner>,
     entry: Arc<SessionEntry>,
-    listener: Option<TcpListener>,
+    mut initial_listener: Option<TcpListener>,
     cancel: CancellationToken,
 ) {
+    let Some(inner) = weak_inner.upgrade() else {
+        return;
+    };
     let peer_id = generate_peer_id();
-    let cfg = inner
+    let mut nic_rx = inner.policy.nic_manager().subscribe();
+    let mut config_rx = inner.config_tx.subscribe();
+    config_rx.borrow_and_update();
+
+    let mut cfg = inner
         .config
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if is_socks5_configured(&cfg)
+        && let Err(e) = validate_socks5_endpoint(&cfg)
+    {
+        record_session_terminal_error(&entry, &e);
+        return;
+    }
+    if let Err(e) = inner.policy.nic_manager().resolve_active_binding() {
+        record_session_terminal_error(&entry, &e);
+        return;
+    }
+
     let req = entry
         .request
         .read()
@@ -3854,12 +4219,12 @@ async fn run_session_lifecycle(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let mut privacy = entry
+    let mut privacy = SwarmPrivacyPolicy::from_config_and_privacy(&cfg, meta.is_private);
+    *entry
         .privacy_policy
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let listen_port = entry
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = privacy.clone();
+    let initial_listen_port = entry
         .snapshot
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -3871,26 +4236,106 @@ async fn run_session_lifecycle(
             let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
             snap.status = TorrentSessionStatus::ResolvingMetadata;
         }
-        let resolve_ctx = MagnetResolveCtx {
-            req: &req,
-            cfg: &cfg,
-            inner: &inner,
-            privacy: &privacy,
-            peer_id: &peer_id,
-            listen_port,
-            cancel: &cancel,
-        };
-        let resolved_res = resolve_magnet_metadata(&mut meta, &resolve_ctx).await;
-        if let Err(e) = resolved_res {
-            let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            snap.status = if cancel.is_cancelled() {
-                TorrentSessionStatus::Paused
+        'resolve: loop {
+            config_rx.borrow_and_update();
+            cfg = inner
+                .config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if is_socks5_configured(&cfg)
+                && let Err(e) = validate_socks5_endpoint(&cfg)
+            {
+                drop(initial_listener.take());
+                record_session_terminal_error(&entry, &e);
+                return;
+            }
+            if let Err(e) = inner.policy.nic_manager().resolve_active_binding() {
+                drop(initial_listener.take());
+                record_session_terminal_error(&entry, &e);
+                return;
+            }
+            privacy = SwarmPrivacyPolicy::from_config_and_privacy(&cfg, meta.is_private);
+            *entry
+                .privacy_policy
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = privacy.clone();
+            if !privacy.inbound_listener_enabled {
+                drop(initial_listener.take());
+            }
+            let port_for_resolve = if initial_listener.is_some() {
+                initial_listen_port
             } else {
-                TorrentSessionStatus::Error
+                0
             };
-            snap.error_message = Some(encode_error_for_snapshot(&e));
-            return;
+
+            let resolve_cancel = cancel.child_token();
+            let mut resolve_meta = meta.clone();
+            let mut resolve_fut = std::pin::pin!(async {
+                let ctx = MagnetResolveCtx {
+                    req: &req,
+                    cfg: &cfg,
+                    inner: &inner,
+                    privacy: &privacy,
+                    peer_id: &peer_id,
+                    listen_port: port_for_resolve,
+                    cancel: &resolve_cancel,
+                };
+                let res = resolve_magnet_metadata(&mut resolve_meta, &ctx).await;
+                res.map(|()| resolve_meta)
+            });
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    resolve_cancel.cancel();
+                    let _ = resolve_fut.await;
+                    let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                    snap.status = TorrentSessionStatus::Paused;
+                    snap.listen_port = 0;
+                    return;
+                }
+                ev = nic_rx.recv() => {
+                    if should_react_to_nic_event(&ev, &cfg) {
+                        resolve_cancel.cancel();
+                        let _ = resolve_fut.await;
+                        if let Err(e) = inner.policy.nic_manager().resolve_active_binding() {
+                            drop(initial_listener.take());
+                            record_session_terminal_error(&entry, &e);
+                            return;
+                        }
+                        continue 'resolve;
+                    }
+                }
+                res_cfg = config_rx.changed() => {
+                    if res_cfg.is_ok() {
+                        resolve_cancel.cancel();
+                        let _ = resolve_fut.await;
+                        continue 'resolve;
+                    }
+                }
+                res = &mut resolve_fut => {
+                    match res {
+                        Ok(resolved_meta) => {
+                            meta = resolved_meta;
+                            break 'resolve;
+                        }
+                        Err(e) => {
+                            drop(initial_listener.take());
+                            if cancel.is_cancelled() {
+                                let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                                snap.status = TorrentSessionStatus::Paused;
+                                snap.listen_port = 0;
+                            } else {
+                                record_session_terminal_error(&entry, &e);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
         }
+
         // Recompute privacy policy now that BEP-27 `is_private` is known from metadata!
         privacy = SwarmPrivacyPolicy::from_config_and_privacy(&cfg, meta.is_private);
         *entry
@@ -3909,9 +4354,7 @@ async fn run_session_lifecycle(
     let root_save_dir = match resolve_root_save_dir(&req, &meta) {
         Ok(d) => d,
         Err(e) => {
-            let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            snap.status = TorrentSessionStatus::Error;
-            snap.error_message = Some(encode_error_for_snapshot(&e));
+            record_session_terminal_error(&entry, &e);
             return;
         }
     };
@@ -3921,9 +4364,7 @@ async fn run_session_lifecycle(
         .unwrap_or_else(|e| e.into_inner()) = root_save_dir.clone();
 
     if let Err(e) = prepare_selected_files_on_disk(&mut meta, &req, &root_save_dir) {
-        let mut snap = entry.snapshot.write().unwrap_or_else(|e| e.into_inner());
-        snap.status = TorrentSessionStatus::Error;
-        snap.error_message = Some(encode_error_for_snapshot(&e));
+        record_session_terminal_error(&entry, &e);
         return;
     }
     *entry.metadata.write().unwrap_or_else(|e| e.into_inner()) = meta.clone();
@@ -4011,10 +4452,10 @@ async fn run_session_lifecycle(
     let runtime = Arc::new(SessionRuntime {
         entry: entry.clone(),
         inner: inner.clone(),
-        cfg: cfg.clone(),
+        cfg: RwLock::new(cfg.clone()),
         meta: meta.clone(),
         req: req.clone(),
-        privacy: privacy.clone(),
+        privacy: RwLock::new(privacy.clone()),
         peer_id,
         tracker: tracker.clone(),
         storage: storage.clone(),
@@ -4043,7 +4484,7 @@ async fn run_session_lifecycle(
             } else {
                 TorrentSessionStatus::Completed
             },
-            listen_port,
+            listen_port: initial_listen_port,
             error_message: None,
         }),
         peer_pool: Mutex::new(initial_pool),
@@ -4051,306 +4492,486 @@ async fn run_session_lifecycle(
         state_flush_lock: Mutex::new(()),
         last_state_flush: Mutex::new(Instant::now() - Duration::from_secs(10)),
     });
-    runtime.publish_snapshot();
 
-    // 4. Start inbound accept loop (when enabled by privacy policy).
-    let accept_handle = listener.map(|lst| {
-        let rt_c = runtime.clone();
-        let cancel_c = cancel.clone();
-        tokio::spawn(async move {
-            run_inbound_accept_loop(lst, rt_c, cancel_c).await;
-        })
-    });
-
-    // 5. Initial tracker announce + LSD (if enabled).
     let has_direct_or_webseed = !req.direct_peers.is_empty()
         || !meta.direct_peer_hints.is_empty()
         || !meta.web_seeds.is_empty();
-    if tracker.has_unfinished() || req.keep_seeding {
-        let left_bytes = meta
-            .total_size_bytes
-            .saturating_sub(runtime.tracker.snapshot_counts().2);
-        let started_params = TrackerAnnounceParams {
+    let mut completed_announced = false;
+    let seed_start = Instant::now();
+
+    'reconfigure: loop {
+        config_rx.borrow_and_update();
+        cfg = inner
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if is_socks5_configured(&cfg)
+            && let Err(e) = validate_socks5_endpoint(&cfg)
+        {
+            drop(initial_listener.take());
+            if tracker.has_unfinished() {
+                runtime.flush_btstate(true, 0);
+            }
+            storage.close_all();
+            {
+                let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.status = TorrentSessionStatus::Error;
+                t.error_message = Some(encode_error_for_snapshot(&e));
+                t.active_peers = 0;
+                t.listen_port = 0;
+            }
+            runtime.publish_snapshot();
+            return;
+        }
+        let binding = match inner.policy.nic_manager().resolve_active_binding() {
+            Ok(b) => b,
+            Err(e) => {
+                drop(initial_listener.take());
+                if tracker.has_unfinished() {
+                    runtime.flush_btstate(true, 0);
+                }
+                storage.close_all();
+                {
+                    let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    t.status = TorrentSessionStatus::Error;
+                    t.error_message = Some(encode_error_for_snapshot(&e));
+                    t.active_peers = 0;
+                    t.listen_port = 0;
+                }
+                runtime.publish_snapshot();
+                return;
+            }
+        };
+
+        privacy = SwarmPrivacyPolicy::from_config_and_privacy(&cfg, meta.is_private);
+        *entry
+            .privacy_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = privacy.clone();
+        *runtime.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        *runtime.privacy.write().unwrap_or_else(|e| e.into_inner()) = privacy.clone();
+
+        let (listener, listen_port) = if privacy.inbound_listener_enabled {
+            if let Some(lst) = initial_listener.take() {
+                let port = lst.local_addr().map(|a| a.port()).unwrap_or(0);
+                (Some(lst), port)
+            } else {
+                let desired = u16::try_from(cfg.torrent_listen_port)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .unwrap_or(0);
+                match create_bound_tcp_listener(desired, binding.as_ref()) {
+                    Ok(lst) => {
+                        let port = lst.local_addr().map(|a| a.port()).unwrap_or(0);
+                        (Some(lst), port)
+                    }
+                    Err(e) => {
+                        if tracker.has_unfinished() {
+                            runtime.flush_btstate(true, 0);
+                        }
+                        storage.close_all();
+                        {
+                            let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                            t.status = TorrentSessionStatus::Error;
+                            t.error_message = Some(encode_error_for_snapshot(&e));
+                            t.active_peers = 0;
+                            t.listen_port = 0;
+                        }
+                        runtime.publish_snapshot();
+                        return;
+                    }
+                }
+            }
+        } else {
+            drop(initial_listener.take());
+            (None, 0u16)
+        };
+
+        {
+            let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            t.listen_port = listen_port;
+        }
+        runtime.publish_snapshot();
+
+        let phase_cancel = cancel.child_token();
+
+        // 4. Start inbound accept loop (when enabled by privacy policy).
+        let accept_handle = listener.map(|lst| {
+            let rt_c = runtime.clone();
+            let cancel_c = phase_cancel.clone();
+            tokio::spawn(async move {
+                run_inbound_accept_loop(lst, rt_c, cancel_c).await;
+            })
+        });
+
+        // 5. Tracker announce + LSD (if enabled).
+        if (tracker.has_unfinished() || req.keep_seeding) && !phase_cancel.is_cancelled() {
+            let left_bytes = meta
+                .total_size_bytes
+                .saturating_sub(runtime.tracker.snapshot_counts().2);
+            let started_params = TrackerAnnounceParams {
+                info_hash: &meta.info_hash_bytes,
+                peer_id: &peer_id,
+                listen_port,
+                uploaded: restored_uploaded,
+                downloaded: runtime.tracker.snapshot_counts().2,
+                left: left_bytes,
+                event: "started",
+            };
+            let (tr_peers, tr_telems) = announce_all_trackers(
+                &meta,
+                has_direct_or_webseed,
+                &started_params,
+                &inner,
+                &privacy,
+            )
+            .await;
+            {
+                let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.trackers = tr_telems;
+            }
+            for ep in tr_peers {
+                runtime.push_peer(ep, "tracker");
+            }
+            announce_lsd_once(&meta.info_hash_hex, listen_port, &inner, &privacy).await;
+            runtime.publish_snapshot();
+        }
+
+        // 6. Download Phase (WebSeeds + TCP Peer Workers + DHT Discovery + Live Kill-Switch/Config Monitor).
+        let mut download_error: Option<MhsError> = None;
+        let mut need_reconfigure = false;
+        if tracker.has_unfinished() && !cancel.is_cancelled() {
+            let dl_cancel = phase_cancel.child_token();
+            let dht_done = Arc::new(AtomicBool::new(!privacy.dht_enabled));
+            let webseed_error = Arc::new(Mutex::new(None::<MhsError>));
+
+            let dht_handle = if privacy.dht_enabled {
+                let rt_d = runtime.clone();
+                let dl_c = dl_cancel.clone();
+                let dht_done_c = dht_done.clone();
+                let priv_d = privacy.clone();
+                Some(tokio::spawn(async move {
+                    let peers = query_dht_peers(
+                        &rt_d.meta.info_hash_bytes,
+                        listen_port,
+                        &rt_d.inner,
+                        &priv_d,
+                        &dl_c,
+                    )
+                    .await;
+                    for ep in peers {
+                        rt_d.push_peer(ep, "dht");
+                    }
+                    dht_done_c.store(true, Ordering::SeqCst);
+                    rt_d.peer_notify.notify_waiters();
+                }))
+            } else {
+                None
+            };
+
+            let mut worker_handles = Vec::new();
+            let active_webseeds = Arc::new(AtomicUsize::new(meta.web_seeds.len()));
+
+            for ws_url in meta.web_seeds.clone() {
+                let rt_w = runtime.clone();
+                let dl_c = dl_cancel.clone();
+                let ws_err = webseed_error.clone();
+                let active_ws = active_webseeds.clone();
+                worker_handles.push(tokio::spawn(async move {
+                    let res = run_webseed_worker(rt_w.clone(), ws_url, dl_c.clone()).await;
+                    if let Err(e) = res {
+                        let mut g = ws_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
+                    active_ws.fetch_sub(1, Ordering::SeqCst);
+                    if !rt_w.tracker.has_unfinished() {
+                        dl_c.cancel();
+                    }
+                    rt_w.peer_notify.notify_waiters();
+                }));
+            }
+
+            let max_peer_workers = if cfg.default_max_connections > 0 {
+                (cfg.default_max_connections as usize).clamp(4, 20)
+            } else {
+                8
+            };
+            let has_trackers_or_dht = !meta.trackers.is_empty() || privacy.dht_enabled;
+            for slot in 0..max_peer_workers {
+                let rt_p = runtime.clone();
+                let dl_c = dl_cancel.clone();
+                let dht_d = dht_done.clone();
+                let active_ws = active_webseeds.clone();
+                worker_handles.push(tokio::spawn(async move {
+                    run_outbound_peer_worker(
+                        rt_p,
+                        slot,
+                        dht_d,
+                        active_ws,
+                        has_trackers_or_dht,
+                        dl_c,
+                    )
+                    .await;
+                }));
+            }
+
+            let mut workers_done = std::pin::pin!(async {
+                for h in worker_handles {
+                    let _ = h.await;
+                }
+            });
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        phase_cancel.cancel();
+                        workers_done.await;
+                        break;
+                    }
+                    ev = nic_rx.recv() => {
+                        if should_react_to_nic_event(&ev, &cfg) {
+                            phase_cancel.cancel();
+                            workers_done.await;
+                            need_reconfigure = true;
+                            break;
+                        }
+                    }
+                    res_cfg = config_rx.changed() => {
+                        if res_cfg.is_ok() {
+                            phase_cancel.cancel();
+                            workers_done.await;
+                            need_reconfigure = true;
+                            break;
+                        }
+                    }
+                    () = &mut workers_done => {
+                        break;
+                    }
+                }
+            }
+
+            dl_cancel.cancel();
+            if let Some(dh) = dht_handle {
+                let _ = dh.await;
+            }
+
+            if need_reconfigure {
+                phase_cancel.cancel();
+                if let Some(ah) = accept_handle {
+                    let _ = ah.await;
+                }
+                continue 'reconfigure;
+            }
+
+            if tracker.has_unfinished() && !cancel.is_cancelled() {
+                if let Some(err) = webseed_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    download_error = Some(err);
+                } else {
+                    download_error = Some(MhsError::Io(io::Error::other(
+                        "incomplete torrent transfer: all reachable peers/WebSeeds exhausted (progress saved for resume)",
+                    )));
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            phase_cancel.cancel();
+            if let Some(ah) = accept_handle {
+                let _ = ah.await;
+            }
+            if tracker.has_unfinished() {
+                runtime.flush_btstate(true, 0);
+            }
+            storage.close_all();
+            {
+                let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.status = TorrentSessionStatus::Paused;
+                t.active_peers = 0;
+                t.listen_port = 0;
+            }
+            runtime.publish_snapshot();
+            return;
+        }
+
+        if let Some(err) = download_error {
+            phase_cancel.cancel();
+            if let Some(ah) = accept_handle {
+                let _ = ah.await;
+            }
+            runtime.flush_btstate(true, 0);
+            storage.close_all();
+            {
+                let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.status = TorrentSessionStatus::Error;
+                t.error_message = Some(encode_error_for_snapshot(&err));
+                t.active_peers = 0;
+                t.listen_port = 0;
+            }
+            runtime.publish_snapshot();
+            return;
+        }
+
+        // 7. All needed pieces verified! Flush disk, delete .mhs.btstate, announce completed once.
+        if !completed_announced {
+            completed_announced = true;
+            storage.flush_all();
+            if let Some(ref sp) = state_path
+                && !has_reparse_point_in_path(sp)
+                && std::fs::symlink_metadata(sp).is_ok()
+            {
+                let _ = std::fs::remove_file(sp);
+            }
+
+            let (up_now, down_now) = {
+                let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                (t.uploaded_bytes, t.downloaded_bytes)
+            };
+            let completed_params = TrackerAnnounceParams {
+                info_hash: &meta.info_hash_bytes,
+                peer_id: &peer_id,
+                listen_port,
+                uploaded: up_now,
+                downloaded: down_now,
+                left: 0,
+                event: "completed",
+            };
+            let (_, tr_telems) = announce_all_trackers(
+                &meta,
+                has_direct_or_webseed,
+                &completed_params,
+                &inner,
+                &privacy,
+            )
+            .await;
+            {
+                let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                if !tr_telems.is_empty() {
+                    t.trackers = tr_telems;
+                }
+            }
+        }
+        {
+            let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            t.download_speed_bps = 0.0;
+            t.status = if req.keep_seeding && listen_port > 0 {
+                t.is_seeding = true;
+                TorrentSessionStatus::Seeding
+            } else {
+                t.is_seeding = false;
+                TorrentSessionStatus::Completed
+            };
+        }
+        runtime.publish_snapshot();
+
+        // 8. Optional seeding phase bounded by ratio / duration / cancel / live NIC or config change.
+        if req.keep_seeding && listen_port > 0 && !cancel.is_cancelled() {
+            let target_ratio = if req.target_share_ratio > 0.0 {
+                req.target_share_ratio
+            } else {
+                cfg.torrent_default_share_ratio
+            };
+            let max_duration = req.max_seed_duration.or_else(|| {
+                let mins = if req.max_seed_minutes > 0 {
+                    req.max_seed_minutes
+                } else {
+                    u32::try_from(cfg.torrent_default_seed_minutes).unwrap_or(0)
+                };
+                (mins > 0).then(|| Duration::from_secs(u64::from(mins) * 60))
+            });
+
+            while !cancel.is_cancelled() {
+                let ratio = {
+                    let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    if meta.total_size_bytes > 0 {
+                        t.uploaded_bytes as f64 / meta.total_size_bytes as f64
+                    } else {
+                        0.0
+                    }
+                };
+                if target_ratio > 0.0 && ratio >= target_ratio {
+                    break;
+                }
+                if let Some(limit) = max_duration
+                    && seed_start.elapsed() >= limit
+                {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    ev = nic_rx.recv() => {
+                        if should_react_to_nic_event(&ev, &cfg) {
+                            need_reconfigure = true;
+                            break;
+                        }
+                    }
+                    res_cfg = config_rx.changed() => {
+                        if res_cfg.is_ok() {
+                            need_reconfigure = true;
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        }
+
+        if need_reconfigure && !cancel.is_cancelled() {
+            phase_cancel.cancel();
+            if let Some(ah) = accept_handle {
+                let _ = ah.await;
+            }
+            continue 'reconfigure;
+        }
+
+        // 9. Clean teardown: stop listener + inbound JoinSet, close handles, announce stopped.
+        phase_cancel.cancel();
+        cancel.cancel();
+        if let Some(ah) = accept_handle {
+            let _ = ah.await;
+        }
+        let (up_final, down_final) = {
+            let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            (t.uploaded_bytes, t.downloaded_bytes)
+        };
+        let stopped_params = TrackerAnnounceParams {
             info_hash: &meta.info_hash_bytes,
             peer_id: &peer_id,
             listen_port,
-            uploaded: restored_uploaded,
-            downloaded: runtime.tracker.snapshot_counts().2,
-            left: left_bytes,
-            event: "started",
+            uploaded: up_final,
+            downloaded: down_final,
+            left: 0,
+            event: "stopped",
         };
-        let (tr_peers, tr_telems) = announce_all_trackers(
+        let _ = announce_all_trackers(
             &meta,
             has_direct_or_webseed,
-            &started_params,
+            &stopped_params,
             &inner,
             &privacy,
         )
         .await;
-        {
-            let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            t.trackers = tr_telems;
-        }
-        for ep in tr_peers {
-            runtime.push_peer(ep, "tracker");
-        }
-        announce_lsd_once(&meta.info_hash_hex, listen_port, &inner, &privacy).await;
-        runtime.publish_snapshot();
-    }
 
-    // 6. Download Phase (WebSeeds + TCP Peer Workers + DHT Discovery).
-    let mut download_error: Option<MhsError> = None;
-    if tracker.has_unfinished() && !cancel.is_cancelled() {
-        let dl_cancel = cancel.child_token();
-        let dht_done = Arc::new(AtomicBool::new(!privacy.dht_enabled));
-        let webseed_error = Arc::new(Mutex::new(None::<MhsError>));
-
-        let dht_handle = if privacy.dht_enabled {
-            let rt_d = runtime.clone();
-            let dl_c = dl_cancel.clone();
-            let dht_done_c = dht_done.clone();
-            Some(tokio::spawn(async move {
-                let peers = query_dht_peers(
-                    &rt_d.meta.info_hash_bytes,
-                    listen_port,
-                    &rt_d.inner,
-                    &rt_d.privacy,
-                    &dl_c,
-                )
-                .await;
-                for ep in peers {
-                    rt_d.push_peer(ep, "dht");
-                }
-                dht_done_c.store(true, Ordering::SeqCst);
-                rt_d.peer_notify.notify_waiters();
-            }))
-        } else {
-            None
-        };
-
-        let mut worker_handles = Vec::new();
-        let active_webseeds = Arc::new(AtomicUsize::new(meta.web_seeds.len()));
-
-        for ws_url in meta.web_seeds.clone() {
-            let rt_w = runtime.clone();
-            let dl_c = dl_cancel.clone();
-            let ws_err = webseed_error.clone();
-            let active_ws = active_webseeds.clone();
-            worker_handles.push(tokio::spawn(async move {
-                let res = run_webseed_worker(rt_w.clone(), ws_url, dl_c.clone()).await;
-                if let Err(e) = res {
-                    let mut g = ws_err.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.is_none() {
-                        *g = Some(e);
-                    }
-                }
-                active_ws.fetch_sub(1, Ordering::SeqCst);
-                if !rt_w.tracker.has_unfinished() {
-                    dl_c.cancel();
-                }
-                rt_w.peer_notify.notify_waiters();
-            }));
-        }
-
-        let max_peer_workers = if cfg.default_max_connections > 0 {
-            (cfg.default_max_connections as usize).clamp(4, 20)
-        } else {
-            8
-        };
-        let has_trackers_or_dht = !meta.trackers.is_empty() || privacy.dht_enabled;
-        for slot in 0..max_peer_workers {
-            let rt_p = runtime.clone();
-            let dl_c = dl_cancel.clone();
-            let dht_d = dht_done.clone();
-            let active_ws = active_webseeds.clone();
-            worker_handles.push(tokio::spawn(async move {
-                run_outbound_peer_worker(rt_p, slot, dht_d, active_ws, has_trackers_or_dht, dl_c)
-                    .await;
-            }));
-        }
-
-        // Wait until all pieces are done OR all workers finish.
-        for h in worker_handles {
-            let _ = h.await;
-        }
-        dl_cancel.cancel();
-        if let Some(dh) = dht_handle {
-            let _ = dh.await;
-        }
-
-        if tracker.has_unfinished() && !cancel.is_cancelled() {
-            if let Some(err) = webseed_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                download_error = Some(err);
-            } else {
-                download_error = Some(MhsError::Io(io::Error::other(
-                    "incomplete torrent transfer: all reachable peers/WebSeeds exhausted (progress saved for resume)",
-                )));
-            }
-        }
-    }
-
-    if cancel.is_cancelled() {
-        if tracker.has_unfinished() {
-            runtime.flush_btstate(true, 0);
-        }
         storage.close_all();
-        if let Some(ah) = accept_handle {
-            let _ = ah.await;
-        }
         {
             let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            t.status = TorrentSessionStatus::Paused;
-            t.active_peers = 0;
-        }
-        runtime.publish_snapshot();
-        return;
-    }
-
-    if let Some(err) = download_error {
-        runtime.flush_btstate(true, 0);
-        storage.close_all();
-        if let Some(ah) = accept_handle {
-            let _ = ah.await;
-        }
-        {
-            let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            t.status = TorrentSessionStatus::Error;
-            t.error_message = Some(encode_error_for_snapshot(&err));
-            t.active_peers = 0;
-        }
-        runtime.publish_snapshot();
-        return;
-    }
-
-    // 7. All needed pieces verified! Flush disk, delete .mhs.btstate, announce completed.
-    storage.flush_all();
-    if let Some(ref sp) = state_path
-        && sp.exists()
-        && !has_reparse_point_in_path(sp)
-    {
-        let _ = std::fs::remove_file(sp);
-    }
-
-    let (up_now, down_now) = {
-        let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        (t.uploaded_bytes, t.downloaded_bytes)
-    };
-    let completed_params = TrackerAnnounceParams {
-        info_hash: &meta.info_hash_bytes,
-        peer_id: &peer_id,
-        listen_port,
-        uploaded: up_now,
-        downloaded: down_now,
-        left: 0,
-        event: "completed",
-    };
-    let (_, tr_telems) = announce_all_trackers(
-        &meta,
-        has_direct_or_webseed,
-        &completed_params,
-        &inner,
-        &privacy,
-    )
-    .await;
-    {
-        let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        if !tr_telems.is_empty() {
-            t.trackers = tr_telems;
-        }
-        t.download_speed_bps = 0.0;
-        t.status = if req.keep_seeding && listen_port > 0 {
-            t.is_seeding = true;
-            TorrentSessionStatus::Seeding
-        } else {
             t.is_seeding = false;
-            TorrentSessionStatus::Completed
-        };
-    }
-    runtime.publish_snapshot();
-
-    // 8. Optional seeding phase bounded by ratio / duration / cancel.
-    if req.keep_seeding && listen_port > 0 && !cancel.is_cancelled() {
-        let seed_start = Instant::now();
-        let target_ratio = if req.target_share_ratio > 0.0 {
-            req.target_share_ratio
-        } else {
-            cfg.torrent_default_share_ratio
-        };
-        let max_duration = req.max_seed_duration.or_else(|| {
-            let mins = if req.max_seed_minutes > 0 {
-                req.max_seed_minutes
-            } else {
-                u32::try_from(cfg.torrent_default_seed_minutes).unwrap_or(0)
-            };
-            (mins > 0).then(|| Duration::from_secs(u64::from(mins) * 60))
-        });
-
-        while !cancel.is_cancelled() {
-            let ratio = {
-                let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                if meta.total_size_bytes > 0 {
-                    t.uploaded_bytes as f64 / meta.total_size_bytes as f64
-                } else {
-                    0.0
-                }
-            };
-            if target_ratio > 0.0 && ratio >= target_ratio {
-                break;
-            }
-            if let Some(limit) = max_duration
-                && seed_start.elapsed() >= limit
-            {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+            t.active_peers = 0;
+            t.upload_speed_bps = 0.0;
+            t.listen_port = 0;
+            t.status = TorrentSessionStatus::Completed;
         }
+        runtime.publish_snapshot();
+        break 'reconfigure;
     }
-
-    // 9. Clean teardown: stop listener, close handles, announce stopped.
-    cancel.cancel();
-    if let Some(ah) = accept_handle {
-        let _ = ah.await;
-    }
-    let (up_final, down_final) = {
-        let t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        (t.uploaded_bytes, t.downloaded_bytes)
-    };
-    let stopped_params = TrackerAnnounceParams {
-        info_hash: &meta.info_hash_bytes,
-        peer_id: &peer_id,
-        listen_port,
-        uploaded: up_final,
-        downloaded: down_final,
-        left: 0,
-        event: "stopped",
-    };
-    let _ = announce_all_trackers(
-        &meta,
-        has_direct_or_webseed,
-        &stopped_params,
-        &inner,
-        &privacy,
-    )
-    .await;
-
-    storage.close_all();
-    {
-        let mut t = runtime.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        t.is_seeding = false;
-        t.active_peers = 0;
-        t.upload_speed_bps = 0.0;
-        t.listen_port = 0;
-        t.status = TorrentSessionStatus::Completed;
-    }
-    runtime.publish_snapshot();
 }
 
 struct MagnetResolveCtx<'a> {
@@ -4394,14 +5015,17 @@ async fn resolve_magnet_metadata(
         left: 0,
         event: "started",
     };
-    let (tr_peers, _) = announce_all_trackers(
-        meta,
-        has_direct_or_webseed,
-        &resolve_params,
-        ctx.inner,
-        ctx.privacy,
-    )
-    .await;
+    let (tr_peers, _) = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(MhsError::Cancelled),
+        res = announce_all_trackers(
+            meta,
+            has_direct_or_webseed,
+            &resolve_params,
+            ctx.inner,
+            ctx.privacy,
+        ) => res,
+    };
     for ep in tr_peers {
         if seen.insert(ep) {
             candidates.push(ep);
@@ -4436,19 +5060,13 @@ async fn resolve_magnet_metadata(
         if ctx.cancel.is_cancelled() {
             return Err(MhsError::Cancelled);
         }
-        if let Some(raw_info) = fetch_magnet_metadata_from_peer(
-            ep,
-            &meta.info_hash_bytes,
-            ctx.peer_id,
-            ctx.cfg,
-            ctx.inner,
-            ctx.privacy,
-            &blocklist,
-        )
-        .await
-        {
-            won_info = Some(raw_info);
-            break;
+        match fetch_magnet_metadata_from_peer(ep, &meta.info_hash_bytes, ctx, &blocklist).await {
+            Ok(Some(raw_info)) => {
+                won_info = Some(raw_info);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e),
         }
     }
 
@@ -4470,7 +5088,7 @@ async fn run_webseed_worker(
 ) -> MhsResult<()> {
     let client = rt.inner.policy.http_client()?;
     let mut consecutive_failures = 0usize;
-    let sequential = rt.req.sequential || rt.cfg.torrent_sequential_default;
+    let sequential = rt.req.sequential || rt.cfg_snapshot().torrent_sequential_default;
 
     while !cancel.is_cancelled() {
         let Some((p_idx, _)) =
@@ -4554,8 +5172,9 @@ async fn run_outbound_peer_worker(
             let no_sources_left = dht_done.load(Ordering::SeqCst)
                 && active_peers == 0
                 && active_webseeds.load(Ordering::SeqCst) == 0;
+            let privacy = rt.privacy_snapshot();
             if no_sources_left {
-                if rt.req.keep_seeding && rt.privacy.inbound_listener_enabled {
+                if rt.req.keep_seeding && privacy.inbound_listener_enabled {
                     // Seeding-capable session stays alive waiting for incoming connections.
                 } else {
                     let wait_window = if has_trackers_or_dht {
@@ -4587,8 +5206,9 @@ async fn run_outbound_peer_worker(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let Ok(stream) = dial_peer_tcp(peer_ep, &rt.cfg, &rt.inner.policy, &rt.privacy, &bl).await
-        else {
+        let cfg = rt.cfg_snapshot();
+        let privacy = rt.privacy_snapshot();
+        let Ok(stream) = dial_peer_tcp(peer_ep, &cfg, &rt.inner.policy, &privacy, &bl).await else {
             continue;
         };
         handle_peer_stream(stream, peer_ep, true, slot, rt.clone(), cancel.clone()).await;
@@ -4601,10 +5221,28 @@ async fn run_inbound_accept_loop(
     cancel: CancellationToken,
 ) {
     let sem = Arc::new(Semaphore::new(24));
+    let inbound_cancel = cancel.child_token();
+    let mut inbound_tasks: JoinSet<()> = JoinSet::new();
+    let mut nic_rx = rt.inner.policy.nic_manager().subscribe();
+    let mut config_rx = rt.inner.config_tx.subscribe();
+    config_rx.borrow_and_update();
+
     loop {
+        let cfg_now = rt.cfg_snapshot();
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
+            ev = nic_rx.recv() => {
+                if should_react_to_nic_event(&ev, &cfg_now) {
+                    break;
+                }
+            }
+            res_cfg = config_rx.changed() => {
+                if res_cfg.is_ok() {
+                    break;
+                }
+            }
+            Some(_) = inbound_tasks.join_next(), if !inbound_tasks.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((stream, remote_addr)) = accepted else {
                     break;
@@ -4619,14 +5257,18 @@ async fn run_inbound_accept_loop(
                     continue;
                 };
                 let rt_c = rt.clone();
-                let cancel_c = cancel.clone();
-                tokio::spawn(async move {
+                let cancel_c = inbound_cancel.clone();
+                inbound_tasks.spawn(async move {
                     let _permit = permit;
                     handle_peer_stream(stream, remote_addr, false, 0, rt_c, cancel_c).await;
                 });
             }
         }
     }
+
+    drop(listener);
+    inbound_cancel.cancel();
+    while inbound_tasks.join_next().await.is_some() {}
 }
 
 async fn handle_peer_stream(
@@ -4638,42 +5280,44 @@ async fn handle_peer_stream(
     cancel: CancellationToken,
 ) {
     let _ = stream.set_nodelay(true);
+    let privacy = rt.privacy_snapshot();
     let our_hs = build_peer_handshake(
         &rt.meta.info_hash_bytes,
         &rt.peer_id,
         true,
         true,
-        rt.privacy.dht_enabled,
+        privacy.dht_enabled,
     );
     let mut peer_hs = [0u8; 68];
+    let hs_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
     if is_outbound {
-        if !matches!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&our_hs)).await,
-            Ok(Ok(()))
-        ) {
+        if write_all_at(&mut stream, &our_hs, hs_deadline, &cancel)
+            .await
+            .is_none()
+        {
             return;
         }
-        if !matches!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut peer_hs)).await,
-            Ok(Ok(_))
-        ) {
+        if read_exact_at(&mut stream, &mut peer_hs, hs_deadline, &cancel)
+            .await
+            .is_none()
+        {
             return;
         }
     } else {
-        if !matches!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut peer_hs)).await,
-            Ok(Ok(_))
-        ) {
+        if read_exact_at(&mut stream, &mut peer_hs, hs_deadline, &cancel)
+            .await
+            .is_none()
+        {
             return;
         }
         if !validate_peer_handshake(&peer_hs, &rt.meta.info_hash_bytes) {
             return;
         }
-        if !matches!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.write_all(&our_hs)).await,
-            Ok(Ok(()))
-        ) {
+        if write_all_at(&mut stream, &our_hs, hs_deadline, &cancel)
+            .await
+            .is_none()
+        {
             return;
         }
     }
@@ -4750,23 +5394,27 @@ async fn run_peer_wire_loop(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .listen_port;
+    let privacy = rt.privacy_snapshot();
+    let sequential = rt.req.sequential || rt.cfg_snapshot().torrent_sequential_default;
+    let first_last = rt.req.first_last_piece_priority;
 
+    let (mut rx, mut tx) = stream.split();
     if peer_supports_ext {
         let ext_hs = build_extended_handshake_packet(
             listen_port,
             rt.meta.raw_info_bytes.len(),
-            rt.privacy.pex_enabled,
+            privacy.pex_enabled,
         );
-        stream.write_all(&ext_hs).await?;
+        write_wire_all(&mut tx, &ext_hs, cancel).await?;
     }
 
     let done_snap = rt.tracker.done_snapshot();
     if let Some(bf) = build_bitfield_packet(rt.meta.piece_count, &done_snap) {
-        stream.write_all(&bf).await?;
+        write_wire_all(&mut tx, &bf, cancel).await?;
     }
 
     // Unchoke eagerly so inbound & tit-for-tat requests flow immediately.
-    stream.write_all(&frame_wire_message(1, None, &[])).await?;
+    write_wire_all(&mut tx, &frame_wire_message(1, None, &[]), cancel).await?;
 
     let mut peer_client = peer_client_initial.to_string();
     let mut peer_ut_metadata_id: u8 = 0;
@@ -4786,18 +5434,18 @@ async fn run_peer_wire_loop(
     let mut blocks_done = 0usize;
     let mut outstanding_blocks = 0usize;
 
-    let sequential = rt.req.sequential || rt.cfg.torrent_sequential_default;
-    let first_last = rt.req.first_last_piece_priority;
-
     if is_outbound && rt.tracker.has_unfinished() {
         we_are_interested = true;
-        stream.write_all(&frame_wire_message(2, None, &[])).await?;
+        write_wire_all(&mut tx, &frame_wire_message(2, None, &[]), cancel).await?;
     }
 
     let mut have_rx = rt.tracker.have_tx.subscribe();
     let mut cancel_rx = rt.tracker.cancel_tx.subscribe();
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(60));
     keepalive_tick.tick().await;
+
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut last_rx = tokio::time::Instant::now();
 
     let emit_peer = |client: &str, down: u64, up: u64, choking: bool, ph: &[bool]| {
         let have_cnt = ph.iter().filter(|&&b| b).count();
@@ -4825,12 +5473,396 @@ async fn run_peer_wire_loop(
     };
     emit_peer(&peer_client, 0, 0, peer_choking, peer_has);
 
-    let result = loop {
-        if cancel.is_cancelled() {
-            break Ok(());
+    let result = 'wire: loop {
+        // Parse all complete length-prefixed wire frames currently buffered in `rx_buf`
+        // before awaiting more bytes inside `tokio::select!` (100% cancel-safe).
+        let mut rx_pos = 0usize;
+        let mut parse_err: Option<MhsError> = None;
+        let mut graceful_exit = false;
+        while !cancel.is_cancelled() {
+            match parse_next_wire_frame(&rx_buf[rx_pos..]) {
+                Ok(Some((consumed, frame))) => {
+                    rx_pos += consumed;
+                    let WireFrame::Message {
+                        id: msg_id,
+                        payload,
+                    } = frame
+                    else {
+                        continue;
+                    };
+                    match msg_id {
+                        0 => {
+                            peer_choking = true;
+                            if let Some(p_idx) = claimed_piece.take() {
+                                rt.tracker.release_in_flight(p_idx);
+                                piece_buf.clear();
+                            }
+                            emit_peer(
+                                &peer_client,
+                                peer_down_bytes,
+                                peer_up_bytes,
+                                peer_choking,
+                                peer_has,
+                            );
+                        }
+                        1 => {
+                            peer_choking = false;
+                            emit_peer(
+                                &peer_client,
+                                peer_down_bytes,
+                                peer_up_bytes,
+                                peer_choking,
+                                peer_has,
+                            );
+                        }
+                        2 => {
+                            if let Err(e) =
+                                write_wire_all(&mut tx, &frame_wire_message(1, None, &[]), cancel)
+                                    .await
+                            {
+                                parse_err = Some(e);
+                                break;
+                            }
+                        }
+                        4 if payload.len() >= 4 => {
+                            let p = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                            if p < peer_has.len() {
+                                if !peer_has[p] {
+                                    peer_has[p] = true;
+                                    rt.tracker.increment_availability(p);
+                                }
+                                peer_info_received = true;
+                                if !we_are_interested
+                                    && rt.tracker.has_any_needed_for_peer(peer_has)
+                                {
+                                    we_are_interested = true;
+                                    if let Err(e) = write_wire_all(
+                                        &mut tx,
+                                        &frame_wire_message(2, None, &[]),
+                                        cancel,
+                                    )
+                                    .await
+                                    {
+                                        parse_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        5 => {
+                            if *peer_has_added_avail {
+                                rt.tracker.remove_peer_availability(peer_has);
+                                peer_has.fill(false);
+                            }
+                            for (p, slot) in peer_has.iter_mut().enumerate() {
+                                let byte_idx = p >> 3;
+                                if byte_idx < payload.len()
+                                    && ((payload[byte_idx] >> (7 - (p & 7))) & 1) != 0
+                                {
+                                    *slot = true;
+                                }
+                            }
+                            rt.tracker.add_peer_availability(peer_has);
+                            *peer_has_added_avail = true;
+                            peer_info_received = true;
+                            let want = rt.tracker.has_any_needed_for_peer(peer_has);
+                            if want != we_are_interested {
+                                we_are_interested = want;
+                                let id = if want { 2 } else { 3 };
+                                if let Err(e) = write_wire_all(
+                                    &mut tx,
+                                    &frame_wire_message(id, None, &[]),
+                                    cancel,
+                                )
+                                .await
+                                {
+                                    parse_err = Some(e);
+                                    break;
+                                }
+                            }
+                            emit_peer(
+                                &peer_client,
+                                peer_down_bytes,
+                                peer_up_bytes,
+                                peer_choking,
+                                peer_has,
+                            );
+                        }
+                        6 if payload.len() >= 12 => {
+                            let req_p =
+                                u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                            let req_begin =
+                                u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            let req_len =
+                                u32::from_be_bytes(payload[8..12].try_into().unwrap()) as usize;
+                            if req_p < rt.meta.piece_count
+                                && req_len > 0
+                                && req_len <= MAX_REQUEST_BLOCK_SIZE
+                                && rt.tracker.is_done(req_p)
+                            {
+                                let storage = rt.storage.clone();
+                                let slice_opt = tokio::task::spawn_blocking(move || {
+                                    storage.read_slice(req_p, req_begin, req_len)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten();
+                                if let Some(slice) = slice_opt {
+                                    let mut p_msg = Vec::with_capacity(8 + slice.len());
+                                    p_msg.extend_from_slice(&(req_p as u32).to_be_bytes());
+                                    p_msg.extend_from_slice(&(req_begin as u32).to_be_bytes());
+                                    p_msg.extend_from_slice(&slice);
+                                    if let Err(e) = write_wire_all(
+                                        &mut tx,
+                                        &frame_wire_message(7, None, &p_msg),
+                                        cancel,
+                                    )
+                                    .await
+                                    {
+                                        parse_err = Some(e);
+                                        break;
+                                    }
+                                    peer_up_bytes =
+                                        peer_up_bytes.saturating_add(slice.len() as u64);
+                                    rt.record_uploaded_bytes(slice.len() as u64);
+                                    emit_peer(
+                                        &peer_client,
+                                        peer_down_bytes,
+                                        peer_up_bytes,
+                                        peer_choking,
+                                        peer_has,
+                                    );
+                                }
+                            }
+                        }
+                        7 if payload.len() > 8 => {
+                            let p_idx =
+                                u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                            let begin =
+                                u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            let blk_data = &payload[8..];
+                            outstanding_blocks = outstanding_blocks.saturating_sub(1);
+
+                            if claimed_piece == Some(p_idx)
+                                && begin.is_multiple_of(BLOCK_SIZE)
+                                && begin.saturating_add(blk_data.len()) <= piece_size
+                            {
+                                let b_idx = begin / BLOCK_SIZE;
+                                let expected_len = BLOCK_SIZE.min(piece_size - begin);
+                                if b_idx < block_count
+                                    && blk_data.len() == expected_len
+                                    && !block_received[b_idx]
+                                {
+                                    piece_buf[begin..begin + expected_len]
+                                        .copy_from_slice(blk_data);
+                                    block_received[b_idx] = true;
+                                    blocks_done += 1;
+                                    peer_down_bytes =
+                                        peer_down_bytes.saturating_add(expected_len as u64);
+                                    rt.record_downloaded_bytes(expected_len as u64);
+
+                                    if blocks_done >= block_count {
+                                        claimed_piece = None;
+                                        let completed = std::mem::take(&mut piece_buf);
+                                        if verify_piece_sha1(&rt.meta, p_idx, &completed) {
+                                            let storage = rt.storage.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                storage.write_piece(p_idx, &completed)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(e)) => {
+                                                    parse_err = Some(e);
+                                                    break;
+                                                }
+                                                Err(e) => {
+                                                    parse_err = Some(MhsError::Internal(format!(
+                                                        "disk write panicked: {e}"
+                                                    )));
+                                                    break;
+                                                }
+                                            }
+                                            rt.tracker.mark_piece_done(p_idx);
+                                            rt.flush_btstate(false, 0);
+                                            rt.publish_snapshot();
+                                            emit_peer(
+                                                &peer_client,
+                                                peer_down_bytes,
+                                                peer_up_bytes,
+                                                peer_choking,
+                                                peer_has,
+                                            );
+                                        } else {
+                                            rt.tracker.release_in_flight(p_idx);
+                                            rt.ban_peer(peer_ep);
+                                            graceful_exit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        14 => {
+                            if *peer_has_added_avail {
+                                rt.tracker.remove_peer_availability(peer_has);
+                            }
+                            peer_has.fill(true);
+                            rt.tracker.add_peer_availability(peer_has);
+                            *peer_has_added_avail = true;
+                            peer_info_received = true;
+                            let want = rt.tracker.has_any_needed_for_peer(peer_has);
+                            if want != we_are_interested {
+                                we_are_interested = want;
+                                let id = if want { 2 } else { 3 };
+                                if let Err(e) = write_wire_all(
+                                    &mut tx,
+                                    &frame_wire_message(id, None, &[]),
+                                    cancel,
+                                )
+                                .await
+                                {
+                                    parse_err = Some(e);
+                                    break;
+                                }
+                            }
+                            emit_peer(
+                                &peer_client,
+                                peer_down_bytes,
+                                peer_up_bytes,
+                                peer_choking,
+                                peer_has,
+                            );
+                        }
+                        15 => {
+                            peer_info_received = true;
+                            if we_are_interested {
+                                we_are_interested = false;
+                                if let Err(e) = write_wire_all(
+                                    &mut tx,
+                                    &frame_wire_message(3, None, &[]),
+                                    cancel,
+                                )
+                                .await
+                                {
+                                    parse_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        16 if payload.len() >= 12 => {
+                            let rej_p =
+                                u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
+                            let rej_begin =
+                                u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            outstanding_blocks = outstanding_blocks.saturating_sub(1);
+                            if claimed_piece == Some(rej_p) && rej_begin.is_multiple_of(BLOCK_SIZE)
+                            {
+                                let b_idx = rej_begin / BLOCK_SIZE;
+                                if b_idx < block_requested.len() {
+                                    block_requested[b_idx] = false;
+                                }
+                            }
+                        }
+                        20 if !payload.is_empty() => {
+                            let ext_id = payload[0];
+                            let rest = &payload[1..];
+                            if ext_id == 0 {
+                                if let Ok((d, _)) = parse_bencode_lenient_prefix(rest) {
+                                    if let Some(v) = d
+                                        .dict_get_str("v")
+                                        .and_then(BencodeNode::as_str_lossy)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        peer_client = v;
+                                    }
+                                    if let Some(m) = d.dict_get_str("m")
+                                        && let Some(ut) = m
+                                            .dict_get_str("ut_metadata")
+                                            .and_then(BencodeNode::as_int)
+                                        && let Ok(ut_u8) = u8::try_from(ut)
+                                    {
+                                        peer_ut_metadata_id = ut_u8;
+                                    }
+                                }
+                            } else if ext_id == 1 && rt.privacy_snapshot().pex_enabled {
+                                // BEP-11 ut_pex strictly disabled on BEP-27 private torrents!
+                                if let Ok((pex, _)) = parse_bencode_lenient_prefix(rest) {
+                                    let bl = rt
+                                        .inner
+                                        .blocklist
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    let loopback_policy =
+                                        rt.inner.policy.resolver().loopback_policy();
+                                    let mut pex_peers = Vec::new();
+                                    if let Some(add4) =
+                                        pex.dict_get_str("added").and_then(BencodeNode::as_bytes)
+                                    {
+                                        parse_compact_ipv4_peers(
+                                            add4,
+                                            loopback_policy,
+                                            &bl,
+                                            &mut pex_peers,
+                                        );
+                                    }
+                                    if let Some(add6) =
+                                        pex.dict_get_str("added6").and_then(BencodeNode::as_bytes)
+                                    {
+                                        parse_compact_ipv6_peers(
+                                            add6,
+                                            loopback_policy,
+                                            &bl,
+                                            &mut pex_peers,
+                                        );
+                                    }
+                                    for ep in pex_peers {
+                                        rt.push_peer(ep, "pex");
+                                    }
+                                }
+                            } else if ext_id == 2
+                                && peer_ut_metadata_id > 0
+                                && !rt.meta.raw_info_bytes.is_empty()
+                                && let Ok((req_d, _)) = parse_bencode_lenient_prefix(rest)
+                                && req_d.dict_get_str("msg_type").and_then(BencodeNode::as_int)
+                                    == Some(0)
+                                && let Some(p_i64) =
+                                    req_d.dict_get_str("piece").and_then(BencodeNode::as_int)
+                            {
+                                let pkt = build_ut_metadata_response_packet(
+                                    peer_ut_metadata_id,
+                                    p_i64,
+                                    &rt.meta.raw_info_bytes,
+                                );
+                                if let Err(e) = write_wire_all(&mut tx, &pkt, cancel).await {
+                                    parse_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    parse_err = Some(e);
+                    break;
+                }
+            }
         }
-        if is_outbound && !rt.tracker.has_unfinished() {
-            break Ok(());
+        if rx_pos > 0 {
+            rx_buf.drain(..rx_pos);
+            if rx_buf.is_empty() && rx_buf.capacity() > 256 * 1024 {
+                rx_buf.shrink_to(64 * 1024);
+            }
+        }
+        if let Some(e) = parse_err {
+            break 'wire Err(e);
+        }
+        if graceful_exit || cancel.is_cancelled() || (is_outbound && !rt.tracker.has_unfinished()) {
+            break 'wire Ok(());
         }
 
         // Claim and pipeline block requests when unchoked and peer has advertised pieces.
@@ -4861,7 +5893,7 @@ async fn run_peer_wire_loop(
                     if want != we_are_interested {
                         we_are_interested = want;
                         let id = if want { 2 } else { 3 };
-                        stream.write_all(&frame_wire_message(id, None, &[])).await?;
+                        write_wire_all(&mut tx, &frame_wire_message(id, None, &[]), cancel).await?;
                     }
                 }
             }
@@ -4880,8 +5912,7 @@ async fn run_peer_wire_loop(
                     req_payload[0..4].copy_from_slice(&(p_idx as u32).to_be_bytes());
                     req_payload[4..8].copy_from_slice(&(blk_off as u32).to_be_bytes());
                     req_payload[8..12].copy_from_slice(&(blk_len as u32).to_be_bytes());
-                    stream
-                        .write_all(&frame_wire_message(6, None, &req_payload))
+                    write_wire_all(&mut tx, &frame_wire_message(6, None, &req_payload), cancel)
                         .await?;
                     block_requested[b_idx] = true;
                     outstanding_blocks += 1;
@@ -4889,16 +5920,30 @@ async fn run_peer_wire_loop(
             }
         }
 
+        let avail = (MAX_WIRE_MESSAGE_BYTES + 4).saturating_sub(rx_buf.len());
+        if avail == 0 {
+            break 'wire Err(MhsError::ArchiveUnsafe(
+                "wire receive buffer reached max bound without complete frame".into(),
+            ));
+        }
+
+        let mut limited = (&mut rx).take(avail as u64);
         tokio::select! {
             biased;
-            () = cancel.cancelled() => break Ok(()),
+            () = cancel.cancelled() => break 'wire Ok(()),
+            () = tokio::time::sleep_until(last_rx + WIRE_IO_TIMEOUT) => {
+                break 'wire Err(MhsError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wire read timeout",
+                )));
+            }
             _ = keepalive_tick.tick() => {
-                stream.write_all(&[0u8; 4]).await?;
+                write_wire_all(&mut tx, &[0u8; 4], cancel).await?;
             }
             Ok(have_p) = have_rx.recv() => {
                 let mut payload = [0u8; 4];
                 payload.copy_from_slice(&(have_p as u32).to_be_bytes());
-                stream.write_all(&frame_wire_message(4, None, &payload)).await?;
+                write_wire_all(&mut tx, &frame_wire_message(4, None, &payload), cancel).await?;
             }
             Ok(finished_p) = cancel_rx.recv() => {
                 if claimed_piece == Some(finished_p) {
@@ -4911,7 +5956,12 @@ async fn run_peer_wire_loop(
                                 c_payload[0..4].copy_from_slice(&(finished_p as u32).to_be_bytes());
                                 c_payload[4..8].copy_from_slice(&(blk_off as u32).to_be_bytes());
                                 c_payload[8..12].copy_from_slice(&(blk_len as u32).to_be_bytes());
-                                let _ = stream.write_all(&frame_wire_message(8, None, &c_payload)).await;
+                                let _ = write_wire_all(
+                                    &mut tx,
+                                    &frame_wire_message(8, None, &c_payload),
+                                    cancel,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -4919,255 +5969,13 @@ async fn run_peer_wire_loop(
                     piece_buf.clear();
                 }
             }
-            msg_res = read_wire_message(stream) => {
-                let msg_opt = match msg_res {
-                    Ok(m) => m,
-                    Err(e) => break Err(e),
-                };
-                let Some((msg_id, payload)) = msg_opt else {
-                    continue;
-                };
-                match msg_id {
-                    0 => {
-                        peer_choking = true;
-                        if let Some(p_idx) = claimed_piece.take() {
-                            rt.tracker.release_in_flight(p_idx);
-                            piece_buf.clear();
-                        }
-                        emit_peer(&peer_client, peer_down_bytes, peer_up_bytes, peer_choking, peer_has);
+            read_res = limited.read_buf(&mut rx_buf) => {
+                match read_res {
+                    Ok(0) => break 'wire Ok(()),
+                    Ok(_) => {
+                        last_rx = tokio::time::Instant::now();
                     }
-                    1 => {
-                        peer_choking = false;
-                        emit_peer(&peer_client, peer_down_bytes, peer_up_bytes, peer_choking, peer_has);
-                    }
-                    2 => {
-                        stream.write_all(&frame_wire_message(1, None, &[])).await?;
-                    }
-                    4 if payload.len() >= 4 => {
-                        let p = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
-                        if p < peer_has.len() {
-                            if !peer_has[p] {
-                                peer_has[p] = true;
-                                rt.tracker.increment_availability(p);
-                            }
-                            peer_info_received = true;
-                            if !we_are_interested && rt.tracker.has_any_needed_for_peer(peer_has) {
-                                we_are_interested = true;
-                                stream.write_all(&frame_wire_message(2, None, &[])).await?;
-                            }
-                        }
-                    }
-                    5 => {
-                        if *peer_has_added_avail {
-                            rt.tracker.remove_peer_availability(peer_has);
-                            peer_has.fill(false);
-                        }
-                        for (p, slot) in peer_has.iter_mut().enumerate() {
-                            let byte_idx = p >> 3;
-                            if byte_idx < payload.len() && ((payload[byte_idx] >> (7 - (p & 7))) & 1) != 0 {
-                                *slot = true;
-                            }
-                        }
-                        rt.tracker.add_peer_availability(peer_has);
-                        *peer_has_added_avail = true;
-                        peer_info_received = true;
-                        let want = rt.tracker.has_any_needed_for_peer(peer_has);
-                        if want != we_are_interested {
-                            we_are_interested = want;
-                            let id = if want { 2 } else { 3 };
-                            stream.write_all(&frame_wire_message(id, None, &[])).await?;
-                        }
-                        emit_peer(&peer_client, peer_down_bytes, peer_up_bytes, peer_choking, peer_has);
-                    }
-                    6 if payload.len() >= 12 => {
-                        let req_p = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
-                        let req_begin = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                        let req_len = u32::from_be_bytes(payload[8..12].try_into().unwrap()) as usize;
-                        if req_p < rt.meta.piece_count
-                            && req_len > 0
-                            && req_len <= MAX_REQUEST_BLOCK_SIZE
-                            && rt.tracker.is_done(req_p)
-                        {
-                            let storage = rt.storage.clone();
-                            let slice_opt = tokio::task::spawn_blocking(move || {
-                                storage.read_slice(req_p, req_begin, req_len)
-                            })
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .flatten();
-                            if let Some(slice) = slice_opt {
-                                let mut p_msg = Vec::with_capacity(8 + slice.len());
-                                p_msg.extend_from_slice(&(req_p as u32).to_be_bytes());
-                                p_msg.extend_from_slice(&(req_begin as u32).to_be_bytes());
-                                p_msg.extend_from_slice(&slice);
-                                stream.write_all(&frame_wire_message(7, None, &p_msg)).await?;
-                                peer_up_bytes = peer_up_bytes.saturating_add(slice.len() as u64);
-                                rt.record_uploaded_bytes(slice.len() as u64);
-                                emit_peer(&peer_client, peer_down_bytes, peer_up_bytes, peer_choking, peer_has);
-                            }
-                        }
-                    }
-                    7 if payload.len() > 8 => {
-                        let p_idx = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
-                        let begin = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                        let blk_data = &payload[8..];
-                        outstanding_blocks = outstanding_blocks.saturating_sub(1);
-
-                        if claimed_piece == Some(p_idx)
-                            && begin.is_multiple_of(BLOCK_SIZE)
-                            && begin.saturating_add(blk_data.len()) <= piece_size
-                        {
-                            let b_idx = begin / BLOCK_SIZE;
-                            let expected_len = BLOCK_SIZE.min(piece_size - begin);
-                            if b_idx < block_count
-                                && blk_data.len() == expected_len
-                                && !block_received[b_idx]
-                            {
-                                piece_buf[begin..begin + expected_len].copy_from_slice(blk_data);
-                                block_received[b_idx] = true;
-                                blocks_done += 1;
-                                peer_down_bytes = peer_down_bytes.saturating_add(expected_len as u64);
-                                rt.record_downloaded_bytes(expected_len as u64);
-
-                                if blocks_done >= block_count {
-                                    claimed_piece = None;
-                                    let completed = std::mem::take(&mut piece_buf);
-                                    if verify_piece_sha1(&rt.meta, p_idx, &completed) {
-                                        let storage = rt.storage.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            storage.write_piece(p_idx, &completed)
-                                        })
-                                        .await
-                                        .map_err(|e| {
-                                            MhsError::Internal(format!("disk write panicked: {e}"))
-                                        })??;
-                                        rt.tracker.mark_piece_done(p_idx);
-                                        rt.flush_btstate(false, 0);
-                                        rt.publish_snapshot();
-                                        emit_peer(
-                                            &peer_client,
-                                            peer_down_bytes,
-                                            peer_up_bytes,
-                                            peer_choking,
-                                            peer_has,
-                                        );
-                                    } else {
-                                        rt.tracker.release_in_flight(p_idx);
-                                        rt.ban_peer(peer_ep);
-                                        break Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    14 => {
-                        if *peer_has_added_avail {
-                            rt.tracker.remove_peer_availability(peer_has);
-                        }
-                        peer_has.fill(true);
-                        rt.tracker.add_peer_availability(peer_has);
-                        *peer_has_added_avail = true;
-                        peer_info_received = true;
-                        let want = rt.tracker.has_any_needed_for_peer(peer_has);
-                        if want != we_are_interested {
-                            we_are_interested = want;
-                            let id = if want { 2 } else { 3 };
-                            stream.write_all(&frame_wire_message(id, None, &[])).await?;
-                        }
-                        emit_peer(&peer_client, peer_down_bytes, peer_up_bytes, peer_choking, peer_has);
-                    }
-                    15 => {
-                        peer_info_received = true;
-                        if we_are_interested {
-                            we_are_interested = false;
-                            stream.write_all(&frame_wire_message(3, None, &[])).await?;
-                        }
-                    }
-                    16 if payload.len() >= 12 => {
-                        let rej_p = u32::from_be_bytes(payload[0..4].try_into().unwrap()) as usize;
-                        let rej_begin = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-                        outstanding_blocks = outstanding_blocks.saturating_sub(1);
-                        if claimed_piece == Some(rej_p) && rej_begin.is_multiple_of(BLOCK_SIZE) {
-                            let b_idx = rej_begin / BLOCK_SIZE;
-                            if b_idx < block_requested.len() {
-                                block_requested[b_idx] = false;
-                            }
-                        }
-                    }
-                    20 if !payload.is_empty() => {
-                        let ext_id = payload[0];
-                        let rest = &payload[1..];
-                        if ext_id == 0 {
-                            if let Ok((d, _)) = parse_bencode_lenient_prefix(rest) {
-                                if let Some(v) = d
-                                    .dict_get_str("v")
-                                    .and_then(BencodeNode::as_str_lossy)
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    peer_client = v;
-                                }
-                                if let Some(m) = d.dict_get_str("m")
-                                    && let Some(ut) =
-                                        m.dict_get_str("ut_metadata").and_then(BencodeNode::as_int)
-                                    && let Ok(ut_u8) = u8::try_from(ut)
-                                {
-                                    peer_ut_metadata_id = ut_u8;
-                                }
-                            }
-                        } else if ext_id == 1 && rt.privacy.pex_enabled {
-                            // BEP-11 ut_pex strictly disabled on BEP-27 private torrents!
-                            if let Ok((pex, _)) = parse_bencode_lenient_prefix(rest) {
-                                let bl = rt
-                                    .inner
-                                    .blocklist
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                let loopback_policy = rt.inner.policy.resolver().loopback_policy();
-                                let mut pex_peers = Vec::new();
-                                if let Some(add4) =
-                                    pex.dict_get_str("added").and_then(BencodeNode::as_bytes)
-                                {
-                                    parse_compact_ipv4_peers(
-                                        add4,
-                                        loopback_policy,
-                                        &bl,
-                                        &mut pex_peers,
-                                    );
-                                }
-                                if let Some(add6) =
-                                    pex.dict_get_str("added6").and_then(BencodeNode::as_bytes)
-                                {
-                                    parse_compact_ipv6_peers(
-                                        add6,
-                                        loopback_policy,
-                                        &bl,
-                                        &mut pex_peers,
-                                    );
-                                }
-                                for ep in pex_peers {
-                                    rt.push_peer(ep, "pex");
-                                }
-                            }
-                        } else if ext_id == 2
-                            && peer_ut_metadata_id > 0
-                            && !rt.meta.raw_info_bytes.is_empty()
-                            && let Ok((req_d, _)) = parse_bencode_lenient_prefix(rest)
-                            && req_d.dict_get_str("msg_type").and_then(BencodeNode::as_int)
-                                == Some(0)
-                            && let Some(p_i64) =
-                                req_d.dict_get_str("piece").and_then(BencodeNode::as_int)
-                        {
-                            let pkt = build_ut_metadata_response_packet(
-                                peer_ut_metadata_id,
-                                p_i64,
-                                &rt.meta.raw_info_bytes,
-                            );
-                            stream.write_all(&pkt).await?;
-                        }
-                    }
-                    _ => {}
+                    Err(e) => break 'wire Err(MhsError::Io(e)),
                 }
             }
         }

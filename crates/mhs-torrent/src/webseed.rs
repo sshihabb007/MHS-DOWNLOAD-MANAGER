@@ -1,14 +1,36 @@
 use std::io;
+use std::time::Duration;
 
 use mhs_core::error::{MhsError, MhsResult};
+use mhs_core::path_safety::validate_relative_path_segments;
 use mhs_core::ssrf::validate_external_uri;
 use mhs_net::{HttpRequestSpec, MhsHttpClient};
 use reqwest::Method;
+use reqwest::header::{CONTENT_RANGE, HeaderMap};
 use sha1::{Digest as _, Sha1};
 use tokio_util::sync::CancellationToken;
 
 use crate::bencode::hex_lower;
 use crate::session::TorrentMetadata;
+
+/// Maximum permitted BitTorrent piece allocation size (`64 MiB`).
+pub const MAX_PIECE_BYTES: u64 = 64 * 1024 * 1024;
+const WEBSEED_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+fn validate_single_segment_for_url(raw: &str) -> MhsResult<String> {
+    if raw.contains('/') || raw.contains('\\') {
+        return Err(MhsError::PathUnsafe(format!(
+            "unsafe path separator in WebSeed bundle name: {raw:?}"
+        )));
+    }
+    let segs = validate_relative_path_segments(raw)?;
+    if segs.len() != 1 {
+        return Err(MhsError::PathUnsafe(format!(
+            "invalid multi-segment WebSeed name: {raw:?}"
+        )));
+    }
+    Ok(segs.into_iter().next().expect("single segment"))
+}
 
 /// Builds a BEP-19 GetRight HTTP WebSeed target URL for either a single-file or multi-file entry.
 pub fn build_webseed_file_url(
@@ -28,15 +50,23 @@ pub fn build_webseed_file_url(
 
     if !is_multi_file {
         if base_url.trim_end().ends_with('/') {
+            let safe_name = validate_single_segment_for_url(torrent_name)?;
             let mut out = parsed;
             if let Ok(mut segs) = out.path_segments_mut() {
                 segs.pop_if_empty();
-                segs.push(torrent_name);
+                segs.push(&safe_name);
             }
             return Ok(out.into());
         }
         return Ok(parsed.into());
     }
+
+    let safe_bundle = if torrent_name.trim().is_empty() {
+        None
+    } else {
+        Some(validate_single_segment_for_url(torrent_name)?)
+    };
+    let safe_segs = validate_relative_path_segments(relative_path)?;
 
     let mut out = parsed;
     {
@@ -44,14 +74,99 @@ pub fn build_webseed_file_url(
             .path_segments_mut()
             .map_err(|()| MhsError::InvalidUrl("WebSeed base URL cannot be a base".into()))?;
         segs.pop_if_empty();
-        if !torrent_name.trim().is_empty() {
-            segs.push(torrent_name);
+        if let Some(ref bundle) = safe_bundle {
+            segs.push(bundle);
         }
-        for seg in relative_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
-            segs.push(seg);
+        for seg in safe_segs {
+            segs.push(&seg);
         }
     }
     Ok(out.into())
+}
+
+fn validate_206_content_range(
+    headers: &HeaderMap,
+    expected_start: u64,
+    expected_end: u64,
+) -> MhsResult<()> {
+    let raw_hdr = headers
+        .get(CONTENT_RANGE)
+        .ok_or_else(|| {
+            MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSeed HTTP 206 response missing Content-Range header",
+            ))
+        })?
+        .to_str()
+        .map_err(|_| {
+            MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSeed Content-Range header is not valid UTF-8",
+            ))
+        })?;
+    let trimmed = raw_hdr.trim();
+    let rest = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes "))
+        .map(|_| trimmed[6..].trim())
+        .ok_or_else(|| {
+            MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported WebSeed Content-Range unit: {raw_hdr:?}"),
+            ))
+        })?;
+    let (span_part, complete_part) = rest.split_once('/').ok_or_else(|| {
+        MhsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed WebSeed Content-Range header: {raw_hdr:?}"),
+        ))
+    })?;
+    let complete_clean = complete_part.trim();
+    if complete_clean != "*" {
+        let total: u64 = complete_clean.parse().map_err(|_| {
+            MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid WebSeed Content-Range total: {raw_hdr:?}"),
+            ))
+        })?;
+        if total <= expected_end {
+            return Err(MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "WebSeed Content-Range total {total} smaller than requested end {expected_end}"
+                ),
+            )));
+        }
+    }
+
+    let (start_str, end_str) = span_part.trim().split_once('-').ok_or_else(|| {
+        MhsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed WebSeed Content-Range span: {raw_hdr:?}"),
+        ))
+    })?;
+    let got_start: u64 = start_str.trim().parse().map_err(|_| {
+        MhsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid WebSeed Content-Range start: {raw_hdr:?}"),
+        ))
+    })?;
+    let got_end: u64 = end_str.trim().parse().map_err(|_| {
+        MhsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid WebSeed Content-Range end: {raw_hdr:?}"),
+        ))
+    })?;
+
+    if got_start != expected_start || got_end != expected_end {
+        return Err(MhsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "WebSeed Content-Range mismatch: got bytes {got_start}-{got_end}, expected {expected_start}-{expected_end}"
+            ),
+        )));
+    }
+    Ok(())
 }
 
 async fn fetch_http_range_exact(
@@ -78,10 +193,19 @@ async fn fetch_http_range_exact(
         Some(i64::try_from(byte_end).map_err(|_| MhsError::Internal("range end overflow".into()))?),
     ));
 
+    let deadline = tokio::time::Instant::now() + WEBSEED_REQUEST_DEADLINE;
     let resp = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(MhsError::Cancelled),
-        res = client.send(spec) => res?,
+        res = tokio::time::timeout_at(deadline, client.send(spec)) => match res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                return Err(MhsError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WebSeed request exceeded deadline",
+                )));
+            }
+        },
     };
 
     let status = resp.status().as_u16();
@@ -91,6 +215,10 @@ async fn fetch_http_range_exact(
             status,
             message: format!("WebSeed rejected byte range {byte_start}-{byte_end}"),
         });
+    }
+
+    if status == 206 {
+        validate_206_content_range(resp.headers(), byte_start, byte_end)?;
     }
 
     if let Some(cl) = resp.content_length()
@@ -109,7 +237,15 @@ async fn fetch_http_range_exact(
         let chunk_opt = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(MhsError::Cancelled),
-            res = resp.chunk() => res.map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?,
+            res = tokio::time::timeout_at(deadline, resp.chunk()) => match res {
+                Ok(inner) => inner.map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?,
+                Err(_) => {
+                    return Err(MhsError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "WebSeed chunk read exceeded cumulative deadline",
+                    )));
+                }
+            },
         };
         let Some(chunk) = chunk_opt else {
             break;
@@ -140,14 +276,22 @@ pub async fn fetch_webseed_piece(
     if piece_index >= meta.piece_count {
         return Err(MhsError::Internal("piece index out of bounds".into()));
     }
+    if meta.piece_length == 0 || meta.piece_length > MAX_PIECE_BYTES {
+        return Err(MhsError::ArchiveUnsafe(format!(
+            "unsupported piece length {} (must be 1..={MAX_PIECE_BYTES})",
+            meta.piece_length
+        )));
+    }
     let piece_global_start = (piece_index as u64).saturating_mul(meta.piece_length);
     let remaining = meta.total_size_bytes.saturating_sub(piece_global_start);
     let piece_len_u64 = meta.piece_length.min(remaining);
+    if piece_len_u64 == 0 || piece_len_u64 > MAX_PIECE_BYTES {
+        return Err(MhsError::ArchiveUnsafe(format!(
+            "piece byte length {piece_len_u64} exceeds {MAX_PIECE_BYTES} bound"
+        )));
+    }
     let piece_len = usize::try_from(piece_len_u64)
         .map_err(|_| MhsError::Internal("piece length exceeds usize".into()))?;
-    if piece_len == 0 {
-        return Err(MhsError::Internal("zero-length piece".into()));
-    }
     let piece_global_end = piece_global_start + piece_len_u64;
     let mut buf = vec![0u8; piece_len];
 
