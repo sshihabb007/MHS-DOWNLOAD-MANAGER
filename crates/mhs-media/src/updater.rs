@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
@@ -25,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::http_util::{
-    compute_file_sha256_hex, is_valid_sha256_hex, parse_sha256_sums_text, read_bounded_bytes,
-    stream_response_to_verified_temp,
+    ParsedSha256Sums, compute_file_sha256_hex, is_valid_sha256_hex, parse_sha256_sums_text,
+    read_bounded_bytes, stream_response_to_verified_temp,
 };
 
 pub const DEFAULT_REPO_SLUG: &str = "sshihabb007/MHS-DOWNLOAD-MANAGER";
@@ -408,7 +407,12 @@ impl AutoUpdater {
         {
             let sums_text = String::from_utf8_lossy(&sums_bytes);
             let parsed_sums = parse_sha256_sums_text(&sums_text);
-            if !parsed_sums.is_empty() {
+            if !parsed_sums.conflicted.is_empty() {
+                return Err(MhsError::InvalidChecksumSpec(
+                    "conflicting SHA-256 entries in SHA256SUMS.txt".into(),
+                ));
+            }
+            if !parsed_sums.entries.is_empty() {
                 assets.push(GitHubReleaseAsset {
                     name: "SHA256SUMS.txt".to_string(),
                     size: i64::try_from(sums_bytes.len()).unwrap_or(0),
@@ -416,7 +420,7 @@ impl AutoUpdater {
                     content_type: "text/plain".to_string(),
                     digest: String::new(),
                 });
-                for (name, hex) in parsed_sums {
+                for (name, hex) in parsed_sums.entries {
                     assets.push(GitHubReleaseAsset {
                         name: name.clone(),
                         size: 0,
@@ -579,7 +583,7 @@ impl AutoUpdater {
         std::fs::create_dir_all(&stage_dir)?;
 
         // Fetch SHA256SUMS.txt when present.
-        let mut sums_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut parsed_sums = ParsedSha256Sums::default();
         if let Some(ref sums_asset) = check_res.sha256_sums_asset
             && !sums_asset.browser_download_url.trim().is_empty()
         {
@@ -597,11 +601,11 @@ impl AutoUpdater {
                     message: format!("SHA256SUMS.txt fetch returned HTTP {}", status.as_u16()),
                 });
             }
-            sums_map = parse_sha256_sums_text(&String::from_utf8_lossy(&sums_bytes));
+            parsed_sums = parse_sha256_sums_text(&String::from_utf8_lossy(&sums_bytes));
         }
 
         let expected_primary_sha =
-            resolve_expected_sha256(primary, &sums_map).ok_or_else(|| {
+            resolve_expected_sha256(primary, &parsed_sums)?.ok_or_else(|| {
                 MhsError::InvalidChecksumSpec(format!(
                     "missing SHA-256 digest in SHA256SUMS.txt or release metadata for {}",
                     primary.name
@@ -629,7 +633,7 @@ impl AutoUpdater {
         if check_res.install_mode == InstallMode::Portable
             && let Some(ref ext_asset) = check_res.extension_zip_asset
             && !ext_asset.browser_download_url.trim().is_empty()
-            && let Some(ext_hash) = resolve_expected_sha256(ext_asset, &sums_map)
+            && let Some(ext_hash) = resolve_expected_sha256(ext_asset, &parsed_sums)?
         {
             let ext_name = sanitize_file_name(&ext_asset.name);
             let ext_part =
@@ -1008,13 +1012,10 @@ fn select_release_from_json_bytes(
 
 fn resolve_expected_sha256(
     asset: &GitHubReleaseAsset,
-    sums_map: &BTreeMap<String, String>,
-) -> Option<String> {
-    let key = sanitize_file_name(&asset.name).to_ascii_lowercase();
-    if let Some(from_sums) = sums_map.get(&key)
-        && is_valid_sha256_hex(from_sums)
-    {
-        return Some(from_sums.to_ascii_lowercase());
+    sums: &ParsedSha256Sums,
+) -> MhsResult<Option<String>> {
+    if let Some(from_sums) = sums.resolve_asset(&asset.name)? {
+        return Ok(Some(from_sums));
     }
     let d = asset.digest.trim();
     if let Some(hex) = d
@@ -1022,9 +1023,9 @@ fn resolve_expected_sha256(
         .or_else(|| d.strip_prefix("SHA256:"))
         && is_valid_sha256_hex(hex)
     {
-        return Some(hex.trim().to_ascii_lowercase());
+        return Ok(Some(hex.trim().to_ascii_lowercase()));
     }
-    None
+    Ok(None)
 }
 
 fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {

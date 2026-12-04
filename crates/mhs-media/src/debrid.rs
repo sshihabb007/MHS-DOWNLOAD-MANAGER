@@ -10,6 +10,7 @@ use mhs_core::secret::SecretString;
 use mhs_core::ssrf::{is_disallowed_hostname, validate_external_uri};
 use mhs_net::{HttpRequestSpec, MhsHttpClient, NetworkPolicyManager};
 use mhs_storage::SecretsVault;
+use mhs_win32::scrub_sensitive_text;
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
@@ -300,39 +301,58 @@ impl DebridManager {
         };
 
         let provider = acct.provider.trim().to_string();
-        let (url, use_bearer) = if provider.eq_ignore_ascii_case("AllDebrid") {
+        let token_ref = token.trim();
+        let (url, auth) = if provider.eq_ignore_ascii_case("AllDebrid") {
             (
                 format!("{}/v4/user?agent=MHS-Download-Manager", self.ad_base()),
-                true,
+                DebridAuth::Bearer(token_ref),
             )
         } else if provider.eq_ignore_ascii_case("Premiumize") {
-            (format!("{}/api/account/info", self.pm_base()), true)
+            (
+                format!("{}/api/account/info", self.pm_base()),
+                DebridAuth::Bearer(token_ref),
+            )
         } else if provider.eq_ignore_ascii_case("TorBox") {
-            (format!("{}/v1/api/user/me", self.tb_base()), true)
+            (
+                format!("{}/v1/api/user/me", self.tb_base()),
+                DebridAuth::Bearer(token_ref),
+            )
         } else if provider.eq_ignore_ascii_case("Mega-Debrid") {
             (
                 format!(
                     "{}/api.php?action=getUserHistory&token={}",
                     self.md_base(),
-                    url_encode(token.trim())
+                    url_encode(token_ref)
                 ),
-                false,
+                DebridAuth::RedactOnly(token_ref),
             )
         } else {
-            (format!("{}/rest/1.0/user", self.rd_base()), true)
+            (
+                format!("{}/rest/1.0/user", self.rd_base()),
+                DebridAuth::Bearer(token_ref),
+            )
         };
 
-        let spec = build_json_request(Method::GET, &url, use_bearer.then_some(token.trim()), None)?;
+        let spec = build_json_request(Method::GET, &url, auth.bearer_token(), None)
+            .map_err(|e| sanitize_debrid_error(e, Some(token_ref)))?;
         let resp = match self.http.send(spec).await {
             Ok(r) => r,
             Err(err) => {
-                acct.account_status = format!("Verification failed: {err}");
-                return Err(err);
+                let clean = sanitize_debrid_error(err, Some(token_ref));
+                acct.account_status = format!("Verification failed: {clean}");
+                return Err(clean);
             }
         };
         let status = resp.status();
         let body_bytes =
-            read_bounded_bytes(resp, MAX_DEBRID_RESPONSE_BYTES, "debrid verify").await?;
+            match read_bounded_bytes(resp, MAX_DEBRID_RESPONSE_BYTES, "debrid verify").await {
+                Ok(b) => b,
+                Err(err) => {
+                    let clean = sanitize_debrid_error(err, Some(token_ref));
+                    acct.account_status = format!("Verification failed: {clean}");
+                    return Err(clean);
+                }
+            };
         let text = String::from_utf8_lossy(&body_bytes);
         if !status.is_success() {
             let summary = format!("Error: HTTP {}", status.as_u16());
@@ -343,8 +363,17 @@ impl DebridManager {
             });
         }
 
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|e| MhsError::Internal(format!("invalid debrid account JSON: {e}")))?;
+        let json: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                let clean_msg = redact_debrid_secret(
+                    &format!("invalid debrid account JSON: {e}"),
+                    Some(token_ref),
+                );
+                acct.account_status = format!("Verification failed: {clean_msg}");
+                return Err(MhsError::Internal(clean_msg));
+            }
+        };
 
         let has_err = json_str(&json, &["status"]).is_some_and(|s| s.eq_ignore_ascii_case("error"))
             || json_str(&json, &["response_code"]).is_some_and(|s| s.eq_ignore_ascii_case("error"))
@@ -354,7 +383,8 @@ impl DebridManager {
                 .or_else(|| json_str(&json, &["detail"]))
                 .or_else(|| json_str(&json, &["response_text"]))
                 .unwrap_or("Invalid token");
-            acct.account_status = format!("Error: {err_msg}");
+            let clean_err = redact_debrid_secret(err_msg, Some(token_ref));
+            acct.account_status = format!("Error: {clean_err}");
             return Ok(DebridAccountCheck {
                 active: false,
                 status_summary: acct.account_status.clone(),
@@ -660,7 +690,12 @@ impl DebridManager {
             form.push_str(&url_encode(password));
         }
         let json = self
-            .send_json(Method::POST, &endpoint, None, Some(form))
+            .send_json_with_auth(
+                Method::POST,
+                &endpoint,
+                DebridAuth::RedactOnly(token.trim()),
+                Some(form),
+            )
             .await?;
         let direct_url = json_str(&json, &["debridLink", "link"])
             .ok_or_else(|| MhsError::NotFound("Mega-Debrid returned no link".into()))?
@@ -704,8 +739,13 @@ impl DebridManager {
             &sel_ep,
             Some(token),
             Some("files=all".to_string()),
-        )?;
-        let _ = self.http.send(sel_spec).await?;
+        )
+        .map_err(|e| sanitize_debrid_error(e, Some(token)))?;
+        let _ = self
+            .http
+            .send(sel_spec)
+            .await
+            .map_err(|e| sanitize_debrid_error(e, Some(token)))?;
 
         let info_ep = format!(
             "{}/rest/1.0/torrents/info/{}",
@@ -850,18 +890,101 @@ impl DebridManager {
         bearer_token: Option<&str>,
         form_body: Option<String>,
     ) -> MhsResult<Value> {
-        let spec = build_json_request(method, url, bearer_token, form_body)?;
-        let resp = self.http.send(spec).await?;
+        let auth = match bearer_token {
+            Some(t) => DebridAuth::Bearer(t),
+            None => DebridAuth::None,
+        };
+        self.send_json_with_auth(method, url, auth, form_body).await
+    }
+
+    async fn send_json_with_auth(
+        &self,
+        method: Method,
+        url: &str,
+        auth: DebridAuth<'_>,
+        form_body: Option<String>,
+    ) -> MhsResult<Value> {
+        let secret = auth.redaction_secret();
+        let spec = build_json_request(method, url, auth.bearer_token(), form_body)
+            .map_err(|e| sanitize_debrid_error(e, secret))?;
+        let resp = self
+            .http
+            .send(spec)
+            .await
+            .map_err(|e| sanitize_debrid_error(e, secret))?;
         let status = resp.status();
-        let bytes = read_bounded_bytes(resp, MAX_DEBRID_RESPONSE_BYTES, "debrid").await?;
+        let bytes = read_bounded_bytes(resp, MAX_DEBRID_RESPONSE_BYTES, "debrid")
+            .await
+            .map_err(|e| sanitize_debrid_error(e, secret))?;
         if !status.is_success() {
             return Err(MhsError::HttpStatus {
                 status: status.as_u16(),
                 message: format!("Debrid API returned HTTP {}", status.as_u16()),
             });
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|e| MhsError::Internal(format!("invalid Debrid JSON response: {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            MhsError::Internal(redact_debrid_secret(
+                &format!("invalid Debrid JSON response: {e}"),
+                secret,
+            ))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DebridAuth<'a> {
+    Bearer(&'a str),
+    RedactOnly(&'a str),
+    None,
+}
+
+impl<'a> DebridAuth<'a> {
+    fn bearer_token(self) -> Option<&'a str> {
+        match self {
+            Self::Bearer(t) => Some(t),
+            Self::RedactOnly(_) | Self::None => None,
+        }
+    }
+
+    fn redaction_secret(self) -> Option<&'a str> {
+        match self {
+            Self::Bearer(t) | Self::RedactOnly(t) => Some(t),
+            Self::None => None,
+        }
+    }
+}
+
+fn redact_debrid_secret(raw: &str, secret: Option<&str>) -> String {
+    let mut text = raw.to_string();
+    if let Some(tok) = secret.map(str::trim).filter(|t| t.len() >= 6) {
+        if text.contains(tok) {
+            text = text.replace(tok, "<REDACTED>");
+        }
+        let encoded = url_encode(tok);
+        if encoded.len() >= 6 && text.contains(&encoded) {
+            text = text.replace(&encoded, "<REDACTED>");
+        }
+    }
+    scrub_sensitive_text(&text)
+}
+
+fn sanitize_debrid_error(err: MhsError, secret: Option<&str>) -> MhsError {
+    match err {
+        MhsError::Io(io_err) => MhsError::Io(std::io::Error::new(
+            io_err.kind(),
+            redact_debrid_secret(&io_err.to_string(), secret),
+        )),
+        MhsError::InvalidUrl(s) => MhsError::InvalidUrl(redact_debrid_secret(&s, secret)),
+        MhsError::SsrfBlocked(s) => MhsError::SsrfBlocked(redact_debrid_secret(&s, secret)),
+        MhsError::HttpStatus { status, message } => MhsError::HttpStatus {
+            status,
+            message: redact_debrid_secret(&message, secret),
+        },
+        MhsError::AuthRequired(s) => MhsError::AuthRequired(redact_debrid_secret(&s, secret)),
+        MhsError::RateLimited(s) => MhsError::RateLimited(redact_debrid_secret(&s, secret)),
+        MhsError::NotFound(s) => MhsError::NotFound(redact_debrid_secret(&s, secret)),
+        MhsError::Internal(s) => MhsError::Internal(redact_debrid_secret(&s, secret)),
+        other => other,
     }
 }
 

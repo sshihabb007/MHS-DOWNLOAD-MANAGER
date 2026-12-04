@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,8 +53,11 @@ pub const COMPATIBLE_FORMAT_SELECTOR: &str = "bv*[vcodec^=avc]+ba[acodec^=mp4a]/
 
 const MAX_TEXT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HELPER_BINARY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_STDOUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STDOUT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STDOUT_LINE_BYTES: usize = 65_536;
+const MAX_JSON_STDOUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const STDOUT_READ_CHUNK_BYTES: usize = 8192;
 const LIVE_STOP_GRACE_WAIT: Duration = Duration::from_secs(3);
 
 /// Supported managed external media tools installed under `<baseDataDir>\tools\`.
@@ -410,6 +413,7 @@ impl MediaHelpersManager {
                     .await
                 {
                     Ok(s) => s,
+                    Err(err @ MhsError::InvalidChecksumSpec(_)) => return Err(err),
                     Err(_) => {
                         self.fetch_expected_sha256_from_github_api(
                             &self.sources.deno_api_url,
@@ -532,16 +536,11 @@ impl MediaHelpersManager {
         }
         let body = String::from_utf8_lossy(&bytes);
         let parsed = parse_sha256_sums_text(&body);
-        let key = sanitize_file_name(asset_name).to_ascii_lowercase();
-        parsed
-            .get(&key)
-            .cloned()
-            .filter(|h| is_valid_sha256_hex(h))
-            .ok_or_else(|| {
-                MhsError::InvalidChecksumSpec(format!(
-                    "missing valid SHA-256 entry for {asset_name} in {sums_url}"
-                ))
-            })
+        parsed.resolve_asset(asset_name)?.ok_or_else(|| {
+            MhsError::InvalidChecksumSpec(format!(
+                "missing valid SHA-256 entry for {asset_name} in {sums_url}"
+            ))
+        })
     }
 
     async fn fetch_expected_sha256_from_github_api(
@@ -570,6 +569,7 @@ impl MediaHelpersManager {
             .get("assets")
             .and_then(Value::as_array)
             .ok_or_else(|| MhsError::NotFound("GitHub release metadata missing assets".into()))?;
+        let mut found_digest: Option<String> = None;
         for asset in assets {
             let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
             if !name.eq_ignore_ascii_case(asset_name) {
@@ -582,12 +582,23 @@ impl MediaHelpersManager {
                     .or_else(|| digest.trim().strip_prefix("SHA256:"))
                 && is_valid_sha256_hex(hex)
             {
-                return Ok(hex.trim().to_ascii_lowercase());
+                let norm = hex.trim().to_ascii_lowercase();
+                if let Some(ref prev) = found_digest {
+                    if !prev.eq_ignore_ascii_case(&norm) {
+                        return Err(MhsError::InvalidChecksumSpec(format!(
+                            "conflicting SHA-256 digest metadata for {asset_name}"
+                        )));
+                    }
+                } else {
+                    found_digest = Some(norm);
+                }
             }
         }
-        Err(MhsError::InvalidChecksumSpec(format!(
-            "missing sha256 digest for {asset_name} in release metadata"
-        )))
+        found_digest.ok_or_else(|| {
+            MhsError::InvalidChecksumSpec(format!(
+                "missing sha256 digest for {asset_name} in release metadata"
+            ))
+        })
     }
 
     async fn download_verified_binary(
@@ -731,7 +742,7 @@ impl MediaHelpersManager {
 
         let cancel = CancellationToken::new();
         let output = self
-            .run_managed_subprocess(
+            .run_managed_subprocess_with_line_cap(
                 &ytdlp_exe,
                 &argv,
                 Some(&tools_dir),
@@ -740,6 +751,7 @@ impl MediaHelpersManager {
                 &cancel,
                 None,
                 None,
+                MAX_JSON_STDOUT_LINE_BYTES,
             )
             .await?;
 
@@ -1365,6 +1377,33 @@ impl MediaHelpersManager {
         live_stop_signal: Option<Arc<AtomicBool>>,
         on_stdout_line: Option<StdoutLineCallback>,
     ) -> MhsResult<SubprocessOutput> {
+        self.run_managed_subprocess_with_line_cap(
+            exe,
+            args,
+            working_dir,
+            timeout,
+            cfg,
+            cancel,
+            live_stop_signal,
+            on_stdout_line,
+            MAX_STDOUT_LINE_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_managed_subprocess_with_line_cap(
+        &self,
+        exe: &Path,
+        args: &[String],
+        working_dir: Option<&Path>,
+        timeout: Duration,
+        cfg: &AppConfig,
+        cancel: &CancellationToken,
+        live_stop_signal: Option<Arc<AtomicBool>>,
+        on_stdout_line: Option<StdoutLineCallback>,
+        max_line_bytes: usize,
+    ) -> MhsResult<SubprocessOutput> {
         let mut _proxy_guard = ActiveProxyGuard(None);
         let proxy_url: Zeroizing<String> = if SubprocessLoopbackProxy::needs_local_relay(cfg) {
             let proxy = SubprocessLoopbackProxy::start(self.policy.clone()).await?;
@@ -1397,6 +1436,7 @@ impl MediaHelpersManager {
                 &cancel_cloned,
                 live_stop_signal.as_deref(),
                 on_stdout_line.as_deref(),
+                max_line_bytes,
             )
         })
         .await
@@ -1413,6 +1453,43 @@ pub struct SubprocessOutput {
     pub stopped_gracefully: bool,
 }
 
+fn append_bounded_stdout(collected: &mut String, piece: &str) {
+    if piece.is_empty() || collected.len() >= MAX_STDOUT_BUFFER_BYTES {
+        return;
+    }
+    let remaining = MAX_STDOUT_BUFFER_BYTES - collected.len();
+    if piece.len() <= remaining {
+        collected.push_str(piece);
+    } else {
+        let mut cut = remaining;
+        while cut > 0 && !piece.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        collected.push_str(&piece[..cut]);
+    }
+}
+
+fn flush_stdout_line(
+    line_buf: &mut Vec<u8>,
+    delim: Option<u8>,
+    collected: &mut String,
+    on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) {
+    let line_str = String::from_utf8_lossy(line_buf);
+    if let Some(cb) = on_stdout_line {
+        cb(&line_str);
+    }
+    append_bounded_stdout(collected, &line_str);
+    if let Some(d) = delim {
+        match d {
+            b'\n' => append_bounded_stdout(collected, "\n"),
+            b'\r' => append_bounded_stdout(collected, "\r"),
+            _ => {}
+        }
+    }
+    line_buf.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_job_object_process_blocking(
     exe: &Path,
@@ -1423,6 +1500,7 @@ fn run_job_object_process_blocking(
     cancel: &CancellationToken,
     live_stop_signal: Option<&AtomicBool>,
     on_stdout_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    max_line_bytes: usize,
 ) -> MhsResult<SubprocessOutput> {
     if !exe.is_file() {
         return Err(MhsError::NotFound(format!(
@@ -1442,27 +1520,64 @@ fn run_job_object_process_blocking(
 
     std::thread::scope(|scope| {
         let out_handle = scope.spawn(move || -> String {
-            let Some(pipe) = stdout_pipe else {
+            let Some(mut pipe) = stdout_pipe else {
                 return String::new();
             };
-            let mut reader = BufReader::new(pipe);
             let mut collected = String::new();
-            let mut line_buf = Vec::new();
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; STDOUT_READ_CHUNK_BYTES];
+            let mut prev_was_cr = false;
+
             loop {
-                line_buf.clear();
-                match reader.read_until(b'\n', &mut line_buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let s = String::from_utf8_lossy(&line_buf);
-                        let trimmed_end = s.trim_end_matches(['\r', '\n']);
-                        if let Some(cb) = on_stdout_line {
-                            cb(trimmed_end);
+                let n = match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let mut pos = 0usize;
+                while pos < n {
+                    let slice = &chunk[pos..n];
+                    if let Some(rel_delim) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                        let seg = &slice[..rel_delim];
+                        if !seg.is_empty() {
+                            prev_was_cr = false;
+                            let avail = max_line_bytes.saturating_sub(line_buf.len());
+                            let take = seg.len().min(avail);
+                            if take > 0 {
+                                line_buf.extend_from_slice(&seg[..take]);
+                            }
                         }
-                        if collected.len().saturating_add(s.len()) <= MAX_STDOUT_BUFFER_BYTES {
-                            collected.push_str(&s);
+                        let delim = slice[rel_delim];
+                        if delim == b'\n' && prev_was_cr && line_buf.is_empty() {
+                            append_bounded_stdout(&mut collected, "\n");
+                            prev_was_cr = false;
+                        } else {
+                            flush_stdout_line(
+                                &mut line_buf,
+                                Some(delim),
+                                &mut collected,
+                                on_stdout_line,
+                            );
+                            prev_was_cr = delim == b'\r';
                         }
+                        pos += rel_delim + 1;
+                    } else {
+                        if !slice.is_empty() {
+                            prev_was_cr = false;
+                            let avail = max_line_bytes.saturating_sub(line_buf.len());
+                            let take = slice.len().min(avail);
+                            if take > 0 {
+                                line_buf.extend_from_slice(&slice[..take]);
+                            }
+                        }
+                        break;
                     }
                 }
+            }
+
+            if !line_buf.is_empty() {
+                flush_stdout_line(&mut line_buf, None, &mut collected, on_stdout_line);
             }
             collected
         });
@@ -1471,17 +1586,19 @@ fn run_job_object_process_blocking(
             let Some(mut pipe) = stderr_pipe else {
                 return String::new();
             };
-            let mut buf = [0u8; 8192];
+            let mut buf = [0u8; STDOUT_READ_CHUNK_BYTES];
             let mut raw = Vec::new();
             loop {
                 match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         let take = n.min(MAX_STDERR_BUFFER_BYTES.saturating_sub(raw.len()));
                         if take > 0 {
                             raw.extend_from_slice(&buf[..take]);
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             String::from_utf8_lossy(&raw).into_owned()

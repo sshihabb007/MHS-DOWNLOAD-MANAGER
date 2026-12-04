@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
@@ -20,12 +20,39 @@ pub(crate) fn strip_control_chars(raw: &str) -> String {
     raw.chars().filter(|&c| c >= ' ' && c != '\u{7F}').collect()
 }
 
+/// Parsed `SHA256SUMS` / `.sha256sum` manifest tracking both valid digests and permanently
+/// conflicted basenames (including 3+ entries for the same asset).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedSha256Sums {
+    pub entries: BTreeMap<String, String>,
+    pub conflicted: HashSet<String>,
+}
+
+impl ParsedSha256Sums {
+    /// Looks up the expected SHA-256 hex digest for `asset_name`, failing closed if the manifest
+    /// contained conflicting digests for that basename.
+    pub fn resolve_asset(&self, asset_name: &str) -> MhsResult<Option<String>> {
+        let key = sanitize_file_name(asset_name).to_ascii_lowercase();
+        if self.conflicted.contains(&key) {
+            return Err(MhsError::InvalidChecksumSpec(format!(
+                "conflicting SHA-256 entries for {asset_name} in SHA256SUMS manifest"
+            )));
+        }
+        Ok(self
+            .entries
+            .get(&key)
+            .filter(|h| is_valid_sha256_hex(h))
+            .map(|h| h.to_ascii_lowercase()))
+    }
+}
+
 /// Parses a `SHA256SUMS` / `SHA2-256SUMS` / `.sha256sum` manifest into lowercase basename -> hex.
 ///
-/// Rejects conflicting digests for the same sanitized basename so duplicate entries cannot override
-/// verification silently.
-pub(crate) fn parse_sha256_sums_text(content: &str) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
+/// Marks conflicting digests for the same sanitized basename in `conflicted` permanently so 3+
+/// entries for that basename can never re-insert a digest or silently fall back.
+pub(crate) fn parse_sha256_sums_text(content: &str) -> ParsedSha256Sums {
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
     let clean = content.trim_start_matches('\u{FEFF}');
     for raw_line in clean.lines() {
         let line = raw_line.trim_matches(|c: char| matches!(c, '\u{FEFF}' | ' ' | '\t'));
@@ -52,15 +79,22 @@ pub(crate) fn parse_sha256_sums_text(content: &str) -> BTreeMap<String, String> 
         if leaf.is_empty() {
             continue;
         }
-        if let Some(existing) = map.get(&leaf)
-            && !existing.eq_ignore_ascii_case(&hash)
-        {
-            map.remove(&leaf);
+        if conflicted.contains(&leaf) {
             continue;
         }
-        map.insert(leaf, hash);
+        if let Some(existing) = entries.get(&leaf) {
+            if !existing.eq_ignore_ascii_case(&hash) {
+                entries.remove(&leaf);
+                conflicted.insert(leaf);
+            }
+            continue;
+        }
+        entries.insert(leaf, hash);
     }
-    map
+    ParsedSha256Sums {
+        entries,
+        conflicted,
+    }
 }
 
 /// Reads an HTTP response body into memory while enforcing a hard byte limit.

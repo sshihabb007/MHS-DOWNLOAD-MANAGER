@@ -18,7 +18,10 @@ use mhs_core::models::{AppConfig, DebridAccount, RssFeedConfig};
 use mhs_core::secret::SecretString;
 use mhs_media::debrid::{DebridEndpoints, DebridManager};
 use mhs_media::gdrive::GoogleDriveResolver;
-use mhs_media::helpers::{HelperTool, HelperToolSources, MediaHelpersManager, TempSecretFile};
+use mhs_media::helpers::{
+    HelperTool, HelperToolSources, MAX_STDOUT_BUFFER_BYTES, MAX_STDOUT_LINE_BYTES,
+    MediaHelpersManager, TempSecretFile,
+};
 use mhs_media::innertube::{YouTubeInnerTubeResolver, select_best_stream_pair};
 use mhs_media::rss::{MAX_FEED_BYTES, RssFeedManager, extract_episode_identity_key};
 use mhs_media::updater::{AutoUpdater, ReleaseCheckOptions};
@@ -229,9 +232,40 @@ async fn sec10_updater_rejects_downgrade_untrusted_origin_bad_sha256_pins_handle
             )
             .route(
                 "/download/v2.1.0/BADSHA256SUMS.txt",
-                get(move || {
-                    let body = format!("{wrong_sha}  MHS-Download-Manager-Portable.exe\n");
-                    async move { body }
+                get({
+                    let wrong = wrong_sha.clone();
+                    move || {
+                        let body = format!("{wrong}  MHS-Download-Manager-Portable.exe\n");
+                        async move { body }
+                    }
+                }),
+            )
+            .route(
+                "/download/v2.1.0/CONFLICT2_SHA256SUMS.txt",
+                get({
+                    let st = state.clone();
+                    let wrong = wrong_sha.clone();
+                    move || {
+                        let body = format!(
+                            "{}  MHS-Download-Manager-Portable.exe\n{}  MHS-Download-Manager-Portable.exe\n",
+                            st.installer_sha256, wrong
+                        );
+                        async move { body }
+                    }
+                }),
+            )
+            .route(
+                "/download/v2.1.0/CONFLICT3_SHA256SUMS.txt",
+                get({
+                    let st = state.clone();
+                    let wrong = wrong_sha.clone();
+                    move || {
+                        let body = format!(
+                            "{}  MHS-Download-Manager-Portable.exe\n{}  MHS-Download-Manager-Portable.exe\n{}  MHS-Download-Manager-Portable.exe\n",
+                            st.installer_sha256, wrong, st.installer_sha256
+                        );
+                        async move { body }
+                    }
                 }),
             )
             .route(
@@ -385,6 +419,29 @@ async fn sec10_updater_rejects_downgrade_untrusted_origin_bad_sha256_pins_handle
         bad_sha_res.is_err(),
         "mismatched SHA256SUMS.txt MUST fail closed"
     );
+
+    // 4c-2. Conflicting 2-entry and 3-entry SHA256SUMS.txt MUST fail closed even when primary.digest is populated!
+    for path_suffix in [
+        "/download/v2.1.0/CONFLICT2_SHA256SUMS.txt",
+        "/download/v2.1.0/CONFLICT3_SHA256SUMS.txt",
+    ] {
+        let mut conflict_check = check_ok.clone();
+        conflict_check.primary_asset.as_mut().unwrap().digest =
+            format!("sha256:{}", sha256_hex(&fake_exe));
+        conflict_check
+            .sha256_sums_asset
+            .as_mut()
+            .unwrap()
+            .browser_download_url = format!("{base_url}{path_suffix}");
+        let res = updater
+            .download_and_verify(&conflict_check, &cfg, tmp.path())
+            .await;
+        assert!(
+            matches!(res, Err(mhs_core::error::MhsError::InvalidChecksumSpec(_))),
+            "conflicting SHA256SUMS ({path_suffix}) MUST fail closed with InvalidChecksumSpec without falling back to primary.digest: {:?}",
+            res.err()
+        );
+    }
 
     // 4d. Verified download returns PinnedVerifiedInstaller locking EXE against write/rename/delete (SEC-10)
     let pinned = updater
@@ -1456,5 +1513,235 @@ async fn media_helpers_job_subprocess_and_live_stop_q_signal() {
         live_out.stdout.contains("LIVE_GOT_q"),
         "expected child stdin to receive 'q\\n', got: {:?}",
         live_out.stdout
+    );
+}
+
+// ===========================================================================
+// Suite 8 (Round 1 Fixes): Conflict Fail-Closed, Mega-Debrid Scrubbing &
+//                          Bounded Chunked Stdout (\r + >128 KiB zero-\n)
+// ===========================================================================
+
+#[tokio::test]
+async fn round1_sha256sums_conflict_mega_debrid_redaction_and_bounded_stdout() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Conflicted Deno sidecar SHA256SUMS MUST fail closed without falling back to GitHub API digest.
+    let deno_zip = b"PK_MOCK_DENO_ARCHIVE_CONFLICT_TEST".to_vec();
+    let deno_sha = sha256_hex(&deno_zip);
+    let wrong_sha = "b".repeat(64);
+    let deno_sha_api = deno_sha.clone();
+    let helper_router = Router::new()
+        .route(
+            "/deno.zip",
+            get(move || async move { deno_zip.clone() }),
+        )
+        .route(
+            "/deno.sha256sum",
+            get(move || {
+                let txt = format!(
+                    "{deno_sha}  deno-x86_64-pc-windows-msvc.zip\n{wrong_sha}  deno-x86_64-pc-windows-msvc.zip\n{deno_sha}  deno-x86_64-pc-windows-msvc.zip\n"
+                );
+                async move { txt }
+            }),
+        )
+        .route(
+            "/deno/release",
+            get(move || {
+                let d = format!("sha256:{deno_sha_api}");
+                async move {
+                    Json(json!({
+                        "assets": [{
+                            "name": "deno-x86_64-pc-windows-msvc.zip",
+                            "digest": d
+                        }]
+                    }))
+                }
+            }),
+        );
+    let (h_addr, h_srv) = spawn_mock_server(helper_router).await;
+    let h_base = format!("http://{h_addr}");
+    let cfg = AppConfig::default();
+    let policy = make_test_policy(cfg.clone());
+    let helper_mgr = MediaHelpersManager::with_sources(
+        tmp.path(),
+        policy.clone(),
+        HelperToolSources {
+            deno_url: format!("{h_base}/deno.zip"),
+            deno_sha_url: format!("{h_base}/deno.sha256sum"),
+            deno_api_url: format!("{h_base}/deno/release"),
+            ..HelperToolSources::default()
+        },
+    );
+    let helper_res = helper_mgr.install_tool(HelperTool::Deno, None).await;
+    assert!(
+        matches!(
+            helper_res,
+            Err(mhs_core::error::MhsError::InvalidChecksumSpec(_))
+        ),
+        "conflicted helper sidecar SHA256SUMS must fail closed without API digest fallback: {helper_res:?}"
+    );
+    h_srv.abort();
+
+    // 2. Mega-Debrid transport failure & JSON error MUST never leak token in err or acct.account_status!
+    const SENTINEL_TOKEN: &str = "MEGA_SECRET_SENTINEL_999";
+    let vault = make_test_vault(tmp.path());
+
+    // Bind & immediately drop a listener to guarantee an immediate connection-refused transport failure.
+    let dead_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dead port");
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let mut md_acct = DebridAccount {
+        provider: "Mega-Debrid".to_string(),
+        enabled: true,
+        encrypted_api_token: SecretString::new_plain(SENTINEL_TOKEN.to_string()),
+        ..Default::default()
+    };
+    let mut cfg_dead = AppConfig {
+        debrid_accounts: vec![md_acct.clone()],
+        ..Default::default()
+    };
+    vault.seal_config_in_place(&mut cfg_dead).expect("seal");
+    md_acct = cfg_dead.debrid_accounts[0].clone();
+
+    let dead_mgr = DebridManager::with_endpoints(
+        policy.clone(),
+        vault.clone(),
+        DebridEndpoints {
+            mega_debrid: format!("http://127.0.0.1:{dead_port}/md"),
+            ..DebridEndpoints::default()
+        },
+    );
+    let verify_err = dead_mgr
+        .verify_account(&mut md_acct)
+        .await
+        .expect_err("connection failure should return Err");
+    let err_str = verify_err.to_string();
+    assert!(
+        !err_str.contains(SENTINEL_TOKEN),
+        "Mega-Debrid verify error MUST redact token, got: {err_str}"
+    );
+    assert!(
+        !md_acct.account_status.contains(SENTINEL_TOKEN),
+        "Mega-Debrid acct.account_status MUST redact token, got: {}",
+        md_acct.account_status
+    );
+
+    // Also test HTTP 200 error payload echoing the token from Mega-Debrid verify endpoint.
+    let md_err_router = Router::new().route(
+        "/md/api.php",
+        get(|| async {
+            Json(json!({
+                "response_code": "error",
+                "response_text": format!("Rejected token {SENTINEL_TOKEN} for user")
+            }))
+        }),
+    );
+    let (md_addr, md_srv) = spawn_mock_server(md_err_router).await;
+    let md_err_mgr = DebridManager::with_endpoints(
+        policy.clone(),
+        vault,
+        DebridEndpoints {
+            mega_debrid: format!("http://{md_addr}/md"),
+            ..DebridEndpoints::default()
+        },
+    );
+    let json_err_check = md_err_mgr
+        .verify_account(&mut md_acct)
+        .await
+        .expect("JSON error payload returns inactive DebridAccountCheck");
+    assert!(!json_err_check.active);
+    assert!(
+        !md_acct.account_status.contains(SENTINEL_TOKEN),
+        "Mega-Debrid JSON error account_status MUST redact token, got: {}",
+        md_acct.account_status
+    );
+    md_srv.abort();
+
+    // 3. Bounded chunked stdout:
+    //    (a) > 128 KiB (192 KiB) with ZERO `\n` and ZERO `\r` completes without OOM/deadlock and caps at MAX_STDOUT_LINE_BYTES.
+    let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+    let zero_nl_file = tmp.path().join("stdout_192k_no_nl.txt");
+    std::fs::write(&zero_nl_file, vec![b'A'; 192 * 1024]).expect("write 192KiB no-newline file");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let seen_long_line = Arc::new(AtomicUsize::new(0));
+    let seen_long_cb = seen_long_line.clone();
+    let no_nl_out = helper_mgr
+        .run_managed_subprocess(
+            cmd_exe,
+            &["/C".to_string(), "type stdout_192k_no_nl.txt".to_string()],
+            Some(tmp.path()),
+            Duration::from_secs(10),
+            &cfg,
+            &cancel,
+            None,
+            Some(Arc::new(move |ln: &str| {
+                assert!(
+                    ln.len() <= MAX_STDOUT_LINE_BYTES,
+                    "callback line length {} exceeded MAX_STDOUT_LINE_BYTES ({MAX_STDOUT_LINE_BYTES})",
+                    ln.len()
+                );
+                seen_long_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+        )
+        .await
+        .expect("192KiB zero-newline stdout completes cleanly");
+    assert_eq!(
+        no_nl_out.exit_code, 0,
+        "cmd type failed: stderr={:?}",
+        no_nl_out.stderr
+    );
+    assert_eq!(no_nl_out.stdout.len(), MAX_STDOUT_LINE_BYTES);
+    assert_eq!(seen_long_line.load(Ordering::Relaxed), 1);
+
+    //    (b) > 128 KiB of `\r`-delimited progress lines (ZERO `\n`) fires callbacks incrementally & drains cleanly!
+    let cr_file = tmp.path().join("stdout_140k_cr_lines.txt");
+    let mut cr_payload = Vec::with_capacity(160 * 1024);
+    for idx in 0..2500u32 {
+        use std::io::Write as _;
+        let _ = write!(
+            cr_payload,
+            "[download]  {:04} / 2500  ETA 00:10  512.00KiB/s  padding_bytes_0123456789\r",
+            idx
+        );
+    }
+    assert!(cr_payload.len() > 128 * 1024);
+    std::fs::write(&cr_file, &cr_payload).expect("write CR progress file");
+
+    let cr_lines = Arc::new(AtomicUsize::new(0));
+    let cr_lines_cb = cr_lines.clone();
+    let cr_out = helper_mgr
+        .run_managed_subprocess(
+            cmd_exe,
+            &[
+                "/C".to_string(),
+                "type stdout_140k_cr_lines.txt".to_string(),
+            ],
+            Some(tmp.path()),
+            Duration::from_secs(10),
+            &cfg,
+            &cancel,
+            None,
+            Some(Arc::new(move |ln: &str| {
+                if ln.starts_with("[download]") {
+                    cr_lines_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+        )
+        .await
+        .expect(">128KiB CR-delimited stdout completes without deadlock");
+    assert_eq!(
+        cr_out.exit_code, 0,
+        "cmd type CR failed: stderr={:?}",
+        cr_out.stderr
+    );
+    assert!(cr_out.stdout.len() <= MAX_STDOUT_BUFFER_BYTES);
+    assert_eq!(
+        cr_lines.load(Ordering::Relaxed),
+        2500,
+        "every \\r-delimited line should dispatch to on_stdout_line"
     );
 }

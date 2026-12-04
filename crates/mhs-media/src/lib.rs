@@ -12,8 +12,9 @@ pub use debrid::{DebridAccountCheck, DebridEndpoints, DebridManager, DebridUnloc
 pub use gdrive::{GoogleDriveResolvedUrl, GoogleDriveResolver};
 pub use helpers::{
     COMPATIBLE_FORMAT_SELECTOR, GalleryExecutionResult, HelperDownloadUpdate, HelperTool,
-    HelperToolSources, HelperUpdateCallback, MediaHelpersManager, StdoutLineCallback,
-    SubprocessOutput, TempSecretFile, YtDlpExecutionResult,
+    HelperToolSources, HelperUpdateCallback, MAX_STDOUT_BUFFER_BYTES, MAX_STDOUT_LINE_BYTES,
+    MediaHelpersManager, StdoutLineCallback, SubprocessOutput, TempSecretFile,
+    YtDlpExecutionResult,
 };
 pub use innertube::{
     YouTubeCaptionTrack, YouTubeInnerTubeResolver, YouTubeResolvedStream, YouTubeStoryboardSpec,
