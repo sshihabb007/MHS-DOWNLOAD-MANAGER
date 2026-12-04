@@ -1,0 +1,837 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mhs_app::cli_args::{CliSubcommand, LaunchMode, ParsedCliArgs};
+use mhs_app::kernel::{
+    AddDownloadRequest, AppKernel, BatchCaptureRequest, BatchLinkEntry, StatusFilter,
+    normalize_safe_capture_save_directory,
+};
+use mhs_app::snapshot::{CommandOutcome, EngineCommand, UiEvent};
+use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus};
+use mhs_core::secret::SecretString;
+use mhs_net::LoopbackPolicy;
+use mhs_storage::{SecretsVault, StateStore};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn make_test_store(tmp: &TempDir) -> Arc<StateStore> {
+    let data_dir = tmp.path().join("appdata");
+    let vault_key = tmp.path().join("vault.key");
+    let vault = SecretsVault::with_test_identity("TESTUSER", "TESTPC", &data_dir, &vault_key)
+        .with_dpapi_disabled();
+    Arc::new(StateStore::with_vault(Some(&data_dir), vault).expect("test state store"))
+}
+
+// ---------------------------------------------------------------------------
+// Golden Suite E.3 — Legacy & Modern CLI Argv Matrix (Trap 10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn golden_e3_legacy_idm_switches_and_positional_targets() {
+    // Full IDM legacy flags with slash and hyphen prefixes
+    let parsed = ParsedCliArgs::parse([
+        "/d",
+        "https://cdn.example.com/archive.zip",
+        "/p",
+        r"D:\Downloads\Custom",
+        "/f",
+        "custom_name.zip",
+        "/n",
+        "/q",
+        "/a",
+        "/s",
+        "/fromhost",
+        "--shihab-config-dir",
+        r"C:\Temp\MhsProfile",
+        "--shihab-auto-close-ms",
+        "1500",
+        "--shihab-updated-from",
+        "1.2.4",
+    ]);
+
+    assert_eq!(parsed.launch_mode, LaunchMode::DesktopGui);
+    assert_eq!(parsed.direct_url, "https://cdn.example.com/archive.zip");
+    assert_eq!(parsed.local_save_path, r"D:\Downloads\Custom");
+    assert_eq!(parsed.local_file_name, "custom_name.zip");
+    assert!(parsed.silent_no_prompt);
+    assert!(parsed.exit_on_done);
+    assert!(parsed.add_to_queue_only);
+    assert!(parsed.start_main_queue);
+    assert!(parsed.from_host_stealth);
+    assert!(parsed.start_minimized);
+    assert_eq!(
+        parsed.custom_config_dir.as_deref(),
+        Some(Path::new(r"C:\Temp\MhsProfile"))
+    );
+    assert_eq!(parsed.auto_close_ms, 1500);
+    assert_eq!(parsed.updated_from_version.as_deref(), Some("1.2.4"));
+    assert!(parsed.has_actionable_command);
+
+    // Hyphen variants + --shihab-minimized + --from-host
+    let hyphen = ParsedCliArgs::parse([
+        "-d",
+        "ftp://ftp.example.com/pub/file.bin",
+        "-p",
+        r"D:\FTP",
+        "-f",
+        "file.bin",
+        "-n",
+        "-q",
+        "-a",
+        "-s",
+        "--from-host",
+    ]);
+    assert_eq!(hyphen.launch_mode, LaunchMode::DesktopGui);
+    assert_eq!(hyphen.direct_url, "ftp://ftp.example.com/pub/file.bin");
+    assert_eq!(hyphen.local_save_path, r"D:\FTP");
+    assert_eq!(hyphen.local_file_name, "file.bin");
+    assert!(hyphen.silent_no_prompt);
+    assert!(hyphen.exit_on_done);
+    assert!(hyphen.add_to_queue_only);
+    assert!(hyphen.start_main_queue);
+    assert!(hyphen.from_host_stealth);
+    assert!(hyphen.start_minimized);
+    assert!(hyphen.has_actionable_command);
+
+    // Bare positional URLs: http, https, ftp, ftps, magnet:?, *.torrent
+    for target in [
+        "http://example.com/a.exe",
+        "https://example.com/b.iso",
+        "ftp://example.com/c.tar.gz",
+        "ftps://example.com/d.zip",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        r"C:\Users\Test\Downloads\ubuntu.torrent",
+    ] {
+        let p = ParsedCliArgs::parse([target]);
+        assert_eq!(p.launch_mode, LaunchMode::DesktopGui);
+        assert_eq!(p.direct_url, target);
+        assert!(
+            p.has_actionable_command,
+            "target {target} must be actionable"
+        );
+    }
+
+    // --shihab-minimized alone & --bench-first-paint
+    let min_only = ParsedCliArgs::parse(["--shihab-minimized"]);
+    assert_eq!(min_only.launch_mode, LaunchMode::DesktopGui);
+    assert!(min_only.start_minimized);
+    assert!(!min_only.from_host_stealth);
+    assert!(!min_only.has_actionable_command);
+
+    let bench = ParsedCliArgs::parse(["--bench-first-paint"]);
+    assert_eq!(bench.launch_mode, LaunchMode::DesktopGui);
+    assert!(bench.bench_first_paint);
+}
+
+#[test]
+fn golden_e3_startup_mode_priority_and_native_host_triggers() {
+    // Priority 1: --crash-monitor beats everything else
+    let crash = ParsedCliArgs::parse([
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+        "--mcp",
+        "--forget-sign-ins",
+        "--cli",
+        "--headless",
+        "--crash-monitor",
+        "4242",
+        r"C:\Temp\CrashDir",
+    ]);
+    assert_eq!(
+        crash.launch_mode,
+        LaunchMode::CrashMonitor {
+            parent_pid: 4242,
+            data_dir: PathBuf::from(r"C:\Temp\CrashDir"),
+        }
+    );
+
+    // Priority 2: Native Messaging Host triggers
+    let chrome_nh = ParsedCliArgs::parse(["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]);
+    assert_eq!(chrome_nh.launch_mode, LaunchMode::NativeMessagingHost);
+
+    // chrome-extension:// at index > 0 alone must NOT trigger NativeMessagingHost
+    let non_first_ext = ParsedCliArgs::parse([
+        "--shihab-minimized",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+    ]);
+    assert_ne!(non_first_ext.launch_mode, LaunchMode::NativeMessagingHost);
+
+    // Firefox passes manifest path first and extension ID anywhere
+    let firefox_nh = ParsedCliArgs::parse([
+        r"C:\Users\Test\AppData\Local\ShihabMehediIDM\com.shihab.mehedi.idm.json",
+        "idm@shihab.mehedi",
+    ]);
+    assert_eq!(firefox_nh.launch_mode, LaunchMode::NativeMessagingHost);
+
+    let flag_nh = ParsedCliArgs::parse(["--shihab-native-messaging-host", "--mcp", "--cli"]);
+    assert_eq!(flag_nh.launch_mode, LaunchMode::NativeMessagingHost);
+
+    // Priority 3: MCP stdio beats --forget-sign-ins, --cli, and --headless
+    let mcp_flag = ParsedCliArgs::parse(["--cli", "status", "--mcp", "--headless"]);
+    assert_eq!(mcp_flag.launch_mode, LaunchMode::McpStdio);
+
+    let mcp_bare = ParsedCliArgs::parse(["mcp"]);
+    assert_eq!(mcp_bare.launch_mode, LaunchMode::McpStdio);
+
+    // Value arg "mcp" to --shihab-config-dir must NOT trigger MCP mode
+    let cfg_dir_mcp = ParsedCliArgs::parse(["--shihab-config-dir", "mcp"]);
+    assert_eq!(cfg_dir_mcp.launch_mode, LaunchMode::DesktopGui);
+
+    // Priority 4: --forget-sign-ins beats --cli and --headless
+    let forget = ParsedCliArgs::parse(["--cli", "--headless", "--forget-sign-ins"]);
+    assert_eq!(forget.launch_mode, LaunchMode::ForgetSignIns);
+
+    // Priority 5: --cli beats --headless
+    let cli_vs_headless = ParsedCliArgs::parse(["--headless", "--cli", "status", "--json"]);
+    match &cli_vs_headless.launch_mode {
+        LaunchMode::CliSubcommand(cmd) => {
+            assert_eq!(cmd.subcommand, CliSubcommand::Status);
+            assert!(cmd.output_json);
+        }
+        other => panic!("expected CliSubcommand, got {other:?}"),
+    }
+
+    // Priority 6: --headless
+    let headless = ParsedCliArgs::parse(["--headless"]);
+    assert_eq!(headless.launch_mode, LaunchMode::HeadlessDaemon);
+
+    // Priority 7: empty argv -> DesktopGui
+    let empty = ParsedCliArgs::parse(Vec::<String>::new());
+    assert_eq!(empty.launch_mode, LaunchMode::DesktopGui);
+}
+
+#[test]
+fn golden_e3_all_31_cli_subcommands_dispatch() {
+    let expected: [(&str, CliSubcommand); 31] = [
+        ("status", CliSubcommand::Status),
+        ("list", CliSubcommand::List),
+        ("get", CliSubcommand::Get),
+        ("add", CliSubcommand::Add),
+        ("pause", CliSubcommand::Pause),
+        ("start", CliSubcommand::Start),
+        ("resume", CliSubcommand::Resume),
+        ("start-queue", CliSubcommand::StartQueue),
+        ("stop-queue", CliSubcommand::StopQueue),
+        ("remove", CliSubcommand::Remove),
+        ("delete", CliSubcommand::Delete),
+        ("pair", CliSubcommand::Pair),
+        ("api", CliSubcommand::Api),
+        ("check-update", CliSubcommand::CheckUpdate),
+        ("check-updates", CliSubcommand::CheckUpdates),
+        ("update", CliSubcommand::Update),
+        ("video-info", CliSubcommand::VideoInfo),
+        ("playlist-info", CliSubcommand::PlaylistInfo),
+        ("video-get", CliSubcommand::VideoGet),
+        ("playlist-get", CliSubcommand::PlaylistGet),
+        ("gallery-get", CliSubcommand::GalleryGet),
+        ("torrent-info", CliSubcommand::TorrentInfo),
+        ("torrent-get", CliSubcommand::TorrentGet),
+        ("torrent-create", CliSubcommand::TorrentCreate),
+        ("install-ytdlp", CliSubcommand::InstallYtdlp),
+        ("install-ffmpeg", CliSubcommand::InstallFfmpeg),
+        ("install-deno", CliSubcommand::InstallDeno),
+        ("install-gallery-dl", CliSubcommand::InstallGalleryDl),
+        ("help", CliSubcommand::Help),
+        ("--help", CliSubcommand::Help),
+        ("-h", CliSubcommand::Help),
+    ];
+
+    for (raw, expected_sub) in expected {
+        // Direct args[0] invocation
+        let p_direct = ParsedCliArgs::parse([raw, "--json"]);
+        match p_direct.launch_mode {
+            LaunchMode::CliSubcommand(cmd) => {
+                assert_eq!(cmd.subcommand, expected_sub, "mismatch for direct `{raw}`");
+                assert!(cmd.output_json);
+            }
+            other => panic!("direct `{raw}` parsed as {other:?}"),
+        }
+
+        // Explicit --cli invocation with config dir stripped cleanly
+        let p_prefixed =
+            ParsedCliArgs::parse(["--cli", "--shihab-config-dir", r"C:\Cfg", raw, "arg1"]);
+        match p_prefixed.launch_mode {
+            LaunchMode::CliSubcommand(cmd) => {
+                assert_eq!(cmd.subcommand, expected_sub, "mismatch for `--cli {raw}`");
+                assert_eq!(cmd.args, vec!["arg1".to_string()]);
+            }
+            other => panic!("`--cli {raw}` parsed as {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppKernel State, Prefix Matching, Filtering, Snapshot Bus & Persistence
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kernel_command_dispatch_prefix_matching_delete_all_guard_and_filtering() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral)
+        .expect("kernel init");
+
+    let mut ev_rx = kernel.subscribe_events();
+    let wake_rx = kernel.subscribe_ui_wakeup();
+
+    // Add 3 items queued (not started immediately)
+    let save_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&save_dir).expect("mkdir dl");
+
+    let item1 = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/alpha_archive.zip".into(),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add item1");
+
+    let item2 = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/beta_report.pdf".into(),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            queue: Some("Main Download Queue".into()),
+            incognito: true,
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add item2");
+
+    let item3 = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/gamma_video.mp4".into(),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add item3");
+
+    assert_ne!(item1.id, item2.id);
+    assert_eq!(item1.category_name, "Compressed");
+    assert_eq!(item2.category_name, "Documents");
+    assert_eq!(item3.category_name, "Video");
+
+    // Verify ArcSwap<UiSnapshot> and wakeup watch updated immediately
+    let snap = kernel.snapshot();
+    assert_eq!(snap.total_count, 3);
+    assert!(snap.generation >= 3);
+    assert!(wake_rx.has_changed().unwrap_or(false));
+    let _ = ev_rx.try_recv();
+
+    // Fail-closed rejection of `delete` + `all` (via both apply_action and remove/dispatch)
+    assert!(
+        kernel.apply_action("delete", "all", None).is_err(),
+        "delete + all must be rejected fail-closed"
+    );
+    assert!(
+        kernel.remove("ALL", true).is_err(),
+        "remove(ALL, delete_file=true) must be rejected fail-closed"
+    );
+    assert!(
+        kernel
+            .dispatch(EngineCommand::Remove {
+                id: "all".into(),
+                delete_file: true,
+            })
+            .is_err()
+    );
+    assert_eq!(kernel.snapshot().total_count, 3);
+
+    // Prefix < 6 chars MUST be rejected for mutations
+    let short_prefix = &item1.id[..5];
+    assert!(kernel.resolve_item_ids(short_prefix, true).is_err());
+    assert!(kernel.pause(short_prefix).is_err());
+
+    // Unique prefix >= 6 chars succeeds
+    let unique_prefix = &item1.id[..6];
+    let resolved = kernel
+        .resolve_item_ids(unique_prefix, true)
+        .expect("unique >= 6 char prefix resolves");
+    assert_eq!(resolved, vec![item1.id.clone()]);
+
+    // Pause via unique 6-char prefix
+    assert_eq!(kernel.pause(unique_prefix).expect("pause via prefix"), 1);
+    let paused_rows = kernel.status_items(&StatusFilter {
+        id: Some(unique_prefix.to_string()),
+        ..Default::default()
+    });
+    assert_eq!(paused_rows.len(), 1);
+    assert_eq!(paused_rows[0].status, DownloadStatus::Paused);
+
+    // status_items filtering (search, category, queue, status, include_private, limit)
+    let search_hits = kernel.status_items(&StatusFilter {
+        search: Some("beta_report".into()),
+        include_private: true,
+        ..Default::default()
+    });
+    assert_eq!(search_hits.len(), 1);
+    assert_eq!(search_hits[0].file_name, "beta_report.pdf");
+
+    let no_private_hits = kernel.status_items(&StatusFilter {
+        include_private: false,
+        ..Default::default()
+    });
+    assert_eq!(no_private_hits.len(), 2);
+
+    let limited = kernel.status_items(&StatusFilter {
+        limit: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(limited.len(), 1);
+
+    // Explicit single-ID delete removes disk file safely
+    let dummy_target = save_dir.join("alpha_archive.zip");
+    std::fs::write(&dummy_target, b"dummy").expect("write dummy file");
+    assert!(dummy_target.exists());
+    assert_eq!(
+        kernel
+            .apply_action("delete", unique_prefix, None)
+            .expect("delete single item")
+            .affected,
+        1
+    );
+    assert!(!dummy_target.exists(), "deleted file must be unlinked");
+    assert_eq!(kernel.snapshot().total_count, 2);
+
+    // Toggle integration, speed limit, and BridgeStatusReply 22-key parity
+    let new_enabled = kernel.toggle_integration().expect("toggle integration");
+    assert!(!new_enabled);
+    kernel
+        .dispatch(EngineCommand::SetGlobalSpeedLimit {
+            enabled: true,
+            limit_kbps: 2048,
+        })
+        .expect("set global speed limit");
+    let snap2 = kernel.snapshot();
+    assert!(!snap2.browser_integration_enabled);
+    assert!(snap2.speed_limit_enabled);
+    assert_eq!(snap2.speed_limit_kbps, 2048);
+
+    // Check 22 camelCase keys vs tests/fixtures/v1_2_4_compat/wire/bridge_ping_golden.json
+    let golden_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/v1_2_4_compat/wire/bridge_ping_golden.json");
+    let golden_raw = std::fs::read_to_string(&golden_path).expect("read bridge_ping_golden.json");
+    let golden_obj: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&golden_raw).expect("parse golden");
+    let golden_keys: BTreeSet<String> = golden_obj.keys().cloned().collect();
+
+    let reply = kernel.build_bridge_status_reply("MHS Download Manager Bridge Ready");
+    let reply_val = serde_json::to_value(&reply).expect("serialize BridgeStatusReply");
+    let reply_keys: BTreeSet<String> = reply_val
+        .as_object()
+        .expect("JSON object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        reply_keys, golden_keys,
+        "BridgeStatusReply must match all 22 camelCase keys"
+    );
+    assert!(!reply.integration_enabled);
+
+    // Blocked saveDir (e.g. Windows\System32 & UNC) sanitized to category default folder
+    let blocked_item = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/safe.zip".into(),
+            save_directory: Some(r"C:\Windows\System32".into()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add with blocked saveDir falls back safely");
+    assert!(
+        !blocked_item
+            .save_directory
+            .to_ascii_lowercase()
+            .contains("system32")
+    );
+
+    // Batch capture filters invalid schemes while adding valid links
+    let batch = kernel
+        .add_batch(BatchCaptureRequest {
+            page_url: "https://example.com/page".into(),
+            page_title: "Test".into(),
+            cookies: "a=b".into(),
+            user_agent: "TestUA".into(),
+            links: vec![
+                BatchLinkEntry {
+                    url: "https://example.com/one.zip".into(),
+                    text: "One".into(),
+                    file_type: "zip".into(),
+                    referer: "https://example.com".into(),
+                },
+                BatchLinkEntry {
+                    url: "javascript:alert(1)".into(),
+                    text: "Evil".into(),
+                    file_type: "".into(),
+                    referer: "".into(),
+                },
+            ],
+            start_immediately: false,
+        })
+        .expect("add_batch");
+    assert_eq!(batch.len(), 1);
+
+    // Debounced persistence + immediate flush on shutdown_cleanly
+    kernel
+        .shutdown_cleanly_async()
+        .await
+        .expect("shutdown cleanly");
+    assert!(kernel.snapshot().shutting_down);
+
+    let reloaded = store.load_downloads().expect("reload persisted downloads");
+    // Item 2 was incognito (keep_private_downloads == false by default), so omitted from disk!
+    // Remaining persisted items: item3 (gamma_video.mp4), blocked_item (safe.zip), batch (one.zip)
+    assert_eq!(reloaded.len(), 3);
+}
+
+#[tokio::test]
+async fn kernel_rejects_ambiguous_prefix_and_persists_queue_and_debounce() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let save_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&save_dir).expect("mkdir dl");
+
+    let item_a = DownloadItem {
+        id: "aabbccdd111111111111111111111111".into(),
+        url: "https://example.com/a.bin".into(),
+        file_name: "a.bin".into(),
+        save_directory: save_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let item_b = DownloadItem {
+        id: "aabbccdd222222222222222222222222".into(),
+        url: "https://example.com/b.bin".into(),
+        file_name: "b.bin".into(),
+        save_directory: save_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    store
+        .save_downloads(&[item_a, item_b], false)
+        .expect("seed downloads");
+
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral)
+        .expect("kernel init");
+
+    // Ambiguous 8-char prefix matching 2 items must fail closed
+    assert!(
+        kernel.resolve_item_ids("aabbccdd", true).is_err(),
+        "ambiguous 8-char prefix matching 2 items must fail closed"
+    );
+    assert!(
+        kernel.pause("aabbccdd").is_err(),
+        "pause with ambiguous prefix must fail closed"
+    );
+
+    // 9-char disambiguated prefix succeeds
+    let resolved_unique = kernel
+        .resolve_item_ids("aabbccdd1", false)
+        .expect("disambiguated 9-char prefix");
+    assert_eq!(
+        resolved_unique,
+        vec!["aabbccdd111111111111111111111111".to_string()]
+    );
+
+    // Queue start/stop updates snapshot queue summary
+    kernel
+        .start_queue("Main Download Queue")
+        .expect("start queue");
+    kernel
+        .stop_queue("Main Download Queue")
+        .expect("stop queue");
+    let snap = kernel.snapshot();
+    assert!(
+        snap.queues
+            .iter()
+            .any(|q| q.queue_name == "Main Download Queue" && !q.is_running)
+    );
+
+    // Add item and verify debounced save writes to disk within ~600ms without explicit shutdown
+    let _added = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/debounced.zip".into(),
+            save_directory: Some(save_dir.to_string_lossy().into_owned()),
+            start_immediately: false,
+            ..Default::default()
+        })
+        .expect("add debounced");
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let reloaded = store.load_downloads().expect("debounced load");
+    assert_eq!(reloaded.len(), 3);
+
+    kernel.shutdown_cleanly().expect("sync shutdown cleanly");
+}
+
+#[tokio::test]
+async fn kernel_snapshot_bus_coalesces_at_max_60hz_and_live_http_transfer_completes() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral)
+        .expect("kernel init");
+
+    // 1. Verify 60 Hz coalescing (>= 16 ms interval)
+    let start_gen = kernel.snapshot().generation;
+    let burst_start = Instant::now();
+    for _ in 0..50 {
+        kernel.publish_snapshot_coalesced();
+    }
+    let gen_after_burst = kernel.snapshot().generation;
+    // In a sub-16ms burst, at most 1 leading publish occurs immediately
+    assert!(
+        gen_after_burst - start_gen <= 2,
+        "burst published too many snapshots immediately: {}",
+        gen_after_burst - start_gen
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let gen_after_trailing = kernel.snapshot().generation;
+    assert!(gen_after_trailing >= gen_after_burst);
+    let _ = burst_start;
+
+    // 2. Verify live HTTP download task wired through DynamicSegmentEngine + PostProcessor + QueueScheduler
+    let payload: Vec<u8> = (0..131_072u32).map(|i| (i % 251) as u8).collect();
+    let payload_arc = Arc::new(payload.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock http");
+    let addr = listener.local_addr().expect("local addr");
+    let srv_handle = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = payload_arc.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let is_head = req_str.starts_with("HEAD ");
+                let resp_hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                if !is_head {
+                    let _ = sock.write_all(&data).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let dl_dir = tmp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir downloads");
+
+    let mut ev_rx = kernel.subscribe_events();
+    let added = kernel
+        .add_capture(AddDownloadRequest {
+            url: format!("http://127.0.0.1:{}/test_payload.bin", addr.port()),
+            save_directory: Some(dl_dir.to_string_lossy().into_owned()),
+            file_name: Some("test_payload.bin".into()),
+            start_immediately: true,
+            ..Default::default()
+        })
+        .expect("start live download");
+
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            match ev {
+                UiEvent::DownloadCompleted { id, .. } if id == added.id => {
+                    completed = true;
+                    break;
+                }
+                UiEvent::DownloadFailed { id, error, .. } if id == added.id => {
+                    panic!("live download failed unexpectedly: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(completed, "live download did not emit DownloadCompleted");
+
+    let final_path = dl_dir.join("test_payload.bin");
+    let got_bytes = std::fs::read(&final_path).expect("read downloaded file");
+    assert_eq!(got_bytes, payload);
+
+    let snap = kernel.snapshot();
+    assert_eq!(snap.active_count, 0);
+    assert_eq!(snap.completed_count, 1);
+
+    srv_handle.abort();
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn kernel_security_savedir_status_wire_schema_config_theme_and_forget_sign_ins() {
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+    let kernel = AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral)
+        .expect("kernel init");
+
+    // Verify wakeup hook receives monotonically increasing snapshot generations
+    let last_hook_gen = Arc::new(AtomicU64::new(0));
+    let hook_clone = last_hook_gen.clone();
+    kernel.set_snapshot_wakeup_hook(Some(Arc::new(move |gen_id| {
+        hook_clone.store(gen_id, Ordering::Release);
+    })));
+
+    // Safe saveDir sanitization (SEC-04): rejects C:\PROGRA~1, System32, UNC, drive root, AppData
+    assert_eq!(
+        normalize_safe_capture_save_directory(r"C:\PROGRA~1\Test", store.base_dir()),
+        None
+    );
+    assert_eq!(
+        normalize_safe_capture_save_directory(r"C:\Windows\System32", store.base_dir()),
+        None
+    );
+    assert_eq!(
+        normalize_safe_capture_save_directory(r"\\attacker-nas\share\drop", store.base_dir()),
+        None
+    );
+    assert_eq!(
+        normalize_safe_capture_save_directory(r"C:\", store.base_dir()),
+        None
+    );
+    assert_eq!(
+        normalize_safe_capture_save_directory(
+            &store.base_dir().to_string_lossy(),
+            store.base_dir()
+        ),
+        None
+    );
+    let custom_dl = tmp.path().join("custom_dl");
+    std::fs::create_dir_all(&custom_dl).expect("mkdir custom_dl");
+    assert!(
+        normalize_safe_capture_save_directory(&custom_dl.to_string_lossy(), store.base_dir())
+            .is_some()
+    );
+
+    // Add item with cookies + auth password (verifies SecretString sealing & reload)
+    let out = kernel
+        .dispatch(EngineCommand::add_download(AddDownloadRequest {
+            url: "https://example.com/secret_file.zip".into(),
+            save_directory: Some(custom_dl.to_string_lossy().into_owned()),
+            cookies: Some("session=abc123".into()),
+            auth_user: Some("alice".into()),
+            auth_password: Some("hunter2".into()),
+            start_immediately: false,
+            ..Default::default()
+        }))
+        .expect("dispatch AddDownload");
+    assert!(matches!(out, CommandOutcome::Added(_)));
+    assert!(last_hook_gen.load(Ordering::Acquire) > 0);
+
+    // Verify StatusItemView JSON keys & string `status` field match Bridge /shihab/api/status
+    let status_rows = kernel.status_items(&StatusFilter::default());
+    assert_eq!(status_rows.len(), 1);
+    let row_json = serde_json::to_value(&status_rows[0]).expect("serialize StatusItemView");
+    let obj = row_json.as_object().expect("status JSON object");
+    for expected_key in [
+        "id",
+        "fileName",
+        "status",
+        "percent",
+        "totalBytes",
+        "downloadedBytes",
+        "speedBps",
+        "checksumStatus",
+        "url",
+        "uploadedBytes",
+        "uploadSpeedBps",
+        "activePeers",
+        "listenPort",
+        "category",
+        "queue",
+        "saveDir",
+        "private",
+        "freeSpaceBytes",
+    ] {
+        assert!(obj.contains_key(expected_key), "missing key {expected_key}");
+    }
+    assert_eq!(obj["status"].as_str(), Some("Queued"));
+
+    // UpdateConfig switches active_theme & persists
+    let mut updated_cfg: AppConfig = kernel.config_snapshot();
+    updated_cfg.theme_name = "Midnight Nord".to_string();
+    updated_cfg.ui_scale_percent = 125;
+    updated_cfg.proxy_user = "proxyuser".to_string();
+    updated_cfg.proxy_password = SecretString::new_plain("proxypass".to_string());
+    kernel
+        .dispatch(EngineCommand::update_config(updated_cfg))
+        .expect("update_config");
+    assert_eq!(kernel.snapshot().active_theme_name, "Midnight Nord");
+    assert_eq!(kernel.snapshot().ui_scale_percent, 125);
+    assert_eq!(kernel.active_theme().name, "Midnight Nord");
+
+    // ShowMainWindow / OpenUpdater / TriggerUpdateCheck emit expected UiEvents
+    let mut ev_rx = kernel.subscribe_events();
+    kernel
+        .dispatch(EngineCommand::ShowMainWindow)
+        .expect("ShowMainWindow");
+    kernel
+        .dispatch(EngineCommand::OpenUpdater)
+        .expect("OpenUpdater");
+    kernel
+        .dispatch(EngineCommand::TriggerUpdateCheck)
+        .expect("TriggerUpdateCheck");
+    let mut seen_show = false;
+    let mut seen_upd = false;
+    let mut seen_check = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev {
+            UiEvent::ShowMainWindowRequested => seen_show = true,
+            UiEvent::OpenUpdaterRequested => seen_upd = true,
+            UiEvent::UpdateCheckRequested => seen_check = true,
+            _ => {}
+        }
+    }
+    assert!(seen_show && seen_upd && seen_check);
+
+    // Verify 60 Hz coalescing rate over a 100ms continuous burst (strictly <= 8 publishes)
+    let before_burst = kernel.snapshot().generation;
+    let end_at = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < end_at {
+        kernel.publish_snapshot_coalesced();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let after_burst = kernel.snapshot().generation;
+    let emitted = after_burst - before_burst;
+    assert!(
+        emitted <= 8,
+        "coalesced 60 Hz burst emitted too frequently in 100ms: {emitted}"
+    );
+
+    // forget_all_sign_ins purges credentials and rotates bridge.token
+    let old_token = store
+        .load_or_create_bridge_token()
+        .expect("old bridge token");
+    kernel.forget_all_sign_ins().expect("forget_all_sign_ins");
+    let new_token = store
+        .load_or_create_bridge_token()
+        .expect("new bridge token");
+    assert_ne!(old_token, new_token);
+
+    let reloaded_cfg = store.load_config().expect("reload cfg");
+    assert!(reloaded_cfg.proxy_user.is_empty());
+    assert!(reloaded_cfg.proxy_password.is_empty());
+
+    let reloaded_items = store.load_downloads().expect("reload items");
+    assert_eq!(reloaded_items.len(), 1);
+    assert!(reloaded_items[0].cookies.is_empty());
+    assert!(reloaded_items[0].auth_password.is_empty());
+
+    kernel
+        .dispatch(EngineCommand::Shutdown)
+        .expect("dispatch Shutdown");
+    assert!(kernel.snapshot().shutting_down);
+}
