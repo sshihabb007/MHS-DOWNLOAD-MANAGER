@@ -9,9 +9,6 @@ pub fn wildcard_matches(text: &str, pattern: &str) -> bool {
         return false;
     }
     let pat = pattern.trim();
-    if pat.is_empty() {
-        return true;
-    }
 
     let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
     let p: Vec<char> = pat.chars().flat_map(char::to_lowercase).collect();

@@ -164,16 +164,24 @@ fn secret_types_prevent_prefix_collision_and_redact_debug() {
     let mut sec = SecretString::new_plain("my-super-secret-value".to_string());
     assert_eq!(sec.expose(), "my-super-secret-value");
     assert_eq!(sec.sealed_cache(), None);
+    assert_eq!(sec.raw_persisted(), None);
     assert!(!sec.is_empty());
 
     let sec_dbg = format!("{sec:?}");
     assert!(sec_dbg.contains("<redacted>"));
     assert!(!sec_dbg.contains("my-super-secret-value"));
 
-    // Serializing without sealed cache emits plain value; with sealed cache emits sealed value
+    // Unsealed non-empty SecretString MUST refuse serialization
+    let unsealed_err = serde_json::to_string(&sec).unwrap_err();
+    assert!(
+        unsealed_err
+            .to_string()
+            .contains("refusing to serialize unsealed non-empty SecretString")
+    );
+    // Empty SecretString serializes cleanly as ""
     assert_eq!(
-        serde_json::to_string(&sec).unwrap(),
-        "\"my-super-secret-value\""
+        serde_json::to_string(&SecretString::new_plain(String::new())).unwrap(),
+        "\"\""
     );
 
     sec.set_sealed_cache("aes3:CACHED_CIPHERTEXT".to_string());
@@ -184,11 +192,43 @@ fn secret_types_prevent_prefix_collision_and_redact_debug() {
         "\"aes3:CACHED_CIPHERTEXT\""
     );
 
+    // Deserializing persisted ciphertext places raw text in sealed_cache/raw_persisted, leaving expose() empty until unsealed
+    let mut persisted: SecretString = serde_json::from_str("\"dpapi2:PERSISTED\"").unwrap();
+    assert_eq!(persisted.expose(), "");
+    assert_eq!(persisted.raw_persisted(), Some("dpapi2:PERSISTED"));
+    assert!(!persisted.is_empty());
+    assert_eq!(
+        serde_json::to_string(&persisted).unwrap(),
+        "\"dpapi2:PERSISTED\""
+    );
+    persisted.set_unsealed_plain("decrypted-secret".to_string());
+    assert_eq!(persisted.expose(), "decrypted-secret");
+    assert_eq!(persisted.sealed_cache(), Some("dpapi2:PERSISTED"));
+    assert_eq!(
+        serde_json::to_string(&persisted).unwrap(),
+        "\"dpapi2:PERSISTED\""
+    );
+
     let cached =
         SecretString::from_unsealed_with_cache("tok123".to_string(), "dpapi2:SEALED".to_string());
     assert_eq!(cached.expose(), "tok123");
     assert_eq!(cached.sealed_cache(), Some("dpapi2:SEALED"));
     assert_eq!(serde_json::to_string(&cached).unwrap(), "\"dpapi2:SEALED\"");
+
+    // Mutating plain invalidates sealed_cache and blocks cleartext serialization until re-sealed
+    let mut mutated = cached.clone();
+    mutated.set_plain("rotated-secret".to_string());
+    assert_eq!(mutated.sealed_cache(), None);
+    assert!(serde_json::to_string(&mutated).is_err());
+    mutated.set_sealed_cache("dpapi2:ROTATED".to_string());
+    assert_eq!(
+        serde_json::to_string(&mutated).unwrap(),
+        "\"dpapi2:ROTATED\""
+    );
+
+    // Default AppConfig/DownloadItem with empty SecretStrings serialize cleanly
+    assert!(serde_json::to_string(&AppConfig::default()).is_ok());
+    assert!(serde_json::to_string(&DownloadItem::default()).is_ok());
 
     sec.clear();
     assert!(sec.is_empty());
@@ -296,8 +336,18 @@ fn app_config_golden_full_bom_minimal_and_roundtrip() {
     assert_eq!(cfg.rss_feeds.len(), 1);
     assert!(cfg.custom_browser_paths.is_empty());
     assert!(cfg.saved_archive_passwords.is_empty());
-    assert!(cfg.proxy_password.expose().starts_with("aes3:"));
-    assert!(cfg.local_bridge_token.expose().starts_with("aes2:"));
+    assert!(
+        cfg.proxy_password
+            .raw_persisted()
+            .is_some_and(|s| s.starts_with("aes3:"))
+    );
+    assert_eq!(cfg.proxy_password.expose(), "");
+    assert!(
+        cfg.local_bridge_token
+            .raw_persisted()
+            .is_some_and(|s| s.starts_with("aes2:"))
+    );
+    assert_eq!(cfg.local_bridge_token.expose(), "");
 
     // Roundtrip config preserving all fields
     let reserialized = serde_json::to_vec(&cfg).unwrap();
@@ -597,6 +647,52 @@ fn gcra_limiter_burst_clamp_rate_change_and_100_thread_accuracy() {
     assert_eq!(floored.acquire_delay(65_536), Duration::ZERO);
     let floored_delay = floored.acquire_delay(8_192);
     assert_eq!(floored_delay, Duration::from_millis(250));
+    // pending_delay observes remaining debt without advancing TAT, and clears immediately on set_rate(0)
+    assert_eq!(floored.pending_delay(), Duration::from_millis(250));
+    floored.set_rate(0);
+    assert_eq!(floored.pending_delay(), Duration::ZERO);
+
+    // Slow-rate (< 256 KiB/s) debt draining via pending_delay()
+    let slow = GcraLimiter::new(65_536, 4096); // burst = 65_536 B (1.0s)
+    assert_eq!(slow.acquire_delay(65_536), Duration::ZERO);
+    let drain_start = Instant::now();
+    let mut slice = slow.acquire_delay(32_768); // 500ms debt -> clamped to 250ms
+    assert_eq!(slice, Duration::from_millis(250));
+    while !slice.is_zero() {
+        std::thread::sleep(slice);
+        slice = slow.pending_delay();
+    }
+    let drained_elapsed = drain_start.elapsed();
+    assert!(
+        drained_elapsed >= Duration::from_millis(450),
+        "expected >= 450ms slow-rate drain, got {drained_elapsed:?}"
+    );
+    assert_eq!(slow.pending_delay(), Duration::ZERO);
+
+    // Concurrent set_rate transition from slow to fast must not inject stale slow-rate debt
+    let transition_lim = Arc::new(GcraLimiter::new(4096, 4096));
+    let tx_stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let lim_ref = Arc::clone(&transition_lim);
+        let stop_ref = Arc::clone(&tx_stop);
+        workers.push(std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Relaxed) {
+                let _ = lim_ref.acquire_delay(65_536);
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    transition_lim.set_rate(100_000_000); // switch to 100 MB/s
+    tx_stop.store(true, Ordering::Release);
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert_eq!(
+        transition_lim.pending_delay(),
+        Duration::ZERO,
+        "stale slow-rate debt leaked across set_rate transition"
+    );
 
     // 100 concurrent threads lock-free rate accuracy within +-3%
     let rate_bps = 2_000_000u64; // 2 MB/s -> 500 KB burst (250ms)
@@ -718,8 +814,10 @@ fn path_safety_reserved_names_sanitization_confinement_and_ext_id_goldens() {
     assert_eq!(sanitized_boundary.chars().count(), 160);
     assert!(sanitized_boundary.ends_with(&boundary_ext));
 
-    // Verbatim prefix stripping & UNC/device rejection
+    // Verbatim prefix stripping & UNC/device rejection (incl. multi-byte UTF-8 boundary checks)
     assert_eq!(strip_verbatim_prefix(r"\\?\C:\foo\bar"), r"C:\foo\bar");
+    assert_eq!(strip_verbatim_prefix(r"\\?\বাংলা"), "বাংলা");
+    assert_eq!(strip_verbatim_prefix(r"\\?\€"), "€");
     assert_eq!(
         strip_verbatim_prefix(r"\\?\UNC\server\share\file"),
         r"\\?\UNC\server\share\file"
@@ -937,6 +1035,8 @@ fn ssrf_ip_hostname_github_allowlists_and_uri_validation() {
     assert!(!is_official_github_https_url(
         "https://github.com/yt-dlp/../evil/repo"
     ));
+    assert!(!is_official_github_https_url("https://github.com/বাংলা"));
+    assert!(!is_official_mhs_release_https_url("https://github.com/€"));
 
     // validate_external_uri
     assert!(validate_external_uri("https://cdn.example.com/a.zip", false).is_ok());
@@ -1066,6 +1166,16 @@ fn checksum_parsing_server_digest_hashing_and_constant_time_verify() {
     )];
     assert_eq!(extract_server_digest_spec(200, &weak_etag), None);
 
+    // Multi-byte UTF-8 headers crossing byte offsets 2 and 4 must never panic
+    for utf8_headers in [
+        vec![("ETag".to_string(), "\"€...\"".to_string())],
+        vec![("ETag".to_string(), "€abc".to_string())],
+        vec![("x-goog-hash".to_string(), "€a=1".to_string())],
+        vec![("x-goog-hash".to_string(), "a€=1".to_string())],
+    ] {
+        assert_eq!(extract_server_digest_spec(200, &utf8_headers), None);
+    }
+
     // Reader checksums on "abc" and streaming >64KiB sample.bin.expected
     assert_eq!(
         compute_reader_checksum(Cursor::new(b"abc"), ChecksumAlgo::Crc32).unwrap(),
@@ -1108,6 +1218,8 @@ fn format_helpers_wildcard_bytes_speed_eta_and_redos_immunity() {
     assert!(wildcard_matches("ab", "a?"));
     assert!(!wildcard_matches("abc", "a?"));
     assert!(!wildcard_matches("anything", ""));
+    assert!(!wildcard_matches("anything", "   "));
+    assert!(wildcard_matches("", "   "));
 
     // Adversarial ReDoS pattern must complete immediately in O(N*M)
     let start = Instant::now();

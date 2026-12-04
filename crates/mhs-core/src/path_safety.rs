@@ -144,7 +144,9 @@ pub fn sanitize_file_name(raw: &str) -> String {
 /// Strips the Windows verbatim path prefix `\\?\` ONLY when not `\\?\UNC\`.
 pub fn strip_verbatim_prefix(path: &str) -> &str {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        let is_unc = rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"unc\");
+        let is_unc = rest
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"unc\"));
         if !is_unc {
             return rest;
         }

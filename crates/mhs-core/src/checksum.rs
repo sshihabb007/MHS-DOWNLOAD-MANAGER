@@ -333,9 +333,10 @@ pub fn extract_server_digest_spec(
     if let Some(goog_hash) = find_header_joined(headers, "x-goog-hash") {
         for part in goog_hash.split(',') {
             let t = part.trim();
-            if t.len() >= 4
-                && t[..4].eq_ignore_ascii_case("md5=")
-                && let Some(hex) = normalize_hex_or_base64(t[4..].trim(), ChecksumAlgo::Md5)
+            if let Some(prefix) = t.get(..4)
+                && prefix.eq_ignore_ascii_case("md5=")
+                && let Some(rest) = t.get(4..)
+                && let Some(hex) = normalize_hex_or_base64(rest.trim(), ChecksumAlgo::Md5)
             {
                 return Some(ExpectedChecksum {
                     algo: ChecksumAlgo::Md5,
@@ -349,7 +350,9 @@ pub fn extract_server_digest_spec(
         && let Some(etag) = find_header_joined(headers, "ETag")
     {
         let trimmed_start = etag.trim_start();
-        let is_weak = trimmed_start.len() >= 2 && trimmed_start[..2].eq_ignore_ascii_case("W/");
+        let is_weak = trimmed_start
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case("W/"));
         if !is_weak {
             let clean = etag.trim().trim_matches('"');
             if clean.len() == 32

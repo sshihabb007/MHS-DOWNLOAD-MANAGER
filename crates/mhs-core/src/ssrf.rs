@@ -98,7 +98,9 @@ pub fn is_disallowed_hostname(host: &str) -> bool {
 }
 
 fn has_prefix_ci(haystack: &str, prefix: &str) -> bool {
-    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 fn parse_trusted_github_https(raw: &str) -> Option<Url> {

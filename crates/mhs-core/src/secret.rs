@@ -64,8 +64,9 @@ impl SealedSecret {
     }
 }
 
-/// In-memory secret holding zeroizing plaintext alongside an optional sealed cache
-/// so frequent persistence saves avoid redundant DPAPI `CryptProtectData` syscalls.
+/// In-memory secret holding zeroizing plaintext alongside an optional sealed/persisted cache
+/// so frequent persistence saves avoid redundant DPAPI `CryptProtectData` syscalls and
+/// unsealed plaintext can never be silently written to disk.
 #[derive(Clone, Default)]
 pub struct SecretString {
     plain: Zeroizing<String>,
@@ -89,19 +90,44 @@ impl SecretString {
         }
     }
 
-    /// Exposes the in-memory secret string slice.
+    /// Creates a secret from raw persisted JSON data (stored in `sealed_cache` with empty
+    /// `plain` until explicitly unsealed by `mhs-storage`).
+    pub fn from_persisted(raw: String) -> Self {
+        if raw.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                plain: Zeroizing::new(String::new()),
+                sealed_cache: Some(raw),
+            }
+        }
+    }
+
+    /// Exposes the unsealed in-memory plaintext slice (empty until unsealed if loaded from disk).
     pub fn expose(&self) -> &str {
         self.plain.as_str()
     }
 
-    /// Returns the cached sealed string if available.
+    /// Returns the cached sealed/persisted string if available.
     pub fn sealed_cache(&self) -> Option<&str> {
+        self.sealed_cache.as_deref()
+    }
+
+    /// Alias for [`Self::sealed_cache`] representing raw persisted text awaiting unsealing.
+    pub fn raw_persisted(&self) -> Option<&str> {
         self.sealed_cache.as_deref()
     }
 
     /// Stores a sealed ciphertext cache entry for fast persistence serialization.
     pub fn set_sealed_cache(&mut self, sealed: String) {
         self.sealed_cache = Some(sealed);
+    }
+
+    /// Populates the unsealed plaintext after decrypting [`Self::raw_persisted`], keeping
+    /// the existing sealed cache intact.
+    pub fn set_unsealed_plain(&mut self, plain: String) {
+        self.plain.zeroize();
+        self.plain = Zeroizing::new(plain);
     }
 
     /// Replaces the plaintext secret and invalidates any cached sealed ciphertext.
@@ -117,9 +143,9 @@ impl SecretString {
         self.sealed_cache = None;
     }
 
-    /// Returns `true` when the plaintext secret is empty.
+    /// Returns `true` when both the unsealed plaintext and sealed cache are empty.
     pub fn is_empty(&self) -> bool {
-        self.plain.is_empty()
+        self.plain.is_empty() && self.sealed_cache.as_deref().is_none_or(str::is_empty)
     }
 }
 
@@ -131,7 +157,7 @@ impl fmt::Debug for SecretString {
 
 impl PartialEq for SecretString {
     fn eq(&self, other: &Self) -> bool {
-        self.plain.as_str() == other.plain.as_str()
+        self.plain.as_str() == other.plain.as_str() && self.sealed_cache == other.sealed_cache
     }
 }
 
@@ -139,9 +165,14 @@ impl Eq for SecretString {}
 
 impl Serialize for SecretString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.sealed_cache {
-            Some(sealed) => serializer.serialize_str(sealed),
-            None => serializer.serialize_str(self.plain.as_str()),
+        if let Some(sealed) = &self.sealed_cache {
+            serializer.serialize_str(sealed)
+        } else if self.plain.is_empty() {
+            serializer.serialize_str("")
+        } else {
+            Err(serde::ser::Error::custom(
+                "refusing to serialize unsealed non-empty SecretString",
+            ))
         }
     }
 }
@@ -149,6 +180,6 @@ impl Serialize for SecretString {
 impl<'de> Deserialize<'de> for SecretString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Ok(Self::new_plain(raw))
+        Ok(Self::from_persisted(raw))
     }
 }
