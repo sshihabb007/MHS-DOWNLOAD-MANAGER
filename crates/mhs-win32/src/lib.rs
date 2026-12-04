@@ -26,8 +26,8 @@ pub use error::{Win32Error, Win32Result};
 pub use fs_ops::{
     DISK_SAFETY_MARGIN_BYTES, DiskInfo, FAT32_MAX_FILE_SIZE_BYTES, check_disk_preflight,
     get_available_disk_bytes, get_long_path_no_verbatim, has_reparse_point_in_path,
-    move_file_atomic, safe_delete_dir_no_follow, schedule_delete_on_reboot, strip_verbatim_prefix,
-    write_zone_identifier,
+    move_file_atomic, move_file_no_replace, safe_delete_dir_no_follow, schedule_delete_on_reboot,
+    strip_verbatim_prefix, write_zone_identifier,
 };
 pub use mutex::{
     INSTALLER_ACTIVE_MUTEX_NAME, InstallerMutexGuard, InstanceMutex, acquire_installer_mutex,

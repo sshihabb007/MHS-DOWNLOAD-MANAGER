@@ -17,7 +17,7 @@ static SPAWN_GATE: Mutex<()> = Mutex::new(());
 use mhs_win32::error::Win32Error;
 use mhs_win32::fs_ops::{
     DISK_SAFETY_MARGIN_BYTES, FAT32_MAX_FILE_SIZE_BYTES, check_disk_preflight,
-    get_long_path_no_verbatim, has_reparse_point_in_path, move_file_atomic,
+    get_long_path_no_verbatim, has_reparse_point_in_path, move_file_atomic, move_file_no_replace,
     safe_delete_dir_no_follow, strip_verbatim_prefix, write_zone_identifier,
 };
 use mhs_win32::mutex::{
@@ -1047,6 +1047,37 @@ fn fs_ops_atomic_move_safe_delete_no_follow_and_disk_preflight() {
     move_file_atomic(&src, &dst).expect("move_file_atomic");
     assert!(!src.exists());
     assert_eq!(std::fs::read(&dst).unwrap(), b"new-content");
+
+    // move_file_no_replace refuses to overwrite existing file and preserves both
+    let src2 = tmp.path().join("staged2.tmp");
+    std::fs::write(&src2, b"should-not-overwrite").unwrap();
+    let err = move_file_no_replace(&src2, &dst).unwrap_err();
+    assert!(
+        matches!(err, Win32Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "expected AlreadyExists Io error, got {err:?}"
+    );
+    assert!(src2.exists());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new-content");
+    let dst2 = tmp.path().join("final2.dat");
+    move_file_no_replace(&src2, &dst2).expect("move_file_no_replace to fresh dst");
+    assert!(!src2.exists());
+    assert_eq!(std::fs::read(&dst2).unwrap(), b"should-not-overwrite");
+
+    // move_file_no_replace also moves directories non-replacingly on same volume
+    let dir_src = tmp.path().join("dir_src");
+    let dir_dst = tmp.path().join("dir_dst");
+    std::fs::create_dir_all(&dir_src).unwrap();
+    std::fs::write(dir_src.join("inner.txt"), b"ok").unwrap();
+    move_file_no_replace(&dir_src, &dir_dst).expect("move_file_no_replace dir");
+    assert!(!dir_src.exists());
+    assert_eq!(std::fs::read(dir_dst.join("inner.txt")).unwrap(), b"ok");
+    let dir_src2 = tmp.path().join("dir_src2");
+    std::fs::create_dir_all(&dir_src2).unwrap();
+    let dir_err = move_file_no_replace(&dir_src2, &dir_dst).unwrap_err();
+    assert!(
+        matches!(dir_err, Win32Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "expected AlreadyExists on existing dir, got {dir_err:?}"
+    );
 
     // safe_delete_dir_no_follow deletes junction WITHOUT deleting target contents!
     let protected_target = tmp.path().join("protected_target");

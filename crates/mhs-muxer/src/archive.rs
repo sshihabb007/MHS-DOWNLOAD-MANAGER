@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::bufread::MultiGzDecoder;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::path_safety::{sanitize_file_name, validate_relative_path_segments};
-use tar::{Archive as TarArchive, EntryType};
+use tar::{Archive as TarArchive, EntryType, PaxExtensions};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 use zip::ZipArchive;
@@ -33,6 +34,7 @@ pub const MAX_DIRECTORY_DEPTH: usize = 64;
 const MIN_DISK_BUDGET_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TAR_METADATA_BLOCK_BYTES: u64 = 65_536;
 const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_COLLISION_RETRIES: usize = 10_000;
 
 // Unix file type bits in the upper 16 bits of ZIP `external_file_attributes`
 const S_IFMT_TOP: u32 = 0xF000;
@@ -1157,53 +1159,111 @@ fn extract_zip_to_staging(
     }))
 }
 
-fn validate_tar_pax_and_links<R: Read>(
-    entry: &mut tar::Entry<'_, R>,
-    raw_path_str: &str,
+struct PendingPaxMeta {
+    path: Option<String>,
+    size: Option<u64>,
+}
+
+fn read_bounded_tar_metadata(
+    entry: &mut tar::Entry<'_, Box<dyn Read>>,
+    max_bytes: u64,
+    label: &str,
+    recorded_error: &Rc<RefCell<Option<MhsError>>>,
+) -> MhsResult<Vec<u8>> {
+    let declared = entry.size();
+    if declared > max_bytes {
+        return Err(MhsError::ArchiveUnsafe(format!(
+            "TAR {label} metadata block ({declared} bytes) exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let mut buf = Vec::with_capacity(declared as usize);
+    let mut limited = entry.take(max_bytes + 1);
+    if let Err(io_err) = limited.read_to_end(&mut buf) {
+        if let Some(bomb_err) = recorded_error.borrow_mut().take() {
+            return Err(bomb_err);
+        }
+        return Err(map_reader_error(io_err));
+    }
+    let actual = buf.len() as u64;
+    if actual > max_bytes {
+        return Err(MhsError::ArchiveUnsafe(format!(
+            "TAR {label} metadata block exceeded {max_bytes}-byte limit"
+        )));
+    }
+    if actual != declared {
+        return Err(MhsError::ArchiveUnsafe(format!(
+            "truncated TAR {label} metadata block: expected {declared} bytes, got {actual}"
+        )));
+    }
+    Ok(buf)
+}
+
+fn parse_pax_metadata_block(
+    buf: &[u8],
+    is_global: bool,
     staging_dir: &Path,
     dest_dir: &Path,
     subfolder_mode: SubfolderMode,
     stem: &str,
-) -> MhsResult<()> {
-    if let Some(link_bytes) = entry.link_name_bytes()
-        && !link_bytes.is_empty()
-    {
-        return Err(MhsError::ArchiveUnsafe(format!(
-            "blocked TAR entry carrying link target: {raw_path_str}"
-        )));
-    }
+    budget_bytes: u64,
+) -> MhsResult<PendingPaxMeta> {
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
 
-    if let Some(exts) = entry.pax_extensions().map_err(map_reader_error)? {
-        let mut seen_pax_paths = 0usize;
-        for ext_res in exts {
-            let ext = ext_res.map_err(map_reader_error)?;
-            let key = ext.key_bytes();
-            if key == b"linkpath" || key == b"GNU.sparse.name" {
+    for ext_res in PaxExtensions::new(buf) {
+        let ext = ext_res.map_err(map_reader_error)?;
+        let key = ext.key_bytes();
+        if key == b"linkpath" || key.starts_with(b"GNU.sparse.") {
+            return Err(MhsError::ArchiveUnsafe(
+                "blocked unsafe linkpath/sparse PAX attribute in TAR archive".to_string(),
+            ));
+        }
+        if key == b"path" {
+            if is_global {
+                return Err(MhsError::ArchiveUnsafe(
+                    "blocked path override in TAR global PAX header".to_string(),
+                ));
+            }
+            if pax_path.is_some() {
+                return Err(MhsError::ArchiveUnsafe(
+                    "blocked duplicate PAX path attribute in TAR entry".to_string(),
+                ));
+            }
+            let s = std::str::from_utf8(ext.value_bytes()).map_err(|_| {
+                MhsError::PathUnsafe("non-UTF-8 PAX path in TAR archive".to_string())
+            })?;
+            let _ = validate_entry_path(s, staging_dir, dest_dir, subfolder_mode, stem)?;
+            pax_path = Some(s.to_string());
+        } else if key == b"size" {
+            if is_global {
+                return Err(MhsError::ArchiveUnsafe(
+                    "blocked size override in TAR global PAX header".to_string(),
+                ));
+            }
+            if pax_size.is_some() {
+                return Err(MhsError::ArchiveUnsafe(
+                    "blocked duplicate PAX size attribute in TAR entry".to_string(),
+                ));
+            }
+            let sz_str = std::str::from_utf8(ext.value_bytes()).map_err(|_| {
+                MhsError::ArchiveUnsafe("non-UTF-8 PAX size in TAR archive".to_string())
+            })?;
+            let sz = sz_str.parse::<u64>().map_err(|_| {
+                MhsError::ArchiveUnsafe(format!("invalid PAX size attribute: {sz_str:?}"))
+            })?;
+            if sz > budget_bytes {
                 return Err(MhsError::ArchiveUnsafe(format!(
-                    "blocked unsafe PAX attribute in TAR entry: {raw_path_str}"
+                    "TAR PAX declared size ({sz} bytes) exceeds budget limit ({budget_bytes} bytes)"
                 )));
             }
-            if key == b"path" {
-                seen_pax_paths += 1;
-                if seen_pax_paths > 1 {
-                    return Err(MhsError::ArchiveUnsafe(format!(
-                        "blocked duplicate PAX path attribute in TAR entry: {raw_path_str}"
-                    )));
-                }
-                let pax_path = std::str::from_utf8(ext.value_bytes()).map_err(|_| {
-                    MhsError::PathUnsafe("non-UTF-8 PAX path in TAR archive".to_string())
-                })?;
-                let _ = validate_entry_path(pax_path, staging_dir, dest_dir, subfolder_mode, stem)?;
-                if pax_path != raw_path_str {
-                    return Err(MhsError::ArchiveUnsafe(format!(
-                        "blocked conflicting PAX path ({pax_path:?}) vs TAR path ({raw_path_str:?})"
-                    )));
-                }
-            }
+            pax_size = Some(sz);
         }
     }
 
-    Ok(())
+    Ok(PendingPaxMeta {
+        path: pax_path,
+        size: pax_size,
+    })
 }
 
 fn extract_tar_to_staging(
@@ -1216,8 +1276,8 @@ fn extract_tar_to_staging(
 ) -> MhsResult<StagedOutcome> {
     let file = File::open(&req.archive_path)?;
     let recorded_error: Rc<RefCell<Option<MhsError>>> = Rc::new(RefCell::new(None));
-    let stream_cap_bytes =
-        budget_bytes.saturating_add((MAX_EXTRACTED_ENTRIES as u64).saturating_mul(512) + 4096);
+    let stream_slack = (budget_bytes / 16).clamp(1024 * 1024, 52 * 1024 * 1024);
+    let stream_cap_bytes = budget_bytes.saturating_add(stream_slack);
 
     let compressed_counter = Arc::new(AtomicU64::new(0));
     let reader: Box<dyn Read> = if gzip_compressed {
@@ -1245,17 +1305,22 @@ fn extract_tar_to_staging(
     };
 
     let mut archive = TarArchive::new(reader);
-    let entries = archive.entries().map_err(|e| {
-        recorded_error
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| map_reader_error(e))
-    })?;
+    let entries = archive
+        .entries()
+        .map_err(|e| {
+            recorded_error
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| map_reader_error(e))
+        })?
+        .raw(true);
 
     let mut entries_seen = 0usize;
     let mut total_bytes = 0u64;
     let mut staged_files = Vec::new();
     let mut copy_buf = vec![0u8; STREAM_COPY_BUFFER_BYTES];
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut pending_pax: Option<PendingPaxMeta> = None;
 
     for entry_res in entries {
         let mut entry = match entry_res {
@@ -1279,12 +1344,84 @@ fn extract_tar_to_staging(
         let entry_size = entry.size();
 
         match entry_type {
-            EntryType::XGlobalHeader => {
-                if entry_size > MAX_TAR_METADATA_BLOCK_BYTES {
+            EntryType::GNULongLink => {
+                return Err(MhsError::ArchiveUnsafe(
+                    "blocked GNU long link entry in TAR archive".to_string(),
+                ));
+            }
+            EntryType::GNULongName => {
+                if pending_gnu_longname.is_some() {
                     return Err(MhsError::ArchiveUnsafe(
-                        "TAR global extended header exceeds 64 KiB limit".to_string(),
+                        "blocked duplicate GNU long name header in TAR archive".to_string(),
                     ));
                 }
+                let buf = read_bounded_tar_metadata(
+                    &mut entry,
+                    MAX_TAR_METADATA_BLOCK_BYTES,
+                    "GNULongName",
+                    &recorded_error,
+                )?;
+                let trimmed = buf.strip_suffix(b"\0").unwrap_or(&buf);
+                let name = std::str::from_utf8(trimmed)
+                    .map_err(|_| {
+                        MhsError::PathUnsafe("non-UTF-8 GNU long name in TAR archive".to_string())
+                    })?
+                    .to_string();
+                let _ = validate_entry_path(
+                    &name,
+                    staging_dir,
+                    &req.dest_dir,
+                    req.subfolder_mode,
+                    stem,
+                )?;
+                pending_gnu_longname = Some(name);
+                continue;
+            }
+            EntryType::XHeader => {
+                if pending_pax.is_some() {
+                    return Err(MhsError::ArchiveUnsafe(
+                        "blocked duplicate PAX extended header in TAR archive".to_string(),
+                    ));
+                }
+                let buf = read_bounded_tar_metadata(
+                    &mut entry,
+                    MAX_TAR_METADATA_BLOCK_BYTES,
+                    "XHeader",
+                    &recorded_error,
+                )?;
+                let pax = parse_pax_metadata_block(
+                    &buf,
+                    false,
+                    staging_dir,
+                    &req.dest_dir,
+                    req.subfolder_mode,
+                    stem,
+                    budget_bytes,
+                )?;
+                pending_pax = Some(pax);
+                continue;
+            }
+            EntryType::XGlobalHeader => {
+                if pending_gnu_longname.is_some() || pending_pax.is_some() {
+                    return Err(MhsError::ArchiveUnsafe(
+                        "dangling TAR extension header before global PAX header".to_string(),
+                    ));
+                }
+                let buf = read_bounded_tar_metadata(
+                    &mut entry,
+                    MAX_TAR_METADATA_BLOCK_BYTES,
+                    "XGlobalHeader",
+                    &recorded_error,
+                )?;
+                let _ = parse_pax_metadata_block(
+                    &buf,
+                    true,
+                    staging_dir,
+                    &req.dest_dir,
+                    req.subfolder_mode,
+                    stem,
+                    budget_bytes,
+                )?;
                 continue;
             }
             EntryType::Symlink => {
@@ -1316,26 +1453,57 @@ fn extract_tar_to_staging(
             }
         }
 
-        if entry_size > budget_bytes {
+        let gnu_name = pending_gnu_longname.take();
+        let pax_meta = pending_pax.take();
+
+        if let Some(link_bytes) = entry.header().link_name_bytes()
+            && !link_bytes.is_empty()
+        {
+            return Err(MhsError::ArchiveUnsafe(
+                "blocked TAR entry carrying link target".to_string(),
+            ));
+        }
+
+        let effective_size = match pax_meta.as_ref().and_then(|p| p.size) {
+            Some(pax_sz) => {
+                if pax_sz != entry_size {
+                    return Err(MhsError::ArchiveUnsafe(format!(
+                        "blocked conflicting TAR PAX size ({pax_sz}) vs header size ({entry_size})"
+                    )));
+                }
+                pax_sz
+            }
+            None => entry_size,
+        };
+        if effective_size > budget_bytes {
             return Err(MhsError::ArchiveUnsafe(format!(
-                "TAR entry declared size ({entry_size} bytes) exceeds budget limit ({budget_bytes} bytes)"
+                "TAR entry declared size ({effective_size} bytes) exceeds budget limit ({budget_bytes} bytes)"
             )));
         }
 
-        let raw_bytes = entry.path_bytes().into_owned();
-        let raw_str = std::str::from_utf8(&raw_bytes)
-            .map_err(|_| MhsError::PathUnsafe("non-UTF-8 entry path in TAR archive".to_string()))?
-            .to_string();
+        let pax_path = pax_meta.and_then(|p| p.path);
+        let raw_str = match (gnu_name, pax_path) {
+            (Some(g), Some(p)) => {
+                if g != p {
+                    return Err(MhsError::ArchiveUnsafe(format!(
+                        "blocked conflicting PAX path ({p:?}) vs GNU long name ({g:?})"
+                    )));
+                }
+                g
+            }
+            (Some(g), None) => g,
+            (None, Some(p)) => p,
+            (None, None) => {
+                let hdr_bytes = entry.header().path_bytes();
+                std::str::from_utf8(&hdr_bytes)
+                    .map_err(|_| {
+                        MhsError::PathUnsafe("non-UTF-8 entry path in TAR archive".to_string())
+                    })?
+                    .to_string()
+            }
+        };
 
         let (_rel, staged_path) = validate_entry_path(
-            &raw_str,
-            staging_dir,
-            &req.dest_dir,
-            req.subfolder_mode,
-            stem,
-        )?;
-        validate_tar_pax_and_links(
-            &mut entry,
             &raw_str,
             staging_dir,
             &req.dest_dir,
@@ -1392,13 +1560,19 @@ fn extract_tar_to_staging(
                 return Err(err);
             }
         };
-        if written != entry_size {
+        if written != effective_size {
             return Err(MhsError::ArchiveUnsafe(format!(
-                "truncated TAR entry {raw_str:?}: expected {entry_size} bytes, got {written}"
+                "truncated TAR entry {raw_str:?}: expected {effective_size} bytes, got {written}"
             )));
         }
 
         staged_files.push(staged_path);
+    }
+
+    if pending_gnu_longname.is_some() || pending_pax.is_some() {
+        return Err(MhsError::ArchiveUnsafe(
+            "dangling TAR metadata extension header at EOF".to_string(),
+        ));
     }
 
     Ok(StagedOutcome {
@@ -1475,53 +1649,117 @@ fn extract_gz_to_staging(
     })
 }
 
-fn get_unique_directory_path(parent_dir: &Path, folder_name: &str) -> MhsResult<PathBuf> {
-    let safe = sanitize_file_name(folder_name);
-    let candidate = parent_dir.join(&safe);
-    ensure_safe_path(&candidate)?;
-    if fs::symlink_metadata(&candidate).is_err() {
-        return Ok(candidate);
-    }
-    for idx in 2..1000 {
-        let next = parent_dir.join(format!("{safe}_{idx}"));
-        ensure_safe_path(&next)?;
-        if fs::symlink_metadata(&next).is_err() {
-            return Ok(next);
-        }
-    }
-    let fallback = parent_dir.join(format!(
-        "{safe}_{}",
-        &Uuid::new_v4().simple().to_string()[..6]
-    ));
-    ensure_safe_path(&fallback)?;
-    Ok(fallback)
+fn claim_key(path: &Path) -> String {
+    mhs_win32::strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
-fn get_unique_file_path(parent_dir: &Path, file_name: &str) -> MhsResult<PathBuf> {
-    let safe = sanitize_file_name(file_name);
-    let candidate = parent_dir.join(&safe);
-    ensure_safe_path(&candidate)?;
-    if fs::symlink_metadata(&candidate).is_err() {
-        return Ok(candidate);
-    }
+fn is_already_exists_win32(err: &mhs_win32::Win32Error) -> bool {
+    matches!(
+        err,
+        mhs_win32::Win32Error::Io { source, .. } if source.kind() == ErrorKind::AlreadyExists
+    )
+}
 
-    let (stem, ext) = match safe.rfind('.') {
-        Some(dot) if dot > 0 => (&safe[..dot], &safe[dot..]),
-        _ => (safe.as_str(), ""),
+fn next_unique_dir_candidate(parent_dir: &Path, safe_name: &str, attempt: usize) -> PathBuf {
+    if attempt == 0 {
+        parent_dir.join(safe_name)
+    } else {
+        parent_dir.join(format!("{safe_name}_{}", attempt + 1))
+    }
+}
+
+fn next_unique_file_candidate(parent_dir: &Path, safe_name: &str, attempt: usize) -> PathBuf {
+    if attempt == 0 {
+        return parent_dir.join(safe_name);
+    }
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(dot) if dot > 0 => (&safe_name[..dot], &safe_name[dot..]),
+        _ => (safe_name, ""),
     };
-    for idx in 2..1000 {
-        let next = parent_dir.join(format!("{stem} ({idx}){ext}"));
-        ensure_safe_path(&next)?;
-        if fs::symlink_metadata(&next).is_err() {
-            return Ok(next);
+    parent_dir.join(format!("{stem} ({}){ext}", attempt + 1))
+}
+
+fn move_unique_no_replace(
+    src: &Path,
+    dest_dir: &Path,
+    raw_name: &str,
+    is_dir: bool,
+    claimed: &mut HashSet<String>,
+) -> MhsResult<PathBuf> {
+    let safe = sanitize_file_name(raw_name);
+    for attempt in 0..MAX_COLLISION_RETRIES {
+        let candidate = if is_dir {
+            next_unique_dir_candidate(dest_dir, &safe, attempt)
+        } else {
+            next_unique_file_candidate(dest_dir, &safe, attempt)
+        };
+        ensure_safe_path(&candidate)?;
+        let key = claim_key(&candidate);
+        if claimed.contains(&key) || fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match mhs_win32::move_file_no_replace(src, &candidate) {
+            Ok(()) => {
+                claimed.insert(key);
+                return Ok(candidate);
+            }
+            Err(err) if is_already_exists_win32(&err) => {
+                claimed.insert(key);
+                continue;
+            }
+            Err(err) => return Err(map_win32(err)),
         }
     }
-    let fallback = parent_dir.join(format!(
-        "{stem}_{}{ext}",
-        &Uuid::new_v4().simple().to_string()[..6]
-    ));
-    ensure_safe_path(&fallback)?;
-    Ok(fallback)
+    Err(MhsError::ArchiveUnsafe(format!(
+        "exhausted {MAX_COLLISION_RETRIES} unique destination attempts for {raw_name:?}"
+    )))
+}
+
+fn promote_entries_non_colliding_first(
+    mut entries: Vec<PathBuf>,
+    dest_dir: &Path,
+    fallback_name: &str,
+    is_dir: bool,
+    claimed: &mut HashSet<String>,
+) -> MhsResult<()> {
+    entries.sort();
+    let mut deferred = Vec::new();
+    for src in entries {
+        let leaf = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fallback_name);
+        let safe = sanitize_file_name(leaf);
+        let exact = dest_dir.join(&safe);
+        ensure_safe_path(&exact)?;
+        let key = claim_key(&exact);
+        if claimed.contains(&key) || fs::symlink_metadata(&exact).is_ok() {
+            deferred.push(src);
+        } else {
+            match mhs_win32::move_file_no_replace(&src, &exact) {
+                Ok(()) => {
+                    claimed.insert(key);
+                }
+                Err(err) if is_already_exists_win32(&err) => {
+                    claimed.insert(key);
+                    deferred.push(src);
+                }
+                Err(err) => return Err(map_win32(err)),
+            }
+        }
+    }
+
+    for src in deferred {
+        let leaf = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fallback_name);
+        let _ = move_unique_no_replace(&src, dest_dir, leaf, is_dir, claimed)?;
+    }
+    Ok(())
 }
 
 fn promote_staging_contents(
@@ -1554,11 +1792,11 @@ fn promote_staging_contents(
         }
     }
     let top_count = top_dirs.len() + top_files.len();
+    let mut claimed: HashSet<String> = HashSet::with_capacity(top_count.max(1));
 
     if mode == SubfolderMode::Always || (mode == SubfolderMode::Smart && top_count > 1) {
-        let target_subfolder = get_unique_directory_path(dest_dir, stem)?;
-        ensure_safe_path(&target_subfolder)?;
-        fs::rename(staging_dir, &target_subfolder)?;
+        let target_subfolder =
+            move_unique_no_replace(staging_dir, dest_dir, stem, true, &mut claimed)?;
         staging_guard.disarm();
         return Ok(target_subfolder);
     }
@@ -1566,47 +1804,19 @@ fn promote_staging_contents(
     if mode == SubfolderMode::Smart && top_count == 1 {
         if let Some(src_dir) = top_dirs.first() {
             let leaf = src_dir.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
-            let target_dir = get_unique_directory_path(dest_dir, leaf)?;
-            ensure_safe_path(&target_dir)?;
-            fs::rename(src_dir, &target_dir)?;
-            return Ok(target_dir);
+            return move_unique_no_replace(src_dir, dest_dir, leaf, true, &mut claimed);
         }
         if let Some(src_file) = top_files.first() {
             let leaf = src_file
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("extracted");
-            let target_file = get_unique_file_path(dest_dir, leaf)?;
-            ensure_safe_path(&target_file)?;
-            mhs_win32::move_file_atomic(src_file, &target_file).map_err(map_win32)?;
-            return Ok(target_file);
+            return move_unique_no_replace(src_file, dest_dir, leaf, false, &mut claimed);
         }
     }
 
-    let mut dir_moves = Vec::with_capacity(top_dirs.len());
-    for src_dir in &top_dirs {
-        let leaf = src_dir.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
-        let target_dir = get_unique_directory_path(dest_dir, leaf)?;
-        ensure_safe_path(&target_dir)?;
-        dir_moves.push((src_dir.as_path(), target_dir));
-    }
-    let mut file_moves = Vec::with_capacity(top_files.len());
-    for src_file in &top_files {
-        let leaf = src_file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("extracted");
-        let target_file = get_unique_file_path(dest_dir, leaf)?;
-        ensure_safe_path(&target_file)?;
-        file_moves.push((src_file.as_path(), target_file));
-    }
-
-    for (src_dir, target_dir) in dir_moves {
-        fs::rename(src_dir, &target_dir)?;
-    }
-    for (src_file, target_file) in file_moves {
-        mhs_win32::move_file_atomic(src_file, &target_file).map_err(map_win32)?;
-    }
+    promote_entries_non_colliding_first(top_dirs, dest_dir, stem, true, &mut claimed)?;
+    promote_entries_non_colliding_first(top_files, dest_dir, "extracted", false, &mut claimed)?;
 
     Ok(dest_dir.to_path_buf())
 }

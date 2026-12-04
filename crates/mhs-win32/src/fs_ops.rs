@@ -5,7 +5,8 @@ use std::ptr;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_WRITE, GetLastError,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_WRITE, GetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -214,6 +215,40 @@ pub fn move_file_atomic(src: &Path, dst: &Path) -> Win32Result<()> {
         let err = Win32Error::from_last_error("MoveFileExW");
         if attempt == 2 {
             return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    unreachable!("loop always returns on attempt 2")
+}
+
+/// Atomically moves `src` to `dst` using `MoveFileExW(MOVEFILE_WRITE_THROUGH)` without replacing
+/// an existing destination, immediately returning `Win32Error::Io` (`ErrorKind::AlreadyExists`)
+/// on `ERROR_ALREADY_EXISTS`/`ERROR_FILE_EXISTS` and retrying up to 3 attempts on transient locks.
+pub fn move_file_no_replace(src: &Path, dst: &Path) -> Win32Result<()> {
+    let src_wide = path_to_wide_null(src)?;
+    let dst_wide = path_to_wide_null(dst)?;
+    let flags = MOVEFILE_WRITE_THROUGH;
+
+    for attempt in 0..3 {
+        // SAFETY: Both paths are valid NUL-terminated UTF-16 strings.
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), flags) };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: `GetLastError` reads the error set by `MoveFileExW`.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
+            return Err(Win32Error::Io {
+                op: "MoveFileExW",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    std::io::Error::from_raw_os_error(code as i32),
+                ),
+            });
+        }
+        if attempt == 2 || (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED) {
+            return Err(Win32Error::from_win32_code("MoveFileExW", code));
         }
         std::thread::sleep(Duration::from_millis(60));
     }

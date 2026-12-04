@@ -828,11 +828,11 @@ fn sec08_7_clean_zip_targz_gz_modes_motw_and_recycle_delete() {
         let mut tb = TarBuilder::new(gz);
         let mut g_hdr = TarHeader::new_ustar();
         g_hdr.set_entry_type(EntryType::XGlobalHeader);
-        g_hdr.set_size(14);
+        g_hdr.set_size(13);
         tb.append_data(
             &mut g_hdr,
             "pax_global_header",
-            Cursor::new(b"14 comment=x\n"),
+            Cursor::new(b"13 comment=x\n"),
         )
         .unwrap();
 
@@ -1071,4 +1071,173 @@ fn sec08_split_volume_detection_matches_all_legacy_patterns() {
         &tmp.path().join("normal.tar.gz"),
         &[]
     ));
+}
+
+#[test]
+fn sec08_tar_raw_metadata_bounds_and_valid_pax_gnu() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+
+    // 1. Oversized GNULongName ('L' > 64 KiB = 65,537 bytes) rejected before allocation
+    let mut big_l_data = vec![b'a'; 65_537];
+    big_l_data[65_536] = 0;
+    let mut big_l_tar = build_raw_tar_bytes(b"././@LongLink", b'L', b"", &big_l_data);
+    big_l_tar.truncate(big_l_tar.len() - 1024);
+    big_l_tar.extend_from_slice(&build_raw_tar_bytes(b"short.txt", b'0', b"", b"ok"));
+    let big_l_path = tmp.path().join("oversized_l.tar");
+    fs::write(&big_l_path, big_l_tar).unwrap();
+    assert!(matches!(
+        extract_archive(default_req(big_l_path, dest.clone())),
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+    assert_no_staging_dirs(&dest);
+
+    // 2. Oversized XHeader ('x' > 64 KiB = 65,537 bytes) rejected before allocation
+    let big_pax_val = "b".repeat(65_537);
+    let big_pax_rec = format!(
+        "{} comment={big_pax_val}\n",
+        " comment=".len() + big_pax_val.len() + 6
+    );
+    let mut big_x_tar = build_raw_tar_bytes(b"PaxHeaders/x", b'x', b"", big_pax_rec.as_bytes());
+    big_x_tar.truncate(big_x_tar.len() - 1024);
+    big_x_tar.extend_from_slice(&build_raw_tar_bytes(b"short.txt", b'0', b"", b"ok"));
+    let big_x_path = tmp.path().join("oversized_x.tar");
+    fs::write(&big_x_path, big_x_tar).unwrap();
+    assert!(matches!(
+        extract_archive(default_req(big_x_path, dest.clone())),
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+    assert_no_staging_dirs(&dest);
+
+    // 3. GNULongLink ('K') rejected immediately
+    let mut k_tar = build_raw_tar_bytes(b"././@LongLink", b'K', b"", b"../evil_target\0");
+    k_tar.truncate(k_tar.len() - 1024);
+    k_tar.extend_from_slice(&build_raw_tar_bytes(b"regular.txt", b'0', b"", b"ok"));
+    let k_path = tmp.path().join("gnu_longlink.tar");
+    fs::write(&k_path, k_tar).unwrap();
+    assert!(matches!(
+        extract_archive(default_req(k_path, dest.clone())),
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+    assert_no_staging_dirs(&dest);
+
+    // 4. Dangling GNULongName ('L') at EOF rejected
+    let dangling_l_tar = build_raw_tar_bytes(b"././@LongLink", b'L', b"", b"valid_name.txt\0");
+    let dangling_path = tmp.path().join("dangling_l.tar");
+    fs::write(&dangling_path, dangling_l_tar).unwrap();
+    assert!(matches!(
+        extract_archive(default_req(dangling_path, dest.clone())),
+        Err(MhsError::ArchiveUnsafe(_))
+    ));
+    assert_no_staging_dirs(&dest);
+
+    // 5. Valid GNU long name (>120 chars) + valid PAX path & size extract cleanly
+    let valid_tar_path = tmp.path().join("valid_long_and_pax.tar");
+    let long_rel = format!("nested/{}_long_file.txt", "x".repeat(115));
+    let mut tar_bytes = Vec::new();
+    {
+        let mut tb = TarBuilder::new(&mut tar_bytes);
+        let mut hdr = TarHeader::new_gnu();
+        hdr.set_size(12);
+        hdr.set_mode(0o644);
+        tb.append_data(&mut hdr, &long_rel, Cursor::new(b"gnu-long-ok!"))
+            .unwrap();
+        tb.finish().unwrap();
+    }
+    // Remove 1024-byte EOF trailer to append a valid PAX 'x' entry (path + size)
+    tar_bytes.truncate(tar_bytes.len() - 1024);
+    let pax_rel = format!("pax_dir/{}_pax.txt", "y".repeat(115));
+    let make_pax_record = |k: &str, v: &str| -> String {
+        let mut len = 1 + k.len() + 1 + v.len() + 1;
+        loop {
+            let digits = len.to_string().len();
+            let total = digits + 1 + k.len() + 1 + v.len() + 1;
+            if total == len {
+                return format!("{len} {k}={v}\n");
+            }
+            len = total;
+        }
+    };
+    let pax_rec = format!(
+        "{}{}",
+        make_pax_record("path", &pax_rel),
+        make_pax_record("size", "9")
+    );
+    let mut x_hdr = build_raw_tar_bytes(b"PaxHeaders/y", b'x', b"", pax_rec.as_bytes());
+    x_hdr.truncate(x_hdr.len() - 1024);
+    tar_bytes.extend_from_slice(&x_hdr);
+    tar_bytes.extend_from_slice(&build_raw_tar_bytes(b"pax_trunc", b'0', b"", b"pax-size9"));
+    fs::write(&valid_tar_path, tar_bytes).unwrap();
+
+    let mut req = default_req(valid_tar_path, dest.clone());
+    req.subfolder_mode = SubfolderMode::Never;
+    let res = extract_archive(req).unwrap();
+    assert_eq!(res.extracted_files, 2);
+    assert_eq!(fs::read(dest.join(&long_rel)).unwrap(), b"gnu-long-ok!");
+    assert_eq!(fs::read(dest.join(&pax_rel)).unwrap(), b"pax-size9");
+}
+
+#[test]
+fn sec08_promotion_collision_never_clobbers_files_or_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+
+    // 1. Pre-existing `a.txt` + archive containing BOTH `a.txt` and `a (2).txt` in Never mode
+    fs::write(dest.join("a.txt"), b"existing-a").unwrap();
+    let file_col_zip = tmp.path().join("file_collision.zip");
+    fs::write(
+        &file_col_zip,
+        build_zip_bytes(&[
+            ("a.txt", b"archive-a", CompressionMethod::Stored),
+            ("a (2).txt", b"archive-a2", CompressionMethod::Stored),
+        ]),
+    )
+    .unwrap();
+    let mut req1 = default_req(file_col_zip, dest.clone());
+    req1.subfolder_mode = SubfolderMode::Never;
+    let res1 = extract_archive(req1).unwrap();
+    assert_eq!(res1.output_root, dest);
+    assert_eq!(res1.extracted_files, 2);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"existing-a");
+    assert_eq!(fs::read(dest.join("a (2).txt")).unwrap(), b"archive-a2");
+    assert_eq!(fs::read(dest.join("a (3).txt")).unwrap(), b"archive-a");
+    assert_no_staging_dirs(&dest);
+
+    // 2. Pre-existing `dir/` + archive containing BOTH `dir/` and `dir_2/` in Never mode
+    fs::create_dir_all(dest.join("dir")).unwrap();
+    fs::write(dest.join("dir/orig.txt"), b"existing-dir").unwrap();
+    let dir_col_zip = tmp.path().join("dir_collision.zip");
+    fs::write(
+        &dir_col_zip,
+        build_zip_bytes(&[
+            ("dir/f1.txt", b"archive-d1", CompressionMethod::Stored),
+            ("dir_2/f2.txt", b"archive-d2", CompressionMethod::Stored),
+        ]),
+    )
+    .unwrap();
+    let mut req2 = default_req(dir_col_zip, dest.clone());
+    req2.subfolder_mode = SubfolderMode::Never;
+    let res2 = extract_archive(req2).unwrap();
+    assert_eq!(res2.output_root, dest);
+    assert_eq!(
+        fs::read(dest.join("dir/orig.txt")).unwrap(),
+        b"existing-dir"
+    );
+    assert_eq!(fs::read(dest.join("dir_2/f2.txt")).unwrap(), b"archive-d2");
+    assert_eq!(fs::read(dest.join("dir_3/f1.txt")).unwrap(), b"archive-d1");
+    assert_no_staging_dirs(&dest);
+
+    // 3. Smart single-file and single-dir collision avoids clobbering via move_file_no_replace
+    let smart_file_zip = tmp.path().join("smart_file.zip");
+    fs::write(
+        &smart_file_zip,
+        build_zip_bytes(&[("a.txt", b"smart-new", CompressionMethod::Stored)]),
+    )
+    .unwrap();
+    let res3 = extract_archive(default_req(smart_file_zip, dest.clone())).unwrap();
+    assert_eq!(res3.output_root, dest.join("a (4).txt"));
+    assert_eq!(fs::read(dest.join("a (4).txt")).unwrap(), b"smart-new");
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"existing-a");
 }
