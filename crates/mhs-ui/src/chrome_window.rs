@@ -1,0 +1,1310 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mhs_core::error::{MhsError, MhsResult};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTNOWHERE, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsWindowVisible, IsZoomed,
+    LoadCursorW, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, RegisterClassExW, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::d2d_device::{BrushCache, D2dDeviceManager, DEFAULT_DPI, sanitize_dpi};
+use crate::font_cache::{FontCache, TextAlignment, TextStyle, to_wide_null};
+use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
+
+/// Default custom titlebar height in DIPs (`32 dip`, matching `ShihabChromeTitleBar.cs`).
+pub const DEFAULT_CAPTION_HEIGHT_DIP: f32 = 32.0;
+
+/// Default resize border grip thickness in DIPs (`6 dip`, matching `ShihabChromeForm`).
+pub const DEFAULT_RESIZE_BORDER_DIP: f32 = 6.0;
+
+/// Default caption button width in DIPs (`44 dip`, matching `ShihabChromeTitleBar.cs`).
+pub const DEFAULT_CAPTION_BUTTON_WIDTH_DIP: f32 = 44.0;
+
+const DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(19);
+const CHROME_CLASS_NAME: PCWSTR = w!("MhsChromeWindowClass");
+const VK_B_KEY: u16 = 0x42;
+
+/// 2D physical pixel coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PointPx {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl PointPx {
+    /// Creates a pixel point `(x, y)`.
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Physical pixel rectangle (`[left, right) x [top, bottom)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RectPx {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl RectPx {
+    /// Creates a pixel rectangle from edges.
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Width in pixels (`>= 0`).
+    #[inline]
+    pub const fn width(self) -> i32 {
+        let w = self.right - self.left;
+        if w > 0 { w } else { 0 }
+    }
+
+    /// Height in pixels (`>= 0`).
+    #[inline]
+    pub const fn height(self) -> i32 {
+        let h = self.bottom - self.top;
+        if h > 0 { h } else { 0 }
+    }
+
+    /// Returns `true` when `pt` lies inside `[left, right) x [top, bottom)`.
+    #[inline]
+    pub const fn contains(self, pt: PointPx) -> bool {
+        pt.x >= self.left && pt.x < self.right && pt.y >= self.top && pt.y < self.bottom
+    }
+}
+
+impl From<RECT> for RectPx {
+    fn from(r: RECT) -> Self {
+        Self::new(r.left, r.top, r.right, r.bottom)
+    }
+}
+
+impl From<RectPx> for RECT {
+    fn from(r: RectPx) -> Self {
+        Self {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+}
+
+/// The 4 custom caption bar buttons matching `ShihabChromeTitleBar.cs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionButton {
+    /// Slot 0: Minimize to Background / System Tray (`Ctrl+Shift+B`).
+    BackgroundMinimize,
+    /// Slot 1: Standard Minimize (`-`).
+    Minimize,
+    /// Slot 2: Maximize / Restore (`[]`).
+    MaximizeRestore,
+    /// Slot 3: Close (`X`).
+    Close,
+}
+
+/// Semantic result of DPI-aware non-client hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChromeHitZone {
+    Client,
+    Caption,
+    CaptionButton(CaptionButton),
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+    Nowhere,
+}
+
+impl ChromeHitZone {
+    /// Converts to Win32 `WM_NCHITTEST` `HT*` return value.
+    ///
+    /// Custom caption buttons return `HTCLIENT` so the window receives smooth client-area
+    /// hover, pressed, leave, and click events for all 4 slots including `BackgroundMinimize`.
+    pub const fn to_wm_nchittest(self) -> isize {
+        match self {
+            Self::Client | Self::CaptionButton(_) => HTCLIENT as isize,
+            Self::Caption => HTCAPTION as isize,
+            Self::TopLeft => HTTOPLEFT as isize,
+            Self::Top => HTTOP as isize,
+            Self::TopRight => HTTOPRIGHT as isize,
+            Self::Left => HTLEFT as isize,
+            Self::Right => HTRIGHT as isize,
+            Self::BottomLeft => HTBOTTOMLEFT as isize,
+            Self::Bottom => HTBOTTOM as isize,
+            Self::BottomRight => HTBOTTOMRIGHT as isize,
+            Self::Nowhere => HTNOWHERE as isize,
+        }
+    }
+}
+
+/// Physical pixel geometry of the 4-slot caption bar and its drag area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptionLayout {
+    pub title_bar: RectPx,
+    pub drag_area: RectPx,
+    pub background_minimize_btn: RectPx,
+    pub minimize_btn: RectPx,
+    pub maximize_restore_btn: RectPx,
+    pub close_btn: RectPx,
+}
+
+/// Computes the exact pixel rects of the caption bar and all 4 button slots for `window_rect_px`
+/// at `dpi`. Shared by both hit testing and rendering.
+pub fn compute_caption_layout(
+    window_rect_px: RectPx,
+    dpi: f32,
+    caption_height_dip: f32,
+) -> CaptionLayout {
+    let scale = sanitize_dpi(dpi) / DEFAULT_DPI;
+    let cap_h = ((caption_height_dip.max(0.0) * scale).round() as i32).min(window_rect_px.height());
+    let btn_w = (DEFAULT_CAPTION_BUTTON_WIDTH_DIP * scale).round() as i32;
+
+    let top = window_rect_px.top;
+    let bottom = top + cap_h;
+    let right = window_rect_px.right;
+    let left = window_rect_px.left;
+
+    let close_left = (right - btn_w).max(left);
+    let max_left = (close_left - btn_w).max(left);
+    let min_left = (max_left - btn_w).max(left);
+    let bg_left = (min_left - btn_w).max(left);
+
+    CaptionLayout {
+        title_bar: RectPx::new(left, top, right, bottom),
+        drag_area: RectPx::new(left, top, bg_left, bottom),
+        background_minimize_btn: RectPx::new(bg_left, top, min_left, bottom),
+        minimize_btn: RectPx::new(min_left, top, max_left, bottom),
+        maximize_restore_btn: RectPx::new(max_left, top, close_left, bottom),
+        close_btn: RectPx::new(close_left, top, right, bottom),
+    }
+}
+
+/// Pure DPI-aware hit-test classifier for borderless DWM chrome.
+///
+/// - When `!is_maximized`, checks all 8 resize borders (`resize_border_dip * dpi / 96.0`) first.
+/// - Within `caption_height_dip * dpi / 96.0`, distinguishes the 4 custom caption buttons
+///   (`BackgroundMinimize`, `Minimize`, `MaximizeRestore`, `Close`) and the draggable `Caption` bar.
+/// - Returns `Client` inside the client body and `Nowhere` outside `window_rect_px`.
+pub fn classify_nc_hit_test(
+    point_px: PointPx,
+    window_rect_px: RectPx,
+    dpi: f32,
+    is_maximized: bool,
+    caption_height_dip: f32,
+    resize_border_dip: f32,
+) -> ChromeHitZone {
+    if !window_rect_px.contains(point_px) {
+        return ChromeHitZone::Nowhere;
+    }
+
+    let scale = sanitize_dpi(dpi) / DEFAULT_DPI;
+    if !is_maximized {
+        let grip = (resize_border_dip.max(0.0) * scale).round() as i32;
+        if grip > 0 {
+            let on_left = point_px.x < window_rect_px.left + grip;
+            let on_right = point_px.x >= window_rect_px.right - grip;
+            let on_top = point_px.y < window_rect_px.top + grip;
+            let on_bottom = point_px.y >= window_rect_px.bottom - grip;
+
+            if on_left && on_top {
+                return ChromeHitZone::TopLeft;
+            }
+            if on_right && on_top {
+                return ChromeHitZone::TopRight;
+            }
+            if on_left && on_bottom {
+                return ChromeHitZone::BottomLeft;
+            }
+            if on_right && on_bottom {
+                return ChromeHitZone::BottomRight;
+            }
+            if on_left {
+                return ChromeHitZone::Left;
+            }
+            if on_right {
+                return ChromeHitZone::Right;
+            }
+            if on_top {
+                return ChromeHitZone::Top;
+            }
+            if on_bottom {
+                return ChromeHitZone::Bottom;
+            }
+        }
+    }
+
+    let layout = compute_caption_layout(window_rect_px, dpi, caption_height_dip);
+    if layout.title_bar.contains(point_px) {
+        if layout.close_btn.contains(point_px) {
+            return ChromeHitZone::CaptionButton(CaptionButton::Close);
+        }
+        if layout.maximize_restore_btn.contains(point_px) {
+            return ChromeHitZone::CaptionButton(CaptionButton::MaximizeRestore);
+        }
+        if layout.minimize_btn.contains(point_px) {
+            return ChromeHitZone::CaptionButton(CaptionButton::Minimize);
+        }
+        if layout.background_minimize_btn.contains(point_px) {
+            return ChromeHitZone::CaptionButton(CaptionButton::BackgroundMinimize);
+        }
+        return ChromeHitZone::Caption;
+    }
+
+    ChromeHitZone::Client
+}
+
+/// Computes the maximized `WM_NCCALCSIZE` client rectangle inset so borderless `WS_THICKFRAME`
+/// windows never spill off-screen or obscure an auto-hide taskbar.
+pub fn maximized_work_rect_inset(
+    proposed_rect: RectPx,
+    monitor_work: RectPx,
+    monitor_full: RectPx,
+) -> RectPx {
+    let mut out = if monitor_work.width() > 0 && monitor_work.height() > 0 {
+        monitor_work
+    } else {
+        proposed_rect
+    };
+
+    // If work area equals full monitor (e.g., auto-hide taskbar), shave 1 px off bottom so
+    // mouse-to-edge still reveals the taskbar cleanly.
+    if monitor_work == monitor_full && out.height() > 2 {
+        out.bottom -= 1;
+    }
+    out
+}
+
+/// Returns `true` when keyboard state matches `Ctrl+Shift+B` (Background Minimize shortcut).
+#[inline]
+pub const fn is_background_minimize_hotkey(
+    virtual_key: u16,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+) -> bool {
+    virtual_key == VK_B_KEY && ctrl_down && shift_down && !alt_down
+}
+
+/// Actions emitted by [`ChromeWindow`] caption controls or hotkeys for downstream hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeAction {
+    BackgroundMinimize,
+    Minimize,
+    MaximizeRestore,
+    Close,
+    DpiChanged { dpi: u32 },
+    Resized { width: u32, height: u32 },
+}
+
+/// Creation parameters for [`ChromeWindow`].
+#[derive(Debug, Clone)]
+pub struct ChromeWindowConfig {
+    pub title: String,
+    pub width_dip: f32,
+    pub height_dip: f32,
+    pub min_width_dip: f32,
+    pub min_height_dip: f32,
+    pub caption_height_dip: f32,
+    pub resize_border_dip: f32,
+    pub resizable: bool,
+    pub visible: bool,
+}
+
+impl Default for ChromeWindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "MHS Download Manager".to_string(),
+            width_dip: 1180.0,
+            height_dip: 760.0,
+            min_width_dip: 640.0,
+            min_height_dip: 420.0,
+            caption_height_dip: DEFAULT_CAPTION_HEIGHT_DIP,
+            resize_border_dip: DEFAULT_RESIZE_BORDER_DIP,
+            resizable: true,
+            visible: true,
+        }
+    }
+}
+
+struct ChromeWindowInner {
+    hwnd: HWND,
+    config: ChromeWindowConfig,
+    palette: ThemePaletteRuntime,
+    dpi: f32,
+    is_active: bool,
+    hover_button: Option<CaptionButton>,
+    pressed_button: Option<CaptionButton>,
+    tracking_mouse_leave: bool,
+    pending_actions: Vec<ChromeAction>,
+    destroyed: bool,
+    attached_to_hwnd: AtomicBool,
+}
+
+/// Reusable RAII Win32 borderless DWM chrome window (`DestroyWindow` on [`Drop`]).
+pub struct ChromeWindow {
+    inner: Rc<RefCell<ChromeWindowInner>>,
+}
+
+impl ChromeWindow {
+    /// Registers the window class once, creates the Win32 `HWND`, and applies DWM attributes
+    /// (`19`/`20`, `33`, `34`, `35`, `36`) from `palette`.
+    pub fn new(config: ChromeWindowConfig, palette: ThemePaletteRuntime) -> MhsResult<Self> {
+        let hinstance = current_module_hinstance()?;
+        register_chrome_window_class(hinstance)?;
+
+        let mut style: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_MINIMIZEBOX | WS_SYSMENU;
+        if config.resizable {
+            style |= WS_MAXIMIZEBOX | WS_THICKFRAME;
+        }
+        if config.visible {
+            style |= WS_VISIBLE;
+        }
+
+        let scale = palette.scale_factor();
+        let initial_w = (config.width_dip.max(240.0) * scale).round() as i32;
+        let initial_h = (config.height_dip.max(160.0) * scale).round() as i32;
+        let title_wide = to_wide_null(&config.title);
+
+        let inner = Rc::new(RefCell::new(ChromeWindowInner {
+            hwnd: HWND::default(),
+            config,
+            palette,
+            dpi: DEFAULT_DPI,
+            is_active: true,
+            hover_button: None,
+            pressed_button: None,
+            tracking_mouse_leave: false,
+            pending_actions: Vec::new(),
+            destroyed: false,
+            attached_to_hwnd: AtomicBool::new(false),
+        }));
+
+        let raw_param = Rc::into_raw(Rc::clone(&inner));
+        let create_res = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CHROME_CLASS_NAME,
+                PCWSTR(title_wide.as_ptr()),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                initial_w,
+                initial_h,
+                None,
+                None,
+                Some(hinstance),
+                Some(raw_param as *const core::ffi::c_void),
+            )
+        };
+
+        let hwnd = match create_res {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) | Err(_) => {
+                if !inner.borrow().attached_to_hwnd.load(Ordering::Acquire) {
+                    // Reclaim the extra ref only if `WM_NCCREATE` never ran.
+                    unsafe {
+                        drop(Rc::from_raw(raw_param));
+                    }
+                }
+                return Err(MhsError::Internal("CreateWindowExW failed".into()));
+            }
+        };
+
+        let real_dpi = unsafe { GetDpiForWindow(hwnd) };
+        if real_dpi > 0 {
+            inner.borrow_mut().dpi = real_dpi as f32;
+        }
+
+        {
+            let st = inner.borrow();
+            apply_dwm_chrome_attributes(hwnd, &st.palette);
+        }
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+
+        if inner.borrow().config.visible {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+        }
+
+        Ok(Self { inner })
+    }
+
+    /// Returns the owned Win32 `HWND`.
+    pub fn hwnd(&self) -> HWND {
+        self.inner.borrow().hwnd
+    }
+
+    /// Returns the current monitor/window DPI (`96.0` at 100%).
+    pub fn dpi(&self) -> f32 {
+        self.inner.borrow().dpi
+    }
+
+    /// Returns the active [`ThemePaletteRuntime`].
+    pub fn palette(&self) -> ThemePaletteRuntime {
+        self.inner.borrow().palette.clone()
+    }
+
+    /// Returns the combined monitor DPI and user `90..=200%` scale multiplier.
+    pub fn effective_scale(&self) -> f32 {
+        let st = self.inner.borrow();
+        (st.dpi / DEFAULT_DPI) * st.palette.scale_factor()
+    }
+
+    /// Updates the active theme palette and re-applies DWM chrome attributes (`19`/`20`/`33`/`34`/`35`/`36`).
+    pub fn apply_theme(&mut self, palette: ThemePaletteRuntime) {
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.palette = palette;
+            st.hwnd
+        };
+        if !hwnd.is_invalid() {
+            let st = self.inner.borrow();
+            apply_dwm_chrome_attributes(hwnd, &st.palette);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+
+    /// Updates monitor DPI explicitly (preserving user `palette.scale_percent()`) and invalidates.
+    pub fn set_dpi(&mut self, dpi: f32) {
+        let safe_dpi = sanitize_dpi(dpi);
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.dpi = safe_dpi;
+            st.hwnd
+        };
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+
+    /// Returns `true` while the native `HWND` has not been destroyed.
+    pub fn is_alive(&self) -> bool {
+        let st = self.inner.borrow();
+        !st.destroyed && !st.hwnd.is_invalid()
+    }
+
+    /// Returns `true` when the window is currently visible.
+    pub fn is_visible(&self) -> bool {
+        let hwnd = self.inner.borrow().hwnd;
+        !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd).as_bool() }
+    }
+
+    /// Drains pending [`ChromeAction`]s emitted by caption buttons, hotkeys, or DPI changes.
+    pub fn take_actions(&mut self) -> Vec<ChromeAction> {
+        std::mem::take(&mut self.inner.borrow_mut().pending_actions)
+    }
+
+    /// Returns the current [`CaptionLayout`] in client-relative pixels (`origin = (0, 0)`).
+    pub fn client_caption_layout(&self) -> CaptionLayout {
+        let st = self.inner.borrow();
+        let rect = window_rect_px(st.hwnd).unwrap_or_else(|| {
+            let scale = st.dpi / DEFAULT_DPI;
+            RectPx::new(
+                0,
+                0,
+                (st.config.width_dip * scale).round() as i32,
+                (st.config.height_dip * scale).round() as i32,
+            )
+        });
+        let local_rect = RectPx::new(0, 0, rect.width(), rect.height());
+        compute_caption_layout(local_rect, st.dpi, st.config.caption_height_dip)
+    }
+
+    /// Renders the borderless 1 px frame border and 4-slot caption bar into `device`'s
+    /// `ID2D1DeviceContext` using ONLY [`ThemePaletteRuntime`] colors (zero hardcoded RGBs).
+    pub fn render_chrome(
+        &self,
+        device: &D2dDeviceManager,
+        brushes: &mut BrushCache,
+        fonts: &mut FontCache,
+    ) -> MhsResult<()> {
+        let st = self.inner.borrow();
+        let rect = window_rect_px(st.hwnd).unwrap_or(RectPx::new(
+            0,
+            0,
+            st.config.width_dip.round() as i32,
+            st.config.height_dip.round() as i32,
+        ));
+        let scale = st.dpi / DEFAULT_DPI;
+        let win_w_dip = rect.width() as f32 / scale;
+        let win_h_dip = rect.height() as f32 / scale;
+        let cap_h_dip = st.config.caption_height_dip;
+        let btn_w_dip = DEFAULT_CAPTION_BUTTON_WIDTH_DIP;
+
+        let palette = &st.palette;
+        let title_bar_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: win_w_dip,
+            bottom: cap_h_dip,
+        };
+        let cap_bg_brush =
+            brushes.get_or_create_token(device, palette, ColorToken::CaptionBackground)?;
+        device.fill_rect(title_bar_rect, cap_bg_brush);
+
+        let div_brush = brushes.get_or_create_token(device, palette, ColorToken::CaptionDivider)?;
+        device.draw_line(
+            0.0,
+            cap_h_dip - 0.5,
+            win_w_dip,
+            cap_h_dip - 0.5,
+            div_brush,
+            1.0,
+        );
+
+        // Button slots right-to-left: Close, MaximizeRestore, Minimize, BackgroundMinimize
+        let close_x = (win_w_dip - btn_w_dip).max(0.0);
+        let max_x = (close_x - btn_w_dip).max(0.0);
+        let min_x = (max_x - btn_w_dip).max(0.0);
+        let bg_x = (min_x - btn_w_dip).max(0.0);
+
+        // Slot 0: Background Minimize
+        let bg_rect = D2D_RECT_F {
+            left: bg_x,
+            top: 0.0,
+            right: min_x,
+            bottom: cap_h_dip,
+        };
+        let bg_hot = st.hover_button == Some(CaptionButton::BackgroundMinimize);
+        let bg_down = st.pressed_button == Some(CaptionButton::BackgroundMinimize);
+        if bg_down {
+            let b = brushes.get_or_create_token(
+                device,
+                palette,
+                ColorToken::CaptionBgMinimizePressed,
+            )?;
+            device.fill_rect(bg_rect, b);
+        } else if bg_hot {
+            let b =
+                brushes.get_or_create_token(device, palette, ColorToken::CaptionBgMinimizeHover)?;
+            device.fill_rect(bg_rect, b);
+        }
+        {
+            let cx = (bg_rect.left + bg_rect.right) * 0.5;
+            let cy = cap_h_dip * 0.5;
+            let arrow_brush =
+                brushes.get_or_create_token(device, palette, ColorToken::CaptionBgMinimizeArrow)?;
+            device.draw_line(cx, cy - 5.0, cx, cy + 1.5, arrow_brush, 1.5);
+            device.draw_line(cx - 2.6, cy - 1.2, cx, cy + 1.6, arrow_brush, 1.5);
+            device.draw_line(cx + 2.6, cy - 1.2, cx, cy + 1.6, arrow_brush, 1.5);
+            let tray_brush =
+                brushes.get_or_create_token(device, palette, ColorToken::CaptionText)?;
+            device.draw_line(cx - 5.0, cy + 2.0, cx - 5.0, cy + 4.8, tray_brush, 1.3);
+            device.draw_line(cx - 5.0, cy + 4.8, cx + 5.0, cy + 4.8, tray_brush, 1.3);
+            device.draw_line(cx + 5.0, cy + 4.8, cx + 5.0, cy + 2.0, tray_brush, 1.3);
+        }
+
+        // Slot 1: Minimize
+        let min_rect = D2D_RECT_F {
+            left: min_x,
+            top: 0.0,
+            right: max_x,
+            bottom: cap_h_dip,
+        };
+        paint_standard_btn_bg(
+            device,
+            brushes,
+            palette,
+            min_rect,
+            st.hover_button == Some(CaptionButton::Minimize),
+            st.pressed_button == Some(CaptionButton::Minimize),
+        )?;
+        {
+            let cx = (min_rect.left + min_rect.right) * 0.5;
+            let cy = cap_h_dip * 0.5;
+            let fg = brushes.get_or_create_token(device, palette, ColorToken::CaptionText)?;
+            device.draw_line(cx - 5.0, cy, cx + 5.0, cy, fg, 1.2);
+        }
+
+        let is_max = !st.hwnd.is_invalid() && unsafe { IsZoomed(st.hwnd).as_bool() };
+
+        // Slot 2: Maximize / Restore
+        let max_rect = D2D_RECT_F {
+            left: max_x,
+            top: 0.0,
+            right: close_x,
+            bottom: cap_h_dip,
+        };
+        if st.config.resizable {
+            paint_standard_btn_bg(
+                device,
+                brushes,
+                palette,
+                max_rect,
+                st.hover_button == Some(CaptionButton::MaximizeRestore),
+                st.pressed_button == Some(CaptionButton::MaximizeRestore),
+            )?;
+        }
+        {
+            let cx = (max_rect.left + max_rect.right) * 0.5;
+            let cy = cap_h_dip * 0.5;
+            let max_token = if st.config.resizable {
+                ColorToken::CaptionText
+            } else {
+                ColorToken::CaptionMutedText
+            };
+            let fg = brushes.get_or_create_token(device, palette, max_token)?;
+            if is_max && st.config.resizable {
+                let back_rect = D2D_RECT_F {
+                    left: cx - 3.0,
+                    top: cy - 5.0,
+                    right: cx + 4.0,
+                    bottom: cy + 2.0,
+                };
+                device.draw_rect(back_rect, fg, 1.1);
+                let front_rect = D2D_RECT_F {
+                    left: cx - 5.0,
+                    top: cy - 3.0,
+                    right: cx + 2.0,
+                    bottom: cy + 4.0,
+                };
+                let bg_fill =
+                    brushes.get_or_create_token(device, palette, ColorToken::CaptionBackground)?;
+                device.fill_rect(front_rect, bg_fill);
+                let fg_front = brushes.get_or_create_token(device, palette, max_token)?;
+                device.draw_rect(front_rect, fg_front, 1.1);
+            } else {
+                let glyph_rect = D2D_RECT_F {
+                    left: cx - 4.5,
+                    top: cy - 4.5,
+                    right: cx + 4.5,
+                    bottom: cy + 4.5,
+                };
+                device.draw_rect(glyph_rect, fg, 1.1);
+            }
+        }
+
+        // Slot 3: Close
+        let close_rect = D2D_RECT_F {
+            left: close_x,
+            top: 0.0,
+            right: win_w_dip,
+            bottom: cap_h_dip,
+        };
+        let close_hot = st.hover_button == Some(CaptionButton::Close);
+        let close_down = st.pressed_button == Some(CaptionButton::Close);
+        if close_down {
+            let b = brushes.get_or_create_token(device, palette, ColorToken::ClosePressed)?;
+            device.fill_rect(close_rect, b);
+        } else if close_hot {
+            let b = brushes.get_or_create_token(device, palette, ColorToken::CloseHover)?;
+            device.fill_rect(close_rect, b);
+        }
+        {
+            let cx = (close_rect.left + close_rect.right) * 0.5;
+            let cy = cap_h_dip * 0.5;
+            let fg_token = if close_hot || close_down {
+                ColorToken::CloseTextHot
+            } else {
+                ColorToken::CaptionText
+            };
+            let fg = brushes.get_or_create_token(device, palette, fg_token)?;
+            device.draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, fg, 1.25);
+            device.draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, fg, 1.25);
+        }
+
+        // Title text
+        let text_w = (bg_x - 18.0).max(20.0);
+        let title_style = TextStyle {
+            font_size: 12.0 * palette.scale_factor(),
+            weight: 600,
+            alignment: TextAlignment::Leading,
+            trim_ellipsis: true,
+            ..Default::default()
+        };
+        let layout = fonts.create_text_layout(&st.config.title, &title_style, text_w, cap_h_dip)?;
+        let title_brush = brushes.get_or_create_token(device, palette, ColorToken::CaptionText)?;
+        device.draw_text_layout(
+            10.0,
+            (cap_h_dip - 16.0).max(0.0) * 0.5,
+            &layout,
+            title_brush,
+        );
+
+        // 1 px border when not maximized
+        if !is_max && win_w_dip > 2.0 && win_h_dip > 2.0 {
+            let border_token = if st.is_active {
+                ColorToken::Border
+            } else {
+                ColorToken::BorderInactive
+            };
+            let border_brush = brushes.get_or_create_token(device, palette, border_token)?;
+            device.draw_rect(
+                D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: win_w_dip - 0.5,
+                    bottom: win_h_dip - 0.5,
+                },
+                border_brush,
+                1.0,
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for ChromeWindow {
+    fn drop(&mut self) {
+        let hwnd = {
+            let st = self.inner.borrow();
+            if st.destroyed || st.hwnd.is_invalid() {
+                HWND::default()
+            } else {
+                st.hwnd
+            }
+        };
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+fn paint_standard_btn_bg(
+    device: &D2dDeviceManager,
+    brushes: &mut BrushCache,
+    palette: &ThemePaletteRuntime,
+    rect: D2D_RECT_F,
+    hot: bool,
+    down: bool,
+) -> MhsResult<()> {
+    if down {
+        let b = brushes.get_or_create_token(device, palette, ColorToken::CaptionButtonPressed)?;
+        device.fill_rect(rect, b);
+    } else if hot {
+        let b = brushes.get_or_create_token(device, palette, ColorToken::CaptionButtonHover)?;
+        device.fill_rect(rect, b);
+    }
+    Ok(())
+}
+
+fn current_module_hinstance() -> MhsResult<HINSTANCE> {
+    let hmod = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| MhsError::Internal(format!("GetModuleHandleW failed: {e}")))?;
+    Ok(HINSTANCE::from(hmod))
+}
+
+fn register_chrome_window_class(hinstance: HINSTANCE) -> MhsResult<()> {
+    static CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+    if CLASS_ATOM.get().is_some() {
+        return Ok(());
+    }
+
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+        .map_err(|e| MhsError::Internal(format!("LoadCursorW failed: {e}")))?;
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: Default::default(),
+        lpfnWndProc: Some(chrome_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: Default::default(),
+        hCursor: cursor,
+        // `WM_ERASEBKGND` returns 1 and Direct2D paints the client area; avoid allocating per-class HBRUSH.
+        hbrBackground: Default::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: CHROME_CLASS_NAME,
+        hIconSm: Default::default(),
+    };
+
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        return Err(MhsError::Internal(format!(
+            "RegisterClassExW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _ = CLASS_ATOM.set(atom);
+    Ok(())
+}
+
+fn apply_dwm_chrome_attributes(hwnd: HWND, palette: &ThemePaletteRuntime) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let dark_flag: i32 = if palette.is_dark() { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_flag).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1,
+            (&raw const dark_flag).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let round_pref = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const round_pref).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let border_bgr = COLORREF(palette.colorref(ColorToken::Border));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_bgr).cast(),
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+
+        let caption_bgr = COLORREF(palette.colorref(ColorToken::CaptionBackground));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_bgr).cast(),
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+
+        let text_bgr = COLORREF(palette.colorref(ColorToken::CaptionText));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&raw const text_bgr).cast(),
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+
+        let margins = MARGINS {
+            cxLeftWidth: 1,
+            cxRightWidth: 1,
+            cyTopHeight: 1,
+            cyBottomHeight: 1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+fn window_rect_px(hwnd: HWND) -> Option<RectPx> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(RectPx::from(r))
+}
+
+fn monitor_rects_for_hwnd(hwnd: HWND) -> Option<(RectPx, RectPx)> {
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut info).as_bool() } {
+        Some((RectPx::from(info.rcWork), RectPx::from(info.rcMonitor)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn signed_loword(val: usize) -> i32 {
+    ((val & 0xFFFF) as u16) as i16 as i32
+}
+
+#[inline]
+fn signed_hiword(val: usize) -> i32 {
+    (((val >> 16) & 0xFFFF) as u16) as i16 as i32
+}
+
+#[inline]
+fn is_vk_down(vk: i32) -> bool {
+    (unsafe { GetKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+unsafe extern "system" fn chrome_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        let raw_ptr = cs.lpCreateParams as *const RefCell<ChromeWindowInner>;
+        if !raw_ptr.is_null() {
+            unsafe {
+                let inner_ref = &*raw_ptr;
+                {
+                    let mut st = inner_ref.borrow_mut();
+                    st.hwnd = hwnd;
+                    st.attached_to_hwnd.store(true, Ordering::Release);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    let user_data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    let inner_ptr = user_data as *const RefCell<ChromeWindowInner>;
+
+    if msg == WM_NCDESTROY {
+        if !inner_ptr.is_null() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let rc = Rc::from_raw(inner_ptr);
+                {
+                    let mut st = rc.borrow_mut();
+                    st.destroyed = true;
+                    st.hwnd = HWND::default();
+                }
+                drop(rc);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    if inner_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // SAFETY: `inner_ptr` remains valid until `WM_NCDESTROY` above.
+    let inner = unsafe { &*inner_ptr };
+
+    match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                if unsafe { IsZoomed(hwnd).as_bool() }
+                    && let Some((work, mon)) = monitor_rects_for_hwnd(hwnd)
+                {
+                    let inset = maximized_work_rect_inset(RectPx::from(params.rgrc[0]), work, mon);
+                    params.rgrc[0] = RECT::from(inset);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCPAINT => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCACTIVATE => {
+            inner.borrow_mut().is_active = wparam.0 != 0;
+            LRESULT(1)
+        }
+        WM_ACTIVATE => {
+            inner.borrow_mut().is_active = (wparam.0 & 0xFFFF) != 0;
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            if let Some((work, mon)) = monitor_rects_for_hwnd(hwnd) {
+                mmi.ptMaxPosition.x = work.left - mon.left;
+                mmi.ptMaxPosition.y = work.top - mon.top;
+                mmi.ptMaxSize.x = work.width();
+                mmi.ptMaxSize.y = work.height();
+            }
+            let st = inner.borrow();
+            let scale = st.dpi / DEFAULT_DPI;
+            mmi.ptMinTrackSize.x = (st.config.min_width_dip * scale).round().max(160.0) as i32;
+            mmi.ptMinTrackSize.y = (st.config.min_height_dip * scale).round().max(120.0) as i32;
+            res
+        }
+        WM_NCHITTEST => {
+            let pt = PointPx::new(
+                signed_loword(lparam.0 as usize),
+                signed_hiword(lparam.0 as usize),
+            );
+            let Some(win_rect) = window_rect_px(hwnd) else {
+                return LRESULT(HTCLIENT as isize);
+            };
+            let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+            let st = inner.borrow();
+            let resize_dip = if st.config.resizable {
+                st.config.resize_border_dip
+            } else {
+                0.0
+            };
+            let zone = classify_nc_hit_test(
+                pt,
+                win_rect,
+                st.dpi,
+                is_max,
+                st.config.caption_height_dip,
+                resize_dip,
+            );
+            LRESULT(zone.to_wm_nchittest())
+        }
+        WM_DPICHANGED => {
+            let new_dpi = sanitize_dpi((wparam.0 & 0xFFFF) as f32);
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            {
+                let mut st = inner.borrow_mut();
+                st.dpi = new_dpi;
+                st.pending_actions.push(ChromeAction::DpiChanged {
+                    dpi: new_dpi.round() as u32,
+                });
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let st = inner.borrow();
+            apply_dwm_chrome_attributes(hwnd, &st.palette);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_THEMECHANGED | WM_SETTINGCHANGE => {
+            let st = inner.borrow();
+            apply_dwm_chrome_attributes(hwnd, &st.palette);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZE => {
+            let w = (lparam.0 as usize & 0xFFFF) as u32;
+            let h = ((lparam.0 as usize >> 16) & 0xFFFF) as u32;
+            inner
+                .borrow_mut()
+                .pending_actions
+                .push(ChromeAction::Resized {
+                    width: w,
+                    height: h,
+                });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let lx = signed_loword(lparam.0 as usize);
+            let ly = signed_hiword(lparam.0 as usize);
+            let hit = hit_test_client_caption_button(&inner.borrow(), PointPx::new(lx, ly));
+            let mut changed = false;
+            let need_track;
+            {
+                let mut st = inner.borrow_mut();
+                if st.hover_button != hit {
+                    st.hover_button = hit;
+                    changed = true;
+                }
+                need_track = !st.tracking_mouse_leave;
+                if need_track {
+                    st.tracking_mouse_leave = true;
+                }
+            }
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut tme) };
+            }
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let mut changed = false;
+            {
+                let mut st = inner.borrow_mut();
+                st.tracking_mouse_leave = false;
+                if st.hover_button.is_some() || st.pressed_button.is_some() {
+                    st.hover_button = None;
+                    st.pressed_button = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let lx = signed_loword(lparam.0 as usize);
+            let ly = signed_hiword(lparam.0 as usize);
+            let hit = hit_test_client_caption_button(&inner.borrow(), PointPx::new(lx, ly));
+            if hit.is_some() {
+                inner.borrow_mut().pressed_button = hit;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONUP => {
+            let lx = signed_loword(lparam.0 as usize);
+            let ly = signed_hiword(lparam.0 as usize);
+            let released_on = hit_test_client_caption_button(&inner.borrow(), PointPx::new(lx, ly));
+            let down_btn = inner.borrow_mut().pressed_button.take();
+            if down_btn.is_some() {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            if let Some(btn) = down_btn
+                && Some(btn) == released_on
+            {
+                dispatch_caption_button_click(hwnd, inner, btn);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            const VK_CONTROL: i32 = 0x11;
+            const VK_SHIFT: i32 = 0x10;
+            const VK_MENU: i32 = 0x12;
+            if is_background_minimize_hotkey(
+                vk,
+                is_vk_down(VK_CONTROL),
+                is_vk_down(VK_SHIFT),
+                is_vk_down(VK_MENU),
+            ) {
+                inner
+                    .borrow_mut()
+                    .pending_actions
+                    .push(ChromeAction::BackgroundMinimize);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn hit_test_client_caption_button(
+    st: &ChromeWindowInner,
+    local_pt: PointPx,
+) -> Option<CaptionButton> {
+    let win_rect = window_rect_px(st.hwnd)?;
+    let local_rect = RectPx::new(0, 0, win_rect.width(), win_rect.height());
+    let layout = compute_caption_layout(local_rect, st.dpi, st.config.caption_height_dip);
+    if layout.close_btn.contains(local_pt) {
+        Some(CaptionButton::Close)
+    } else if st.config.resizable && layout.maximize_restore_btn.contains(local_pt) {
+        Some(CaptionButton::MaximizeRestore)
+    } else if layout.minimize_btn.contains(local_pt) {
+        Some(CaptionButton::Minimize)
+    } else if layout.background_minimize_btn.contains(local_pt) {
+        Some(CaptionButton::BackgroundMinimize)
+    } else {
+        None
+    }
+}
+
+fn dispatch_caption_button_click(
+    hwnd: HWND,
+    inner: &RefCell<ChromeWindowInner>,
+    btn: CaptionButton,
+) {
+    match btn {
+        CaptionButton::BackgroundMinimize => {
+            inner
+                .borrow_mut()
+                .pending_actions
+                .push(ChromeAction::BackgroundMinimize);
+        }
+        CaptionButton::Minimize => {
+            inner
+                .borrow_mut()
+                .pending_actions
+                .push(ChromeAction::Minimize);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        CaptionButton::MaximizeRestore => {
+            if inner.borrow().config.resizable {
+                inner
+                    .borrow_mut()
+                    .pending_actions
+                    .push(ChromeAction::MaximizeRestore);
+                let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+                unsafe {
+                    let _ = ShowWindow(hwnd, if is_max { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+            }
+        }
+        CaptionButton::Close => {
+            inner.borrow_mut().pending_actions.push(ChromeAction::Close);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
