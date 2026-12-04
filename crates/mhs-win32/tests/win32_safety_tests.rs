@@ -255,13 +255,19 @@ fn current_user_sid_string() -> String {
         GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
     }
     assert!(needed > 0);
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![
+        0usize;
+        (needed as usize)
+            .div_ceil(std::mem::size_of::<usize>())
+            .max(1)
+    ];
+    let byte_cap = (buf.len() * std::mem::size_of::<usize>()) as u32;
     let ok_info = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr().cast(),
-            needed,
+            byte_cap,
             &mut needed,
         )
     };
@@ -355,6 +361,53 @@ fn restricted_file_acl_has_only_user_and_system_and_blocks_junction() {
 
 #[cfg(feature = "full")]
 #[test]
+fn create_restricted_file_overwrites_truncates_and_hardens_existing_file() {
+    use std::io::Write;
+    use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let existing = tmp.path().join("existing_secret.key");
+
+    // Pre-create a regular file with default (inherited) ACL and 1024 bytes of stale content.
+    std::fs::write(&existing, vec![0xAAu8; 1024]).unwrap();
+    assert_eq!(std::fs::metadata(&existing).unwrap().len(), 1024);
+
+    // Overwriting with `create_restricted_file` MUST verify non-reparse, harden DACL, and truncate to 0.
+    {
+        let mut f = create_restricted_file(&existing).expect("overwrite existing restricted file");
+        assert_eq!(
+            f.metadata().unwrap().len(),
+            0,
+            "existing file must be truncated to 0 bytes"
+        );
+        f.write_all(b"fresh-secret").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    assert_eq!(std::fs::read(&existing).unwrap(), b"fresh-secret");
+    let (control, entries) = inspect_dacl_sids_and_control(&existing);
+    assert_ne!(
+        control & SE_DACL_PROTECTED,
+        0,
+        "SE_DACL_PROTECTED must be applied to overwritten existing file"
+    );
+    assert_eq!(
+        entries.len(),
+        2,
+        "overwritten file DACL must contain ONLY CurrentUser and LocalSystem, got: {entries:?}"
+    );
+    let user_sid = current_user_sid_string();
+    let sids: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    assert!(sids.contains(&user_sid.as_str()));
+    assert!(sids.contains(&"S-1-5-18"));
+    for (_, mask) in &entries {
+        assert_eq!(*mask, FILE_ALL_ACCESS);
+    }
+}
+
+#[cfg(feature = "full")]
+#[test]
 fn power_awake_guard_safe_across_different_os_threads() {
     // Acquire on Thread A, drop on Thread B (Trap 3: no thread-affinity leak under Tokio)
     let guard = std::thread::spawn(|| {
@@ -411,7 +464,120 @@ fn job_child_helper_noop_unless_env_set() {
         println!("MHS_CHILD_READY");
         let _ = std::io::stdout().flush();
         let _ = grandchild.wait();
+    } else if mode == "spawn_mixed_env_override" {
+        let exe = std::env::current_exe().unwrap();
+        let job = ScopedJobObject::new().unwrap();
+        let mut child = job
+            .spawn_command_in_job(
+                &exe,
+                &[
+                    "--exact".to_string(),
+                    "job_child_helper_noop_unless_env_set".to_string(),
+                    "--nocapture".to_string(),
+                ],
+                &[
+                    (
+                        "MHS_WIN32_CHILD_MODE".to_string(),
+                        "inspect_mixed_env".to_string(),
+                    ),
+                    ("MHS_MIXED_VAR".to_string(), "overridden-val".to_string()),
+                    (
+                        "HTTP_PROXY".to_string(),
+                        "http://127.0.0.1:9999".to_string(),
+                    ),
+                    ("COMSPEC".to_string(), "overridden_comspec".to_string()),
+                ],
+                None,
+            )
+            .expect("spawn inspect_mixed_env child");
+        let mut out = String::new();
+        {
+            use std::io::Read;
+            child
+                .take_stdout()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+        }
+        let code = child.wait().unwrap();
+        assert_eq!(code, 0, "inspect_mixed_env failed: {out}");
+        assert!(out.contains("ENV_OVERRIDE_OK"), "missing marker: {out}");
+    } else if mode == "inspect_mixed_env" {
+        use std::io::Write;
+        let vars: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let mixed: Vec<&(String, String)> = vars
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("MHS_MIXED_VAR"))
+            .collect();
+        let proxy: Vec<&(String, String)> = vars
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("HTTP_PROXY"))
+            .collect();
+        let comspec: Vec<&(String, String)> = vars
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+            .collect();
+        assert_eq!(mixed.len(), 1, "duplicate MHS_MIXED_VAR entries: {mixed:?}");
+        assert_eq!(mixed[0].1, "overridden-val");
+        assert_eq!(proxy.len(), 1, "duplicate HTTP_PROXY entries: {proxy:?}");
+        assert_eq!(proxy[0].1, "http://127.0.0.1:9999");
+        assert_eq!(comspec.len(), 1, "duplicate COMSPEC entries: {comspec:?}");
+        assert_eq!(comspec[0].1, "overridden_comspec");
+        println!("ENV_OVERRIDE_OK");
+        let _ = std::io::stdout().flush();
     }
+}
+
+#[cfg(feature = "full")]
+#[test]
+fn scoped_job_object_env_override_replaces_mixed_case_without_duplicates() {
+    use std::io::Read;
+    let job = ScopedJobObject::new().expect("ScopedJobObject::new");
+    let exe = std::env::current_exe().unwrap();
+
+    // Step 1: seed mixed-case `Mhs_Mixed_Var` and `http_proxy` (plus inherited Windows `ComSpec`)
+    // in Child 1, which then spawns Child 2 via `ScopedJobObject` overriding uppercase keys.
+    let mut child = job
+        .spawn_command_in_job(
+            &exe,
+            &[
+                "--exact".to_string(),
+                "job_child_helper_noop_unless_env_set".to_string(),
+                "--nocapture".to_string(),
+            ],
+            &[
+                (
+                    "MHS_WIN32_CHILD_MODE".to_string(),
+                    "spawn_mixed_env_override".to_string(),
+                ),
+                ("Mhs_Mixed_Var".to_string(), "initial-val".to_string()),
+                (
+                    "http_proxy".to_string(),
+                    "http://127.0.0.1:1111".to_string(),
+                ),
+            ],
+            None,
+        )
+        .expect("spawn_command_in_job");
+
+    let mut stdout_str = String::new();
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut stdout_str)
+        .unwrap();
+    let code = child.wait().unwrap();
+    assert_eq!(
+        code, 0,
+        "mixed-case env override child failed: {stdout_str}"
+    );
 }
 
 #[cfg(feature = "full")]
@@ -680,14 +846,20 @@ fn installer_mutex_active_and_instance_mutex_exclusivity() {
     );
     let mut needed = 0u32;
     unsafe { GetTokenInformation(tok, TokenUser, ptr::null_mut(), 0, &mut needed) };
-    let mut tok_buf = vec![0u8; needed as usize];
+    let mut tok_buf = vec![
+        0usize;
+        (needed as usize)
+            .div_ceil(std::mem::size_of::<usize>())
+            .max(1)
+    ];
+    let tok_cap = (tok_buf.len() * std::mem::size_of::<usize>()) as u32;
     assert_ne!(
         unsafe {
             GetTokenInformation(
                 tok,
                 TokenUser,
                 tok_buf.as_mut_ptr().cast(),
-                needed,
+                tok_cap,
                 &mut needed,
             )
         },

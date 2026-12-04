@@ -135,21 +135,12 @@ fn mark_inheritable(handle: &OwnedHandle) -> Win32Result<()> {
     Ok(())
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct CaseInsensitiveKey(String);
 
-impl Ord for CaseInsensitiveKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0
-            .to_lowercase()
-            .cmp(&other.0.to_lowercase())
-            .then_with(|| self.0.cmp(&other.0))
-    }
-}
-
-impl PartialOrd for CaseInsensitiveKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+impl CaseInsensitiveKey {
+    fn from_str_lossy(raw: &str) -> Self {
+        Self(raw.to_uppercase())
     }
 }
 
@@ -160,8 +151,8 @@ fn build_unicode_env_block(env_overrides: &[(String, String)]) -> Win32Result<Op
 
     let mut merged: BTreeMap<CaseInsensitiveKey, (OsString, OsString)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
-        let key_str = k.to_string_lossy().into_owned();
-        merged.insert(CaseInsensitiveKey(key_str), (k, v));
+        let key_str = k.to_string_lossy();
+        merged.insert(CaseInsensitiveKey::from_str_lossy(&key_str), (k, v));
     }
 
     for (k, v) in env_overrides {
@@ -176,7 +167,7 @@ fn build_unicode_env_block(env_overrides: &[(String, String)]) -> Win32Result<Op
             )));
         }
         merged.insert(
-            CaseInsensitiveKey(k.clone()),
+            CaseInsensitiveKey::from_str_lossy(k),
             (OsString::from(k), OsString::from(v)),
         );
     }

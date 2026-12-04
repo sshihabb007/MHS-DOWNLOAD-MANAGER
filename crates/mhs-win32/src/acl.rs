@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+    ERROR_BUFFER_OVERFLOW, ERROR_FILE_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -21,7 +21,9 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, WRITE_DAC,
+    CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileAttributeTagInfo,
+    GetFileInformationByHandleEx, OPEN_EXISTING, SetEndOfFile, WRITE_DAC,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -59,7 +61,7 @@ impl Drop for CoTaskMemWide {
     }
 }
 
-fn current_process_user_sid() -> Win32Result<Vec<u8>> {
+fn current_process_user_sid() -> Win32Result<Vec<u32>> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle; `token` receives the token handle.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -86,14 +88,19 @@ fn current_process_user_sid() -> Win32Result<Vec<u8>> {
         ));
     }
 
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: `buf` has `needed` writable bytes for `TOKEN_USER`.
+    // `Vec<usize>` guarantees 8-byte alignment on x64 for `TOKEN_USER`.
+    let word_count = (needed as usize)
+        .div_ceil(std::mem::size_of::<usize>())
+        .max(1);
+    let mut buf = vec![0usize; word_count];
+    let byte_cap = u32::try_from(buf.len() * std::mem::size_of::<usize>()).unwrap_or(u32::MAX);
+    // SAFETY: `buf` is pointer-aligned (`usize`) and spans `byte_cap` writable bytes for `TOKEN_USER`.
     let ok = unsafe {
         GetTokenInformation(
             token_guard.as_raw(),
             TokenUser,
             buf.as_mut_ptr().cast(),
-            needed,
+            byte_cap,
             &mut needed,
         )
     };
@@ -103,12 +110,14 @@ fn current_process_user_sid() -> Win32Result<Vec<u8>> {
         ));
     }
 
-    if buf.len() < std::mem::size_of::<TOKEN_USER>() {
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>()
+        || buf.len() * std::mem::size_of::<usize>() < std::mem::size_of::<TOKEN_USER>()
+    {
         return Err(Win32Error::InvalidArgument(
             "TOKEN_USER buffer smaller than struct".to_string(),
         ));
     }
-    // SAFETY: `GetTokenInformation` writes a properly aligned `TOKEN_USER` at `buf.as_ptr()`.
+    // SAFETY: `buf` is `usize`-aligned and populated by `GetTokenInformation`.
     let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
     let sid = token_user.User.Sid;
     // SAFETY: Checks validity and byte length of returned SID.
@@ -117,15 +126,24 @@ fn current_process_user_sid() -> Win32Result<Vec<u8>> {
     }
     // SAFETY: `sid` was validated by `IsValidSid`.
     let sid_len = unsafe { GetLengthSid(sid) } as usize;
-    // SAFETY: `sid` points to `sid_len` readable bytes inside `buf`.
-    let sid_bytes = unsafe { std::slice::from_raw_parts(sid as *const u8, sid_len) };
-    Ok(sid_bytes.to_vec())
+    let mut sid_words = vec![0u32; sid_len.div_ceil(std::mem::size_of::<u32>()).max(1)];
+    // SAFETY: `sid` points to `sid_len` readable bytes inside `buf`, and `sid_words` is `u32`-aligned
+    // with `sid_words.len() * 4 >= sid_len` writable bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sid.cast::<u8>(),
+            sid_words.as_mut_ptr().cast::<u8>(),
+            sid_len,
+        );
+    }
+    Ok(sid_words)
 }
 
-fn local_system_sid() -> Win32Result<Vec<u8>> {
+fn local_system_sid() -> Win32Result<Vec<u32>> {
     let mut size = SECURITY_MAX_SID_SIZE;
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: `buf` has `size` writable bytes for `CreateWellKnownSid`.
+    // `Vec<u32>` guarantees 4-byte `SID` alignment for `PSID`.
+    let mut buf = vec![0u32; (size as usize).div_ceil(std::mem::size_of::<u32>())];
+    // SAFETY: `buf` is 4-byte aligned with `size` writable bytes for `CreateWellKnownSid`.
     let ok = unsafe {
         CreateWellKnownSid(
             WinLocalSystemSid,
@@ -139,7 +157,7 @@ fn local_system_sid() -> Win32Result<Vec<u8>> {
             "CreateWellKnownSid(LocalSystem)",
         ));
     }
-    buf.truncate(size as usize);
+    buf.truncate((size as usize).div_ceil(std::mem::size_of::<u32>()));
     Ok(buf)
 }
 
@@ -226,42 +244,93 @@ pub fn create_restricted_file(path: &Path) -> Win32Result<File> {
         bInheritHandle: 0,
     };
 
-    // SAFETY: `path_wide` and `sa` (with `sd` and `dacl_guard`) remain valid during `CreateFileW`.
-    let raw_handle = unsafe {
+    // SAFETY: Try `CREATE_NEW` first so `SECURITY_ATTRIBUTES` takes effect atomically at creation.
+    let raw_new = unsafe {
         CreateFileW(
             path_wide.as_ptr(),
             GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
             FILE_SHARE_READ,
             &sa,
-            CREATE_ALWAYS,
+            CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             ptr::null_mut(),
         )
     };
-    // Capture `GetLastError()` immediately (`ERROR_ALREADY_EXISTS` means an existing file was truncated
-    // and Win32 ignored `lpSecurityDescriptor`, so we harden the handle directly below).
-    let create_err = unsafe { GetLastError() };
-    let owned = OwnedHandle::new("CreateFileW(restricted)", raw_handle)?;
-
-    if create_err == ERROR_ALREADY_EXISTS {
-        // SAFETY: Sets protected DACL directly on the already-opened file handle (zero path TOCTOU).
-        let sec_status = unsafe {
-            SetSecurityInfo(
-                owned.as_raw(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl_guard.0,
-                ptr::null_mut(),
-            )
-        };
-        if sec_status != ERROR_SUCCESS {
-            return Err(Win32Error::from_win32_code("SetSecurityInfo", sec_status));
-        }
+    if let Some(owned) = OwnedHandle::from_non_null(raw_new) {
+        // SAFETY: `owned.into_raw()` transfers unique ownership of a newly created file handle into `File`.
+        return Ok(unsafe { File::from_raw_handle(owned.into_raw() as RawHandle) });
     }
 
-    // SAFETY: `owned.into_raw()` transfers unique ownership of a valid file handle into `File`.
+    let create_err = unsafe { GetLastError() };
+    if create_err != ERROR_FILE_EXISTS {
+        return Err(Win32Error::from_win32_code(
+            "CreateFileW(restricted, CREATE_NEW)",
+            create_err,
+        ));
+    }
+
+    // File already existed (or raced): open WITH `FILE_FLAG_OPEN_REPARSE_POINT` so we never follow
+    // a leaf symlink, verify the handle itself is not a reparse point, harden DACL, then truncate.
+    // SAFETY: `path_wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` avoids target traversal.
+    let raw_existing = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+            FILE_SHARE_READ,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    let owned = OwnedHandle::new("CreateFileW(restricted, OPEN_EXISTING)", raw_existing)?;
+
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: `tag_info` matches `FileAttributeTagInfo` for `GetFileInformationByHandleEx`.
+    let info_ok = unsafe {
+        GetFileInformationByHandleEx(
+            owned.as_raw(),
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if info_ok == 0 {
+        return Err(Win32Error::from_last_error(
+            "GetFileInformationByHandleEx(FileAttributeTagInfo)",
+        ));
+    }
+    if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(Win32Error::ReparsePointDetected(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+
+    // SAFETY: Sets protected DACL directly on the verified non-reparse file handle.
+    let sec_status = unsafe {
+        SetSecurityInfo(
+            owned.as_raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl_guard.0,
+            ptr::null_mut(),
+        )
+    };
+    if sec_status != ERROR_SUCCESS {
+        return Err(Win32Error::from_win32_code("SetSecurityInfo", sec_status));
+    }
+
+    // SAFETY: File pointer is at offset 0 on freshly opened handle; truncates existing content safely.
+    if unsafe { SetEndOfFile(owned.as_raw()) } == 0 {
+        return Err(Win32Error::from_last_error("SetEndOfFile"));
+    }
+
+    // SAFETY: `owned.into_raw()` transfers unique ownership of a verified regular file handle into `File`.
     Ok(unsafe { File::from_raw_handle(owned.into_raw() as RawHandle) })
 }
 

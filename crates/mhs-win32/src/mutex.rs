@@ -140,16 +140,17 @@ impl Drop for LocalFreeAcl {
     }
 }
 
-fn well_known_sid(kind: i32) -> Win32Result<Vec<u8>> {
+fn well_known_sid(kind: i32) -> Win32Result<Vec<u32>> {
     let mut size = SECURITY_MAX_SID_SIZE;
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: `buf` has `size` writable bytes for `CreateWellKnownSid`.
+    // `Vec<u32>` guarantees 4-byte `SID` alignment for `PSID`.
+    let mut buf = vec![0u32; (size as usize).div_ceil(std::mem::size_of::<u32>())];
+    // SAFETY: `buf` is 4-byte aligned with `size` writable bytes for `CreateWellKnownSid`.
     let ok =
         unsafe { CreateWellKnownSid(kind, ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
     if ok == 0 {
         return Err(Win32Error::from_last_error("CreateWellKnownSid"));
     }
-    buf.truncate(size as usize);
+    buf.truncate((size as usize).div_ceil(std::mem::size_of::<u32>()));
     Ok(buf)
 }
 
