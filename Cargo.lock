@@ -1336,9 +1336,11 @@ dependencies = [
 name = "mhs-engine"
 version = "2.0.0"
 dependencies = [
+ "axum",
  "bytes",
  "chrono",
  "futures-util",
+ "http",
  "mhs-core",
  "mhs-muxer",
  "mhs-net",
