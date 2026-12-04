@@ -1197,3 +1197,741 @@ async fn slow_connection_shedding_cancels_slow_worker_and_completes() {
         "expected slow connection to be shed and respawned"
     );
 }
+
+#[tokio::test]
+async fn overlap_transient_stream_error_retries_without_wiping_part_file() {
+    let total_len = 262_144usize;
+    let partial_len = 131_072usize;
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..total_len)
+            .map(|i| ((i.wrapping_mul(43) ^ 0xA7) & 0xFF) as u8)
+            .collect(),
+    );
+    let expected_sha = sha256_hex(&payload);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let part_dest = tmp.path().join("transient_overlap.bin.mhs.part");
+    std::fs::write(&part_dest, &payload[..partial_len]).unwrap();
+
+    #[derive(Clone)]
+    struct OverlapErrState {
+        data: Arc<Vec<u8>>,
+        resume_hits: Arc<AtomicUsize>,
+        observed_ranges: Arc<Mutex<Vec<String>>>,
+    }
+
+    let state = OverlapErrState {
+        data: payload.clone(),
+        resume_hits: Arc::new(AtomicUsize::new(0)),
+        observed_ranges: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let router = Router::new()
+        .route(
+            "/transient-overlap.bin",
+            any(
+                |State(st): State<OverlapErrState>, req: Request<Body>| async move {
+                    let total = st.data.len();
+                    let range_hdr = req
+                        .headers()
+                        .get(http::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if let Some(ref r) = range_hdr {
+                        st.observed_ranges.lock().unwrap().push(r.clone());
+                    }
+                    if range_hdr.as_deref() == Some("bytes=0-0") {
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::CONTENT_RANGE, format!("bytes 0-0/{total}"))
+                            .header(http::header::CONTENT_LENGTH, 1)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::ETAG, "\"transient-v1\"")
+                            .body(Body::from(vec![st.data[0]]))
+                            .unwrap();
+                    }
+
+                    let Some((start, end)) = parse_range_header(req.headers(), total) else {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, total)
+                            .body(Body::from(st.data.as_ref().clone()))
+                            .unwrap();
+                    };
+
+                    let attempt = st.resume_hits.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 {
+                        // Send only 16 bytes of the 64-byte overlap prefix, then raise a transport error.
+                        let first_16 = Bytes::copy_from_slice(&st.data[start..start + 16]);
+                        let s = stream::unfold(Some(first_16), |mut first| async move {
+                            if let Some(chunk) = first.take() {
+                                Some((Ok::<Bytes, std::io::Error>(chunk), None))
+                            } else {
+                                Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::ConnectionReset,
+                                        "simulated mid-overlap drop",
+                                    )),
+                                    None,
+                                ))
+                            }
+                        });
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                http::header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(http::header::CONTENT_LENGTH, end - start + 1)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::ETAG, "\"transient-v1\"")
+                            .body(Body::from_stream(s))
+                            .unwrap();
+                    }
+
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            http::header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        )
+                        .header(http::header::CONTENT_LENGTH, end - start + 1)
+                        .header(http::header::ACCEPT_RANGES, "bytes")
+                        .header(http::header::ETAG, "\"transient-v1\"")
+                        .body(Body::from(st.data[start..=end].to_vec()))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let addr = start_axum_server(router).await;
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(loopback_policy(AppConfig::default()), pool, relay);
+
+    let mut item = DownloadItem {
+        url: format!("http://{addr}/transient-overlap.bin"),
+        file_name: "transient_overlap.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        part_file_path: part_dest.to_string_lossy().into_owned(),
+        total_bytes: total_len as i64,
+        downloaded_bytes: partial_len as i64,
+        etag: "\"transient-v1\"".into(),
+        max_connections: 1,
+        resume_supported: true,
+        segments: vec![SegmentChunk {
+            segment_index: 0,
+            start_byte: 0,
+            end_byte: (total_len - 1) as i64,
+            downloaded_bytes: partial_len as i64,
+            segment_state: "Paused".into(),
+            part_file_path: String::new(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let outcome = engine
+        .download_item(&mut item, CancellationToken::new(), None)
+        .await
+        .expect("transient error during overlap check should retry cleanly without wiping part");
+
+    assert!(!outcome.restarted_from_overlap_mismatch);
+    assert_eq!(outcome.sha256_hex, expected_sha);
+    assert_eq!(std::fs::read(&outcome.target_path).unwrap(), *payload);
+    assert_eq!(state.resume_hits.load(Ordering::Relaxed), 2);
+    let ranges = state.observed_ranges.lock().unwrap().clone();
+    assert!(
+        ranges
+            .iter()
+            .filter(|r| r.as_str() == "bytes=131008-262143")
+            .count()
+            == 2,
+        "expected fresh retry of 64-byte overlap Range bytes=131008-262143, got {ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_206_content_range_offset_and_total_mismatches_fail_closed() {
+    let total_len = 262_144usize;
+    let payload: Arc<Vec<u8>> = Arc::new(vec![0x3Cu8; total_len]);
+    let data = payload.clone();
+
+    let router = Router::new()
+        .route(
+            "/bad-offset.bin",
+            any({
+                let data = data.clone();
+                move |req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let total = data.len();
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if range_hdr == "bytes=0-0" {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_RANGE, format!("bytes 0-0/{total}"))
+                                .header(http::header::CONTENT_LENGTH, 1)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(vec![data[0]]))
+                                .unwrap();
+                        }
+                        // Return wrong start offset (512 instead of 0 / segment start)
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                http::header::CONTENT_RANGE,
+                                format!("bytes 512-1023/{total}"),
+                            )
+                            .header(http::header::CONTENT_LENGTH, 512)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .body(Body::from(data[512..1024].to_vec()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/missing-cr.bin",
+            any({
+                let data = data.clone();
+                move |req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let total = data.len();
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if range_hdr == "bytes=0-0" {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_RANGE, format!("bytes 0-0/{total}"))
+                                .header(http::header::CONTENT_LENGTH, 1)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(vec![data[0]]))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::CONTENT_LENGTH, total)
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/bad-total.bin",
+            any(move |req: Request<Body>| {
+                let data = data.clone();
+                async move {
+                    let total = data.len();
+                    let range_hdr = req
+                        .headers()
+                        .get(http::header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if range_hdr == "bytes=0-0" {
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::CONTENT_RANGE, format!("bytes 0-0/{total}"))
+                            .header(http::header::CONTENT_LENGTH, 1)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .body(Body::from(vec![data[0]]))
+                            .unwrap();
+                    }
+                    let (start, end) = parse_range_header(req.headers(), total).unwrap();
+                    let wrong_total = total * 2;
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            http::header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{wrong_total}"),
+                        )
+                        .header(http::header::CONTENT_LENGTH, end - start + 1)
+                        .header(http::header::ACCEPT_RANGES, "bytes")
+                        .body(Body::from(data[start..=end].to_vec()))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let addr = start_axum_server(router).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(loopback_policy(AppConfig::default()), pool, relay);
+
+    for (path, fname) in [
+        ("/bad-offset.bin", "bad_offset.bin"),
+        ("/missing-cr.bin", "missing_cr.bin"),
+        ("/bad-total.bin", "bad_total.bin"),
+    ] {
+        let mut item = DownloadItem {
+            url: format!("http://{addr}{path}"),
+            file_name: fname.into(),
+            save_directory: tmp.path().to_string_lossy().into_owned(),
+            max_connections: 2,
+            ..Default::default()
+        };
+        let err = engine
+            .download_item(&mut item, CancellationToken::new(), None)
+            .await
+            .expect_err("invalid HTTP 206 Content-Range must fail closed");
+        assert!(
+            matches!(err, mhs_core::error::MhsError::Io(_)),
+            "expected InvalidData Io error for {path}, got {err:?}"
+        );
+        assert!(
+            !tmp.path().join(fname).exists(),
+            "corrupted target file must not be published for {path}"
+        );
+    }
+}
+
+#[test]
+fn persisted_segments_validation_falls_back_cleanly_on_corrupt_layouts() {
+    let mk = |idx: i32, start: i64, end: i64, dl: i64| SegmentChunk {
+        segment_index: idx,
+        start_byte: start,
+        end_byte: end,
+        downloaded_bytes: dl,
+        segment_state: "Paused".into(),
+        part_file_path: String::new(),
+        ..Default::default()
+    };
+
+    // 1. total_bytes == Some(0) with non-empty segments falls back to completed zero-byte table.
+    let z = SegmentTable::from_persisted_segments(&[mk(0, 0, 99, 10)], 100, Some(0), 4, 64, true);
+    assert_eq!(z.total_downloaded(), 0);
+    assert!(z.all_completed());
+
+    // 2. Overlapping segments [0..99, 50..199] fall back cleanly.
+    let overlap = SegmentTable::from_persisted_segments(
+        &[mk(0, 0, 99, 50), mk(1, 50, 199, 50)],
+        200,
+        Some(200),
+        4,
+        64,
+        true,
+    );
+    assert_eq!(overlap.total_downloaded(), 0);
+    assert_eq!(overlap.allocated_len(), 1);
+    let slot0 = overlap.slot(0).unwrap();
+    assert_eq!(slot0.start.load(Ordering::Relaxed), 0);
+    assert_eq!(slot0.end.load(Ordering::Acquire), 199);
+
+    // 3. Gapped segments [0..99, 101..199] fall back cleanly.
+    let gap = SegmentTable::from_persisted_segments(
+        &[mk(0, 0, 99, 100), mk(1, 101, 199, 10)],
+        200,
+        Some(200),
+        4,
+        64,
+        true,
+    );
+    assert_eq!(gap.total_downloaded(), 0);
+    assert_eq!(gap.allocated_len(), 1);
+
+    // 4. Short last segment / non-zero initial start fall back cleanly.
+    let short = SegmentTable::from_persisted_segments(
+        &[mk(0, 0, 99, 10), mk(1, 100, 149, 10)],
+        200,
+        Some(200),
+        4,
+        64,
+        true,
+    );
+    assert_eq!(short.total_downloaded(), 0);
+    let non_zero =
+        SegmentTable::from_persisted_segments(&[mk(0, 10, 199, 10)], 200, Some(200), 4, 64, true);
+    assert_eq!(non_zero.total_downloaded(), 0);
+
+    // 5. Mixed open-ended segment or open-ended when total_bytes is known falls back cleanly.
+    let mixed_open = SegmentTable::from_persisted_segments(
+        &[mk(0, 0, 99, 10), mk(1, 100, -1, 0)],
+        200,
+        Some(200),
+        4,
+        64,
+        true,
+    );
+    assert_eq!(mixed_open.total_downloaded(), 0);
+    let known_open =
+        SegmentTable::from_persisted_segments(&[mk(0, 0, -1, 10)], 200, Some(200), 4, 64, true);
+    assert_eq!(known_open.total_downloaded(), 0);
+
+    // 6. Valid unsorted contiguous layout is accepted and normalized in ascending order.
+    let valid_unsorted = SegmentTable::from_persisted_segments(
+        &[mk(1, 65_536, 131_071, 4096), mk(0, 0, 65_535, 8192)],
+        131_072,
+        Some(131_072),
+        4,
+        64,
+        true,
+    );
+    assert_eq!(valid_unsorted.allocated_len(), 2);
+    assert_eq!(valid_unsorted.total_downloaded(), 12_288);
+    assert_eq!(
+        valid_unsorted
+            .slot(0)
+            .unwrap()
+            .start
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        valid_unsorted
+            .slot(1)
+            .unwrap()
+            .start
+            .load(Ordering::Relaxed),
+        65_536
+    );
+}
+
+#[tokio::test]
+async fn http_200_fallback_with_changed_length_and_204_rejection() {
+    let larger_payload: Arc<Vec<u8>> =
+        Arc::new((0..4096).map(|i| ((i * 11) & 0xFF) as u8).collect());
+    let smaller_payload: Arc<Vec<u8>> =
+        Arc::new((0..300).map(|i| ((i * 13) & 0xFF) as u8).collect());
+    let chunked_payload: Arc<Vec<u8>> =
+        Arc::new((0..777).map(|i| ((i * 17) & 0xFF) as u8).collect());
+
+    let router = Router::new()
+        .route(
+            "/grow-200.bin",
+            any({
+                let data = larger_payload.clone();
+                move |req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if range_hdr == "bytes=0-0" {
+                            // Probe falsely reports 1024 bytes with Accept-Ranges.
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_RANGE, "bytes 0-0/1024")
+                                .header(http::header::CONTENT_LENGTH, 1)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(vec![data[0]]))
+                                .unwrap();
+                        }
+                        // Actual GET ignores Range and returns 200 OK with 4096 bytes.
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, data.len())
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/shrink-200.bin",
+            any({
+                let data = smaller_payload.clone();
+                move |req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if range_hdr == "bytes=0-0" {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_RANGE, "bytes 0-0/1024")
+                                .header(http::header::CONTENT_LENGTH, 1)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(vec![data[0]]))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, data.len())
+                            .body(Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/chunked-200.bin",
+            any({
+                let data = chunked_payload.clone();
+                move |req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let range_hdr = req
+                            .headers()
+                            .get(http::header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if range_hdr == "bytes=0-0" {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_RANGE, "bytes 0-0/1024")
+                                .header(http::header::CONTENT_LENGTH, 1)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(vec![data[0]]))
+                                .unwrap();
+                        }
+                        let s = stream::once(async move {
+                            Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&data))
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from_stream(s))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/no-content-probe.bin",
+            any(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/no-content-get.bin",
+            any(|req: Request<Body>| async move {
+                let range_hdr = req
+                    .headers()
+                    .get(http::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if range_hdr == "bytes=0-0" {
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(http::header::CONTENT_RANGE, "bytes 0-0/512")
+                        .header(http::header::CONTENT_LENGTH, 1)
+                        .header(http::header::ACCEPT_RANGES, "bytes")
+                        .body(Body::from(vec![0u8]))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+
+    let addr = start_axum_server(router).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine = DynamicSegmentEngine::new(loopback_policy(AppConfig::default()), pool, relay);
+
+    // 1. Single-segment (`max_connections: 1`) HTTP 200 fallback where new body is larger (4096 != 1024).
+    let mut grow_item = DownloadItem {
+        url: format!("http://{addr}/grow-200.bin"),
+        file_name: "grow_200.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 1,
+        ..Default::default()
+    };
+    let grow_out = engine
+        .download_item(&mut grow_item, CancellationToken::new(), None)
+        .await
+        .expect("grown HTTP 200 fallback completes cleanly");
+    assert!(grow_out.fell_back_to_single_stream);
+    assert!(!grow_item.resume_supported);
+    assert_eq!(grow_out.total_bytes, larger_payload.len() as u64);
+    assert_eq!(grow_out.sha256_hex, sha256_hex(&larger_payload));
+    assert_eq!(
+        std::fs::read(&grow_out.target_path).unwrap(),
+        *larger_payload
+    );
+
+    // 2. HTTP 200 fallback where new body is smaller (300 != 1024).
+    let mut shrink_item = DownloadItem {
+        url: format!("http://{addr}/shrink-200.bin"),
+        file_name: "shrink_200.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 2,
+        ..Default::default()
+    };
+    let shrink_out = engine
+        .download_item(&mut shrink_item, CancellationToken::new(), None)
+        .await
+        .expect("shrunk HTTP 200 fallback completes cleanly");
+    assert!(shrink_out.fell_back_to_single_stream);
+    assert!(!shrink_item.resume_supported);
+    assert_eq!(shrink_out.total_bytes, smaller_payload.len() as u64);
+    assert_eq!(
+        std::fs::read(&shrink_out.target_path).unwrap(),
+        *smaller_payload
+    );
+
+    // 3. HTTP 200 fallback where Content-Length is absent (chunked).
+    let mut chunk_item = DownloadItem {
+        url: format!("http://{addr}/chunked-200.bin"),
+        file_name: "chunked_200.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        max_connections: 1,
+        ..Default::default()
+    };
+    let chunk_out = engine
+        .download_item(&mut chunk_item, CancellationToken::new(), None)
+        .await
+        .expect("chunked HTTP 200 fallback completes cleanly");
+    assert!(chunk_out.fell_back_to_single_stream);
+    assert_eq!(chunk_out.total_bytes, chunked_payload.len() as u64);
+    assert_eq!(
+        std::fs::read(&chunk_out.target_path).unwrap(),
+        *chunked_payload
+    );
+
+    // 4. Reject HTTP 204 No Content on both probe and GET.
+    for (ep, fname) in [
+        ("/no-content-probe.bin", "nc_probe.bin"),
+        ("/no-content-get.bin", "nc_get.bin"),
+    ] {
+        let mut nc_item = DownloadItem {
+            url: format!("http://{addr}{ep}"),
+            file_name: fname.into(),
+            save_directory: tmp.path().to_string_lossy().into_owned(),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let err = engine
+            .download_item(&mut nc_item, CancellationToken::new(), None)
+            .await
+            .expect_err("HTTP 204 No Content must be rejected");
+        assert!(
+            matches!(
+                err,
+                mhs_core::error::MhsError::HttpStatus { status: 204, .. }
+            ),
+            "expected HttpStatus 204 for {ep}, got {err:?}"
+        );
+        assert!(!tmp.path().join(fname).exists());
+    }
+}
+
+#[tokio::test]
+async fn stale_larger_part_truncated_on_unknown_len_and_relay_clears_stale_metadata() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..500).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect());
+    let expected_sha = sha256_hex(&payload);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stale_part = tmp.path().join("fresh_unknown.bin.mhs.part");
+    std::fs::write(&stale_part, vec![0xDEu8; 4096]).unwrap();
+
+    let router = Router::new()
+        .route(
+            "/unknown-len.bin",
+            any({
+                let data = payload.clone();
+                move |_req: Request<Body>| {
+                    let data = data.clone();
+                    async move {
+                        let s = stream::once(async move {
+                            Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&data))
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from_stream(s))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route("/relay-403.bin", any(|| async { StatusCode::FORBIDDEN }));
+
+    let addr = start_axum_server(router).await;
+    let pool = Arc::new(OverlappedDiskPool::default_pool().unwrap());
+    let relay = Arc::new(BrowserRelayHub::new(pool.clone()));
+    let engine =
+        DynamicSegmentEngine::new(loopback_policy(AppConfig::default()), pool, relay.clone());
+
+    let mut fresh_item = DownloadItem {
+        url: format!("http://{addr}/unknown-len.bin"),
+        file_name: "fresh_unknown.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let out = engine
+        .download_item(&mut fresh_item, CancellationToken::new(), None)
+        .await
+        .expect("fresh unknown-length download truncates pre-existing larger .mhs.part");
+    assert_eq!(out.total_bytes, payload.len() as u64);
+    assert_eq!(out.sha256_hex, expected_sha);
+    assert_eq!(std::fs::read(&out.target_path).unwrap(), *payload);
+    assert!(!stale_part.exists());
+
+    // Pre-populate stale larger item.total_bytes AND stale item.segments before 403 -> BrowserRelayHub fallback.
+    let relay_payload = vec![0x42u8; 2048];
+    let relay_copy = relay_payload.clone();
+    let hub = relay.clone();
+    let feeder = tokio::spawn(async move {
+        let jobs = hub
+            .wait_for_jobs(Duration::from_secs(5), &CancellationToken::new())
+            .await;
+        assert_eq!(jobs.len(), 1);
+        let jid = &jobs[0].job_id;
+        assert_eq!(
+            hub.push_chunk(jid, 0, relay_copy.len() as i64, Bytes::from(relay_copy))
+                .await,
+            RelayChunkStatus::Ok
+        );
+        assert!(hub.complete_job(jid, true, None));
+    });
+
+    let mut relay_item = DownloadItem {
+        url: format!("http://{addr}/relay-403.bin"),
+        file_name: "relay_stale.bin".into(),
+        save_directory: tmp.path().to_string_lossy().into_owned(),
+        source_tab_id: 7,
+        total_bytes: 128_000,
+        segments: vec![
+            SegmentChunk {
+                segment_index: 0,
+                start_byte: 0,
+                end_byte: 63_999,
+                downloaded_bytes: 0,
+                segment_state: "Paused".into(),
+                part_file_path: String::new(),
+                ..Default::default()
+            },
+            SegmentChunk {
+                segment_index: 1,
+                start_byte: 64_000,
+                end_byte: 127_999,
+                downloaded_bytes: 0,
+                segment_state: "Paused".into(),
+                part_file_path: String::new(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let relay_out = engine
+        .download_item(&mut relay_item, CancellationToken::new(), None)
+        .await
+        .expect("relay fallback finalizes at exact relayed_bytes");
+    feeder.await.unwrap();
+
+    assert!(relay_out.used_browser_relay);
+    assert_eq!(relay_out.total_bytes, relay_payload.len() as u64);
+    assert_eq!(relay_item.total_bytes, relay_payload.len() as i64);
+    assert!(relay_item.segments.is_empty());
+    assert_eq!(relay_out.sha256_hex, sha256_hex(&relay_payload));
+    assert_eq!(
+        std::fs::read(&relay_out.target_path).unwrap(),
+        relay_payload
+    );
+}

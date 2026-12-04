@@ -276,6 +276,47 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn parse_content_range_header(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    if !trimmed.as_bytes()[5].is_ascii_whitespace() {
+        return None;
+    }
+    let rest = trimmed[5..].trim_start();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let range_part = range_part.trim();
+    let total_part = total_part.trim();
+    if range_part == "*" {
+        return None;
+    }
+    let (s_str, e_str) = range_part.split_once('-')?;
+    let start: u64 = s_str.trim().parse().ok()?;
+    let end: u64 = e_str.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part == "*" {
+        None
+    } else {
+        let t: u64 = total_part.parse().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
+}
+
+fn remove_part_file_strict(part_path: &Path) -> MhsResult<()> {
+    match std::fs::remove_file(part_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(MhsError::Io(e)),
+    }
+}
+
 fn is_weak_etag(etag: &str) -> bool {
     etag.trim_start()
         .get(..2)
@@ -557,6 +598,12 @@ impl DynamicSegmentEngine {
 
         let mut direct_relay_fallback_status: Option<u16> = None;
         if probe.success {
+            if probe.status_code != 200 && probe.status_code != 206 {
+                return Err(MhsError::HttpStatus {
+                    status: probe.status_code,
+                    message: format!("HTTP {}", probe.status_code),
+                });
+            }
             if probe.is_html_page
                 && is_unexpected_html_error_payload(
                     &item.file_name,
@@ -599,12 +646,12 @@ impl DynamicSegmentEngine {
                 if strong_etag_mismatch || last_mod_mismatch || length_mismatch {
                     item.segments.clear();
                     item.downloaded_bytes = 0;
-                    if probe.content_length >= 0 {
-                        item.total_bytes = probe.content_length;
-                    }
-                    if part_path.exists() {
-                        let _ = std::fs::remove_file(&part_path);
-                    }
+                    item.total_bytes = if probe.content_length >= 0 {
+                        probe.content_length
+                    } else {
+                        -1
+                    };
+                    remove_part_file_strict(&part_path)?;
                 }
             }
 
@@ -685,34 +732,46 @@ impl DynamicSegmentEngine {
         let mut open_part_file: Option<Arc<SparsePartFile>> = None;
 
         if direct_relay_fallback_status.is_some() {
-            let relayed_bytes = self
-                .execute_relay_into_part(
-                    item,
-                    &effective_url,
-                    &part_path,
-                    &cfg,
-                    &cancel,
-                    progress_cb.clone(),
-                )
-                .await?;
+            self.execute_relay_into_part(
+                item,
+                &effective_url,
+                &part_path,
+                &cfg,
+                &cancel,
+                progress_cb.clone(),
+            )
+            .await?;
             used_browser_relay = true;
-            if item.total_bytes <= 0 {
-                item.total_bytes = relayed_bytes as i64;
-            }
         } else {
             effective_url = effective_url.trim().to_string();
             loop {
-                let total_opt = if item.total_bytes > 0 {
+                let total_opt = if item.total_bytes >= 0 {
                     Some(item.total_bytes as u64)
                 } else {
                     None
                 };
 
-                let part_file = self
-                    .disk_pool
-                    .open_or_create(part_path.clone(), total_opt, cfg.enable_sparse_files)
-                    .await?;
-                let disk_len = part_file.len().map_err(map_win32)?;
+                let resuming_existing = item.resume_supported
+                    && !item.segments.is_empty()
+                    && (item.downloaded_bytes > 0
+                        || item.segments.iter().any(|s| s.downloaded_bytes > 0));
+                let part_file = if resuming_existing {
+                    self.disk_pool
+                        .open_or_create(part_path.clone(), total_opt, cfg.enable_sparse_files)
+                        .await?
+                } else {
+                    let f = self
+                        .disk_pool
+                        .open_or_create(part_path.clone(), Some(0), cfg.enable_sparse_files)
+                        .await?;
+                    if let Some(total) = total_opt
+                        && total > 0
+                    {
+                        self.disk_pool.set_len(f.clone(), total).await?;
+                    }
+                    f
+                };
+                let mut disk_len = part_file.len().map_err(map_win32)?;
 
                 let host = Url::parse(&effective_url)
                     .ok()
@@ -742,6 +801,18 @@ impl DynamicSegmentEngine {
                         item.resume_supported,
                     )
                 });
+                if table.total_downloaded() == 0 && disk_len != total_opt.unwrap_or(0) {
+                    if disk_len > 0 {
+                        self.disk_pool.set_len(part_file.clone(), 0).await?;
+                    }
+                    if let Some(total) = total_opt
+                        && total > 0
+                    {
+                        self.disk_pool.set_len(part_file.clone(), total).await?;
+                    }
+                    disk_len = part_file.len().map_err(map_win32)?;
+                }
+                let _ = disk_len;
 
                 item.set_status(DownloadStatus::Downloading, "Receiving data...");
                 item.segments = table.to_persisted_segments(&item.part_file_path);
@@ -791,6 +862,11 @@ impl DynamicSegmentEngine {
                         item.resume_supported = false;
                         item.segments.clear();
                         item.downloaded_bytes = 0;
+                        item.total_bytes = resp_opt
+                            .as_ref()
+                            .and_then(|r| r.content_length())
+                            .and_then(|cl| i64::try_from(cl).ok())
+                            .unwrap_or(-1);
                         // Wipe any partial data before single-stream restart from byte 0
                         self.disk_pool.set_len(part_file.clone(), 0).await?;
                         drop(part_file);
@@ -807,10 +883,9 @@ impl DynamicSegmentEngine {
                         restarted_from_overlap_mismatch = true;
                         item.segments.clear();
                         item.downloaded_bytes = 0;
+                        self.disk_pool.set_len(part_file.clone(), 0).await?;
                         drop(part_file);
-                        if part_path.exists() {
-                            let _ = std::fs::remove_file(&part_path);
-                        }
+                        remove_part_file_strict(&part_path)?;
                         continue;
                     }
                     Err(e) => {
@@ -826,20 +901,16 @@ impl DynamicSegmentEngine {
                             && item.source_tab_id >= 0
                             && !is_direct_mobile_googlevideo_url(&effective_url)
                         {
-                            let relayed_bytes = self
-                                .execute_relay_into_part(
-                                    item,
-                                    &effective_url,
-                                    &part_path,
-                                    &cfg,
-                                    &cancel,
-                                    progress_cb.clone(),
-                                )
-                                .await?;
+                            self.execute_relay_into_part(
+                                item,
+                                &effective_url,
+                                &part_path,
+                                &cfg,
+                                &cancel,
+                                progress_cb.clone(),
+                            )
+                            .await?;
                             used_browser_relay = true;
-                            if item.total_bytes <= 0 {
-                                item.total_bytes = relayed_bytes as i64;
-                            }
                             break;
                         }
                         item.segments = table.to_persisted_segments(&item.part_file_path);
@@ -857,7 +928,7 @@ impl DynamicSegmentEngine {
             ));
         }
 
-        let final_len_hint = if item.total_bytes > 0 {
+        let final_len_hint = if item.total_bytes >= 0 {
             Some(item.total_bytes as u64)
         } else {
             None
@@ -886,7 +957,11 @@ impl DynamicSegmentEngine {
             .await?;
         drop(part_file);
 
-        debug_assert_eq!(hashed_len, final_len);
+        if hashed_len != final_len {
+            return Err(MhsError::Io(io::Error::other(format!(
+                "finalized .mhs.part length mismatch: expected {final_len} bytes, hashed {hashed_len} bytes"
+            ))));
+        }
         finalize_move(&part_path, &target_path)?;
 
         let final_segments = item.segments.clone();
@@ -905,7 +980,7 @@ impl DynamicSegmentEngine {
 
     async fn execute_relay_into_part(
         &self,
-        item: &DownloadItem,
+        item: &mut DownloadItem,
         effective_url: &str,
         part_path: &Path,
         cfg: &AppConfig,
@@ -931,7 +1006,8 @@ impl DynamicSegmentEngine {
             arc
         });
 
-        self.relay_hub
+        let relayed_bytes = self
+            .relay_hub
             .execute_relay_download(
                 RelayJobRequest {
                     url: effective_url.to_string(),
@@ -946,7 +1022,10 @@ impl DynamicSegmentEngine {
                 cancel.clone(),
                 cb,
             )
-            .await
+            .await?;
+        item.total_bytes = i64::try_from(relayed_bytes).unwrap_or(i64::MAX);
+        item.segments.clear();
+        Ok(relayed_bytes)
     }
 
     async fn run_coordinator<'a>(
@@ -1006,6 +1085,7 @@ impl DynamicSegmentEngine {
             file_name: params.item.file_name.clone(),
             verify_resume_overlap: params.cfg.verify_resume_overlap,
             resume_supported: params.item.resume_supported,
+            expected_total: params.total_opt,
             item_limiter: params.item_limiter,
             global_limiter: self.global_limiter.clone(),
             host_throttle: self.host_throttle.clone(),
@@ -1364,6 +1444,7 @@ struct WorkerContext {
     file_name: String,
     verify_resume_overlap: bool,
     resume_supported: bool,
+    expected_total: Option<u64>,
     item_limiter: Option<Arc<GcraLimiter>>,
     global_limiter: Arc<GcraLimiter>,
     host_throttle: Arc<Mutex<HashMap<String, HostAdaptiveState>>>,
@@ -1477,7 +1558,7 @@ async fn run_segment_worker(
     let mut last_flush_at = Instant::now();
     let mut smoothed_worker_bps = 0.0f64;
 
-    loop {
+    'request_loop: loop {
         if let Err(disk_err) = drain_pending_write(slot, &mut pending_write, &mut spare_buf).await {
             return WorkerExitReason::Failed(disk_err);
         }
@@ -1625,16 +1706,65 @@ async fn run_segment_worker(
             }
         }
 
+        if status != 200 && status != 206 {
+            return WorkerExitReason::Failed(MhsError::HttpStatus {
+                status,
+                message: format!("HTTP {status}"),
+            });
+        }
+
         // Handle server ignoring Range (HTTP 200 instead of 206 Partial Content)
-        if ctx.resume_supported && status != 206 {
-            let alloc_len = ctx.table.allocated_len();
-            if alloc_len > 1 || slot_idx > 0 || existing_disk > 0 {
-                // Cancel siblings cleanly; pass open 200 response if slot 0 & clean byte 0
-                let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
-                return WorkerExitReason::Http200Fallback(pass_resp);
+        if ctx.resume_supported && status == 200 {
+            let pass_resp = if slot_idx == 0 { Some(resp) } else { None };
+            return WorkerExitReason::Http200Fallback(pass_resp);
+        }
+
+        if !ctx.resume_supported && status == 206 {
+            return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "server returned unexpected HTTP 206 Partial Content without Range request",
+            )));
+        }
+
+        if ctx.resume_supported && status == 206 {
+            let Some(expected_start) = req_start else {
+                return WorkerExitReason::Failed(MhsError::Internal(
+                    "missing Range start offset on HTTP 206 response".into(),
+                ));
+            };
+            let cr_header = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let Some((cr_start, cr_end, cr_total)) = cr_header.and_then(parse_content_range_header)
+            else {
+                return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "HTTP 206 missing or invalid Content-Range header: {:?}",
+                        cr_header
+                    ),
+                )));
+            };
+            if cr_start != expected_start || cr_end < cr_start {
+                return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "HTTP 206 Content-Range offset mismatch: expected start {expected_start}, got {cr_start}-{cr_end}"
+                    ),
+                )));
             }
-            // Single segment starting at 0: treat cleanly as non-resumable single stream
-            expected_overlap = None;
+            if let (Some(srv_total), Some(exp_total)) = (cr_total, ctx.expected_total)
+                && exp_total > 0
+                && srv_total != exp_total
+            {
+                return WorkerExitReason::Failed(MhsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "HTTP 206 Content-Range total mismatch: expected {exp_total}, got {srv_total}"
+                    ),
+                )));
+            }
         }
 
         let resp_content_type = resp
@@ -1673,13 +1803,18 @@ async fn run_segment_worker(
                         if worker_cancel.is_cancelled() {
                             return exit_on_cancel(slot);
                         }
-                        if transient_retries >= MAX_TRANSIENT_RETRIES {
+                        if !ctx.resume_supported || transient_retries >= MAX_TRANSIENT_RETRIES {
                             return WorkerExitReason::Failed(MhsError::Io(io::Error::other(
                                 e.to_string(),
                             )));
                         }
                         transient_retries += 1;
-                        continue;
+                        let backoff = Duration::from_millis(200 * transient_retries as u64);
+                        tokio::select! {
+                            biased;
+                            _ = worker_cancel.cancelled() => return exit_on_cancel(slot),
+                            _ = tokio::time::sleep(backoff) => continue 'request_loop,
+                        }
                     }
                 }
             }

@@ -250,59 +250,96 @@ impl SegmentTable {
         max_segments: usize,
         resume_supported: bool,
     ) -> Self {
-        if segments.is_empty() || (!resume_supported && segments.len() > 1) {
+        if total_bytes == Some(0)
+            || segments.is_empty()
+            || (!resume_supported && segments.len() > 1)
+        {
+            return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+        }
+
+        struct ParsedSeg {
+            seg_index: u32,
+            start: u64,
+            end: u64,
+            downloaded_bytes: i64,
+        }
+
+        let mut parsed = Vec::with_capacity(segments.len());
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.start_byte < 0 {
+                return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+            }
+            let start = seg.start_byte as u64;
+            let end = if seg.end_byte < 0 {
+                if segments.len() > 1 || total_bytes.is_some() {
+                    return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+                }
+                OPEN_END
+            } else {
+                let e = seg.end_byte as u64;
+                if e < start {
+                    return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+                }
+                e
+            };
+            let seg_index = u32::try_from(seg.segment_index.max(0)).unwrap_or(idx as u32);
+            parsed.push(ParsedSeg {
+                seg_index,
+                start,
+                end,
+                downloaded_bytes: seg.downloaded_bytes,
+            });
+        }
+
+        parsed.sort_by_key(|s| (s.start, s.end));
+
+        if parsed[0].start != 0 || parsed[0].end == OPEN_END {
+            return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+        }
+        for i in 1..parsed.len() {
+            if parsed[i - 1].end.checked_add(1) != Some(parsed[i].start) {
+                return Self::new(total_bytes, max_connections, max_segments, resume_supported);
+            }
+        }
+        if let Some(total) = total_bytes
+            && parsed.last().unwrap().end.checked_add(1) != Some(total)
+        {
             return Self::new(total_bytes, max_connections, max_segments, resume_supported);
         }
 
         let cap = max_segments
-            .max(segments.len())
-            .clamp(1, UNLOCKED_MAX_DYNAMIC_SEGMENTS.max(segments.len()));
+            .max(parsed.len())
+            .clamp(1, UNLOCKED_MAX_DYNAMIC_SEGMENTS.max(parsed.len()));
         let mut slots_vec = Vec::with_capacity(cap);
         for _ in 0..cap {
             slots_vec.push(AtomicSegmentSlot::new_free());
         }
 
         let mut max_id = 0u32;
-        for (idx, seg) in segments.iter().enumerate() {
-            if seg.start_byte < 0 {
-                return Self::new(total_bytes, max_connections, max_segments, resume_supported);
-            }
-            let start = seg.start_byte as u64;
-            let (end, dl, state) = if seg.end_byte >= 0 {
-                let end = seg.end_byte as u64;
-                if end < start {
-                    return Self::new(total_bytes, max_connections, max_segments, resume_supported);
-                }
-                let max_span = end - start + 1;
-                let max_avail = disk_len.saturating_sub(start);
-                let dl = if resume_supported {
-                    u64::try_from(seg.downloaded_bytes)
-                        .unwrap_or(0)
-                        .min(max_span)
-                        .min(max_avail)
-                } else {
-                    0
-                };
-                let state = if dl >= max_span {
-                    SLOT_COMPLETED
-                } else {
-                    SLOT_PENDING
-                };
-                (end, dl, state)
+        for (slot_idx, ps) in parsed.iter().enumerate() {
+            let max_span = ps.end - ps.start + 1;
+            let max_avail = disk_len.saturating_sub(ps.start);
+            let dl = if resume_supported {
+                u64::try_from(ps.downloaded_bytes)
+                    .unwrap_or(0)
+                    .min(max_span)
+                    .min(max_avail)
             } else {
-                // Open-ended segment cannot safely resume mid-stream without length/range support.
-                (OPEN_END, 0u64, SLOT_PENDING)
+                0
             };
-
-            let seg_idx = u32::try_from(seg.segment_index.max(0)).unwrap_or(idx as u32);
-            max_id = max_id.max(seg_idx);
-            slots_vec[idx].init_bounds(seg_idx, start, end, dl, state);
+            let state = if dl >= max_span {
+                SLOT_COMPLETED
+            } else {
+                SLOT_PENDING
+            };
+            max_id = max_id.max(ps.seg_index);
+            slots_vec[slot_idx].init_bounds(ps.seg_index, ps.start, ps.end, dl, state);
         }
 
         Self {
             slots: slots_vec.into_boxed_slice(),
-            high_water_len: AtomicUsize::new(segments.len()),
-            next_segment_id: AtomicU32::new(max_id.saturating_add(1).max(segments.len() as u32)),
+            high_water_len: AtomicUsize::new(parsed.len()),
+            next_segment_id: AtomicU32::new(max_id.saturating_add(1).max(parsed.len() as u32)),
             max_segments: cap,
         }
     }
