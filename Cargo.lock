@@ -1346,15 +1346,19 @@ dependencies = [
  "mhs-net",
  "mhs-storage",
  "mhs-win32",
+ "native-tls",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-native-tls",
  "tokio-util",
  "url",
  "uuid",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

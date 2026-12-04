@@ -332,7 +332,7 @@ fn is_placeholder_filename(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("uc")
 }
 
-async fn apply_gcra_limit(
+pub(crate) async fn apply_gcra_limit(
     limiter: Option<&GcraLimiter>,
     bytes: usize,
     cancel: &CancellationToken,
@@ -2185,7 +2185,7 @@ fn exit_on_cancel(slot: &AtomicSegmentSlot) -> WorkerExitReason {
     }
 }
 
-fn build_item_request_spec(item: &DownloadItem, url: &str) -> HttpRequestSpec {
+pub(crate) fn build_item_request_spec(item: &DownloadItem, url: &str) -> HttpRequestSpec {
     let mut spec = HttpRequestSpec::new(Method::GET, url);
     spec.cookies = if item.cookies.is_empty() {
         None
@@ -2303,7 +2303,7 @@ fn record_host_throttle_map(
     });
 }
 
-fn finalize_move(part_path: &Path, target_path: &Path) -> MhsResult<()> {
+pub(crate) fn finalize_move(part_path: &Path, target_path: &Path) -> MhsResult<()> {
     if has_reparse_point_in_path(part_path) || has_reparse_point_in_path(target_path) {
         return Err(MhsError::PathUnsafe(
             "unsafe NTFS reparse point detected before atomic move".into(),
@@ -2326,7 +2326,7 @@ fn finalize_move(part_path: &Path, target_path: &Path) -> MhsResult<()> {
     Ok(())
 }
 
-fn apply_completed_item_fields(
+pub(crate) fn apply_completed_item_fields(
     item: &mut DownloadItem,
     sha256_hex: &str,
     total_len: u64,

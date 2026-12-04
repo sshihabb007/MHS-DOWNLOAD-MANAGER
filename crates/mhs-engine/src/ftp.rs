@@ -1,0 +1,1416 @@
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use chrono::NaiveDateTime;
+use mhs_core::error::{MhsError, MhsResult};
+use mhs_core::format::wildcard_matches;
+use mhs_core::models::{AppConfig, DownloadItem, DownloadStatus, SegmentChunk};
+use mhs_core::path_safety::{resolve_path_strictly_under_root, sanitize_file_name};
+use mhs_core::rate_limit::GcraLimiter;
+use mhs_core::ssrf::validate_external_uri;
+use mhs_net::{
+    IpFamily, NetworkPolicyManager, ResolvedNicBinding, dial_tcp_bound, lookup_geoip_code,
+};
+use mhs_win32::{check_disk_preflight, has_reparse_point_in_path, write_zone_identifier};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio_native_tls::TlsStream;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::disk_pool::{DISK_WRITE_CHUNK_BYTES, OverlappedDiskPool};
+use crate::http_transfer::{
+    ProgressCallback, TransferProgress, apply_completed_item_fields, apply_gcra_limit,
+    finalize_move,
+};
+use crate::{
+    ensure_safe_save_dir, global_limiter_from_config, item_limiter_from_item, map_win32,
+    strip_prefix_ascii_ci, sync_global_limiter_from_config,
+};
+
+/// Minimum file size (`512 KiB`) before FTP transfers split into multiple `REST` segments.
+pub const MIN_FTP_MULTI_SEGMENT_BYTES: u64 = 524_288;
+/// Maximum concurrent segment connections for a single FTP transfer (`8`).
+pub const MAX_FTP_CONNECTIONS: usize = 8;
+
+const FTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FTP_REPLY_LINES: usize = 256;
+const MAX_FTP_REPLY_LINE_BYTES: usize = 8 * 1024;
+
+/// TLS negotiation mode for FTP transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FtpTlsMode {
+    Plain,
+    Implicit,
+    Explicit,
+}
+
+/// Probe metadata returned by [`FtpDownloader::probe_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FtpProbeResult {
+    pub normalized_url: String,
+    pub tls_mode: FtpTlsMode,
+    pub content_length: Option<u64>,
+    pub last_modified: Option<String>,
+    pub accepts_ranges: bool,
+    pub server_ip: String,
+    pub server_country_code: String,
+}
+
+/// Completion metadata returned by [`FtpDownloader::download_item`].
+#[derive(Debug, Clone)]
+pub struct FtpTransferOutcome {
+    pub target_path: PathBuf,
+    pub total_bytes: u64,
+    pub sha256_hex: String,
+    pub used_multi_segment: bool,
+    pub segments_used: usize,
+    pub tls_mode: FtpTlsMode,
+}
+
+use std::path::PathBuf;
+
+/// Rejects `\r`, `\n`, and `\0` to prevent FTP control-channel command injection.
+pub fn validate_ftp_command_token(label: &str, value: &str) -> MhsResult<()> {
+    if value.contains('\r') || value.contains('\n') || value.contains('\0') {
+        return Err(MhsError::InvalidUrl(format!(
+            "rejected FTP command injection control characters in {label}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and normalizes `ftp://`, `ftps://`, and `ftpes://` URLs, failing closed on
+/// control chars, percent-encoded CRLF/NUL injection, or disallowed schemes.
+pub fn validate_ftp_url(raw_url: &str) -> MhsResult<(Url, FtpTlsMode)> {
+    validate_ftp_command_token("FTP URL", raw_url)?;
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(MhsError::InvalidUrl("empty FTP URL".into()));
+    }
+
+    let (tls_mode, norm_str) = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "ftpes://") {
+        (FtpTlsMode::Explicit, format!("ftp://{rest}"))
+    } else if strip_prefix_ascii_ci(trimmed, "ftps://").is_some() {
+        (FtpTlsMode::Implicit, trimmed.to_string())
+    } else if strip_prefix_ascii_ci(trimmed, "ftp://").is_some() {
+        (FtpTlsMode::Plain, trimmed.to_string())
+    } else {
+        return Err(MhsError::InvalidUrl(format!(
+            "unsupported FTP scheme in URL: {trimmed}"
+        )));
+    };
+
+    let parsed = validate_external_uri(&norm_str, true)?;
+    let decoded_path = percent_decode_str(parsed.path());
+    validate_ftp_command_token("FTP remote path", &decoded_path)?;
+    if decoded_path.is_empty() || decoded_path == "/" {
+        return Err(MhsError::InvalidUrl(
+            "FTP URL missing remote file path".into(),
+        ));
+    }
+
+    let decoded_user = percent_decode_str(parsed.username());
+    validate_ftp_command_token("FTP URL username", &decoded_user)?;
+    if let Some(pw) = parsed.password() {
+        let decoded_pass = percent_decode_str(pw);
+        validate_ftp_command_token("FTP URL password", &decoded_pass)?;
+    }
+
+    Ok((parsed, tls_mode))
+}
+
+/// Parses an RFC 959 `227` `PASV` reply `(h1,h2,h3,h4,p1,p2)` into IPv4 address and port.
+pub fn parse_pasv_response(reply_text: &str) -> MhsResult<(Ipv4Addr, u16)> {
+    let open = reply_text.find('(');
+    let close = open.and_then(|s| reply_text[s + 1..].find(')').map(|e| s + 1 + e));
+    let inner = match (open, close) {
+        (Some(s), Some(e)) => &reply_text[s + 1..e],
+        _ => reply_text.trim(),
+    };
+
+    let nums: Vec<u8> = inner
+        .split(',')
+        .filter_map(|part| {
+            let trimmed = part.trim().trim_end_matches(|c: char| !c.is_ascii_digit());
+            trimmed.parse::<u8>().ok()
+        })
+        .collect();
+    if nums.len() < 6 {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("malformed FTP PASV response: {reply_text:?}"),
+        )));
+    }
+    let ip = Ipv4Addr::new(nums[0], nums[1], nums[2], nums[3]);
+    let port = (u16::from(nums[4]) << 8) | u16::from(nums[5]);
+    if port == 0 {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "FTP PASV returned zero data port",
+        )));
+    }
+    Ok((ip, port))
+}
+
+/// Parses an RFC 2428 `229` `EPSV` reply `(|||port|)` into a TCP port.
+pub fn parse_epsv_response(reply_text: &str) -> MhsResult<u16> {
+    let open = reply_text.find('(').ok_or_else(|| {
+        MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "missing '(' in EPSV reply",
+        ))
+    })?;
+    let rel_close = reply_text[open + 1..].find(')').ok_or_else(|| {
+        MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "missing ')' in EPSV reply",
+        ))
+    })?;
+    let inner = &reply_text[open + 1..open + 1 + rel_close];
+    let mut chars = inner.chars();
+    let delim = chars
+        .next()
+        .ok_or_else(|| MhsError::Io(io::Error::new(ErrorKind::InvalidData, "empty EPSV tuple")))?;
+    let parts: Vec<&str> = inner.split(delim).collect();
+    if parts.len() < 5 {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("malformed EPSV response: {reply_text:?}"),
+        )));
+    }
+    let port: u16 = parts[3].trim().parse().map_err(|_| {
+        MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid EPSV port in {reply_text:?}"),
+        ))
+    })?;
+    if port == 0 {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "FTP EPSV returned zero data port",
+        )));
+    }
+    Ok(port)
+}
+
+/// Async RFC 959/2428/4217 FTP/FTPS/FTPES downloader bound to [`NetworkPolicyManager`]
+/// (enforcing SSRF & VPN NIC binding via `dial_tcp_bound`) and [`OverlappedDiskPool`].
+pub struct FtpDownloader {
+    policy: Arc<NetworkPolicyManager>,
+    disk_pool: Arc<OverlappedDiskPool>,
+    global_limiter: Arc<GcraLimiter>,
+    custom_ca_cert: Option<native_tls::Certificate>,
+}
+
+impl FtpDownloader {
+    /// Creates an [`FtpDownloader`] wired to `policy` and `disk_pool`.
+    pub fn new(policy: Arc<NetworkPolicyManager>, disk_pool: Arc<OverlappedDiskPool>) -> Self {
+        let cfg = policy.config_snapshot();
+        let global_limiter = global_limiter_from_config(&cfg);
+        Self {
+            policy,
+            disk_pool,
+            global_limiter,
+            custom_ca_cert: None,
+        }
+    }
+
+    /// Shares an existing global [`GcraLimiter`] with this FTP downloader.
+    pub fn with_global_limiter(mut self, limiter: Arc<GcraLimiter>) -> Self {
+        self.global_limiter = limiter;
+        self
+    }
+
+    /// Installs an explicit root CA certificate for SChannel FTPS/FTPES verification.
+    pub fn with_custom_ca_cert(mut self, cert: native_tls::Certificate) -> Self {
+        self.custom_ca_cert = Some(cert);
+        self
+    }
+
+    /// Probes an FTP/FTPS/FTPES resource with `TYPE I`, `SIZE`, and `MDTM`.
+    pub async fn probe_url(
+        &self,
+        raw_url: &str,
+        item: Option<&DownloadItem>,
+        cancel: CancellationToken,
+    ) -> MhsResult<FtpProbeResult> {
+        if cancel.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+        let cfg = self.policy.config_snapshot();
+        let (parsed, scheme_tls) = validate_ftp_url(raw_url)?;
+        let effective_tls = match scheme_tls {
+            FtpTlsMode::Implicit => FtpTlsMode::Implicit,
+            FtpTlsMode::Explicit => FtpTlsMode::Explicit,
+            FtpTlsMode::Plain if cfg.ftp_enable_tls => FtpTlsMode::Explicit,
+            FtpTlsMode::Plain => FtpTlsMode::Plain,
+        };
+        let (user, pass) = resolve_ftp_credentials(&parsed, item, &cfg)?;
+        let remote_path = remote_ftp_path(&parsed)?;
+
+        let mut client = FtpControlSession::connect(
+            &self.policy,
+            &parsed,
+            effective_tls,
+            &user,
+            &pass,
+            self.custom_ca_cert.as_ref(),
+            &cancel,
+        )
+        .await?;
+
+        let content_length = client.size(&remote_path, &cancel).await?;
+        let last_modified = client.mdtm(&remote_path, &cancel).await.ok().flatten();
+        let server_ip = client.peer_ip.to_string();
+        let server_cc = lookup_geoip_code(client.peer_ip).to_string();
+        let _ = client.quit().await;
+
+        Ok(FtpProbeResult {
+            normalized_url: parsed.to_string(),
+            tls_mode: effective_tls,
+            content_length,
+            last_modified,
+            accepts_ranges: content_length.is_some_and(|s| s > 0),
+            server_ip,
+            server_country_code: server_cc,
+        })
+    }
+
+    /// Executes an FTP/FTPS/FTPES transfer, splitting files `>= 524_288` bytes across up to
+    /// 8 4 KiB-aligned `REST` connections into a shared [`SparsePartFile`] via [`OverlappedDiskPool`].
+    pub async fn download_item(
+        &self,
+        item: &mut DownloadItem,
+        cancel: CancellationToken,
+        progress_cb: Option<ProgressCallback>,
+    ) -> MhsResult<FtpTransferOutcome> {
+        if cancel.is_cancelled() {
+            return Err(MhsError::Cancelled);
+        }
+
+        let cfg = self.policy.config_snapshot();
+        sync_global_limiter_from_config(&self.global_limiter, &cfg);
+
+        let (parsed, scheme_tls) = validate_ftp_url(&item.url)?;
+        let effective_tls = match scheme_tls {
+            FtpTlsMode::Implicit => FtpTlsMode::Implicit,
+            FtpTlsMode::Explicit => FtpTlsMode::Explicit,
+            FtpTlsMode::Plain if cfg.ftp_enable_tls => FtpTlsMode::Explicit,
+            FtpTlsMode::Plain => FtpTlsMode::Plain,
+        };
+        let (user, pass) = resolve_ftp_credentials(&parsed, Some(item), &cfg)?;
+        let remote_path = remote_ftp_path(&parsed)?;
+
+        let save_dir = ensure_safe_save_dir(&item.save_directory)?;
+
+        let safe_name = sanitize_file_name(&item.file_name);
+        let target_path = resolve_path_strictly_under_root(&save_dir, &safe_name)?;
+        if has_reparse_point_in_path(&target_path) {
+            return Err(MhsError::PathUnsafe(format!(
+                "unsafe NTFS reparse point in target path: {}",
+                target_path.display()
+            )));
+        }
+        let part_path = PathBuf::from(format!("{}.mhs.part", target_path.display()));
+        if has_reparse_point_in_path(&part_path) {
+            return Err(MhsError::PathUnsafe(format!(
+                "unsafe NTFS reparse point in .mhs.part path: {}",
+                part_path.display()
+            )));
+        }
+        item.part_file_path = part_path.to_string_lossy().into_owned();
+
+        // Probe SIZE & MDTM if total_bytes or server_last_modified is not yet populated
+        if item.total_bytes <= 0 || item.server_last_modified.trim().is_empty() {
+            let probe = self
+                .probe_url(&item.url, Some(item), cancel.clone())
+                .await?;
+            if item.total_bytes <= 0
+                && let Some(sz) = probe.content_length
+                && let Ok(sz_i64) = i64::try_from(sz)
+            {
+                item.total_bytes = sz_i64;
+                item.resume_supported = sz > 0;
+            }
+            if item.server_last_modified.trim().is_empty()
+                && let Some(ref lm) = probe.last_modified
+            {
+                item.server_last_modified = lm.clone();
+            }
+            if item.server_ip.is_empty() {
+                item.server_ip = probe.server_ip;
+                item.server_country_code = probe.server_country_code;
+            }
+        }
+
+        let total_opt = if item.total_bytes >= 0 {
+            Some(item.total_bytes as u64)
+        } else {
+            None
+        };
+        check_disk_preflight(&save_dir, total_opt.unwrap_or(0)).map_err(map_win32)?;
+
+        let item_limiter = item_limiter_from_item(item);
+
+        let requested_conns = if item.max_connections > 0 {
+            item.max_connections as usize
+        } else {
+            4
+        };
+        let desired_conns = requested_conns.clamp(1, MAX_FTP_CONNECTIONS);
+        let use_passive = cfg.ftp_use_passive_mode;
+
+        let (used_multi_segment, segments_used, part_file) = if let Some(total_bytes) = total_opt
+            && total_bytes >= MIN_FTP_MULTI_SEGMENT_BYTES
+            && desired_conns > 1
+        {
+            let pf = self
+                .disk_pool
+                .open_or_create(
+                    part_path.clone(),
+                    Some(total_bytes),
+                    cfg.enable_sparse_files,
+                )
+                .await?;
+
+            let segments_valid = item.segments.len() == desired_conns
+                && item
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.end_byte == (total_bytes as i64).saturating_sub(1))
+                && item.segments.iter().all(|s| {
+                    s.start_byte >= 0
+                        && s.end_byte >= s.start_byte
+                        && s.downloaded_bytes >= 0
+                        && s.start_byte.saturating_add(s.downloaded_bytes) <= s.end_byte + 1
+                });
+            if !segments_valid {
+                item.segments.clear();
+                let mut base_span = ((total_bytes / desired_conns as u64) + 4095) & !4095;
+                if base_span == 0
+                    || base_span.saturating_mul((desired_conns - 1) as u64) >= total_bytes
+                {
+                    base_span = total_bytes / desired_conns as u64;
+                }
+                let mut cursor = 0u64;
+                for s_idx in 1..=desired_conns {
+                    let seg_end = if s_idx == desired_conns {
+                        total_bytes - 1
+                    } else {
+                        (cursor + base_span - 1).min(total_bytes - 1)
+                    };
+                    item.segments.push(SegmentChunk {
+                        segment_index: s_idx as i32,
+                        start_byte: cursor as i64,
+                        end_byte: seg_end as i64,
+                        downloaded_bytes: 0,
+                        segment_state: "Connecting...".to_string(),
+                        part_file_path: item.part_file_path.clone(),
+                        ..Default::default()
+                    });
+                    cursor = seg_end + 1;
+                }
+            }
+
+            item.set_status(
+                DownloadStatus::Downloading,
+                "Receiving multi-segment FTP data...",
+            );
+
+            let total_downloaded = Arc::new(AtomicU64::new(
+                item.segments
+                    .iter()
+                    .map(|s| s.downloaded_bytes.max(0) as u64)
+                    .sum(),
+            ));
+            let batch_cancel = cancel.child_token();
+            let started_at = Instant::now();
+            let mut join_set: JoinSet<MhsResult<(usize, u64)>> = JoinSet::new();
+
+            for (seg_vec_idx, seg) in item.segments.iter().enumerate() {
+                let start_off = (seg.start_byte.max(0) as u64)
+                    .saturating_add(seg.downloaded_bytes.max(0) as u64);
+                let end_off = seg.end_byte.max(0) as u64;
+                if start_off > end_off {
+                    continue;
+                }
+
+                let policy = self.policy.clone();
+                let disk_pool = self.disk_pool.clone();
+                let pf_clone = pf.clone();
+                let parsed_url = parsed.clone();
+                let user_c = user.clone();
+                let pass_c = pass.clone();
+                let rpath_c = remote_path.clone();
+                let ca_cert = self.custom_ca_cert.clone();
+                let item_lim = item_limiter.clone();
+                let glob_lim = self.global_limiter.clone();
+                let dl_counter = total_downloaded.clone();
+                let w_cancel = batch_cancel.clone();
+                let pcb = progress_cb.clone();
+
+                join_set.spawn(async move {
+                    let mut ctrl = FtpControlSession::connect(
+                        &policy,
+                        &parsed_url,
+                        effective_tls,
+                        &user_c,
+                        &pass_c,
+                        ca_cert.as_ref(),
+                        &w_cancel,
+                    )
+                    .await?;
+
+                    let mut data_stream = ctrl
+                        .open_retr_data_stream(&rpath_c, start_off, use_passive, &w_cancel)
+                        .await?;
+
+                    let remaining = end_off - start_off + 1;
+                    let mut cursor = start_off;
+                    let mut read_buf = vec![0u8; 64 * 1024];
+                    let mut write_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+                    let mut spare_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+
+                    while cursor <= end_off {
+                        if w_cancel.is_cancelled() {
+                            return Err(MhsError::Cancelled);
+                        }
+                        let want = read_buf.len().min((end_off - cursor + 1) as usize);
+                        let n = tokio::select! {
+                            biased;
+                            _ = w_cancel.cancelled() => return Err(MhsError::Cancelled),
+                            res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf[..want])) => {
+                                res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
+                            }
+                        };
+                        if n == 0 {
+                            return Err(MhsError::Io(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                format!("FTP segment {seg_vec_idx} ended prematurely at {cursor}/{end_off}"),
+                            )));
+                        }
+                        apply_gcra_limit(item_lim.as_deref(), n, &w_cancel).await?;
+                        apply_gcra_limit(Some(&glob_lim), n, &w_cancel).await?;
+
+                        write_buf.extend_from_slice(&read_buf[..n]);
+                        cursor = cursor.saturating_add(n as u64);
+                        let cur_total = dl_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+
+                        if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
+                            let write_off = cursor - write_buf.len() as u64;
+                            let next_buf = std::mem::replace(&mut spare_buf, BytesMut::new());
+                            let owned = std::mem::replace(&mut write_buf, next_buf);
+                            spare_buf = disk_pool.write_reusable_at(pf_clone.clone(), write_off, owned).await?;
+                        }
+
+                        if let Some(ref cb) = pcb {
+                            let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
+                            cb(TransferProgress {
+                                downloaded_bytes: cur_total,
+                                total_bytes: Some(total_bytes),
+                                speed_bps: cur_total as f64 / elapsed,
+                                eta_seconds: None,
+                                active_workers: desired_conns,
+                                status_text: format!(
+                                    "{:.1}%",
+                                    ((cur_total as f64 * 100.0) / total_bytes as f64).clamp(0.0, 100.0)
+                                ),
+                            });
+                        }
+                    }
+
+                    if !write_buf.is_empty() {
+                        let write_off = cursor - write_buf.len() as u64;
+                        let _ = disk_pool.write_reusable_at(pf_clone.clone(), write_off, write_buf).await?;
+                    }
+                    drop(data_stream);
+                    let _ = ctrl.quit().await;
+                    Ok((seg_vec_idx, remaining))
+                });
+            }
+
+            let mut first_err: Option<MhsError> = None;
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok((seg_idx, added))) => {
+                        if let Some(seg) = item.segments.get_mut(seg_idx) {
+                            seg.downloaded_bytes =
+                                seg.downloaded_bytes.saturating_add(added as i64);
+                            seg.segment_state = "Completed.".to_string();
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                            batch_cancel.cancel();
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_err.is_none() {
+                            first_err = Some(MhsError::Internal(format!(
+                                "FTP worker panicked: {join_err}"
+                            )));
+                            batch_cancel.cancel();
+                        }
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                return Err(MhsError::Cancelled);
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+
+            (true, desired_conns, pf)
+        } else {
+            let mut resume_offset = 0u64;
+            let has_single = item.segments.len() == 1
+                && item.downloaded_bytes > 0
+                && item.downloaded_bytes <= item.segments[0].downloaded_bytes + 65_536;
+            let pf = if has_single && part_path.exists() {
+                let opened = self
+                    .disk_pool
+                    .open_or_create(part_path.clone(), None, cfg.enable_sparse_files)
+                    .await?;
+                let disk_len = opened.len().map_err(map_win32)?;
+                resume_offset = disk_len.min(item.segments[0].downloaded_bytes.max(0) as u64);
+                if let Some(tot) = total_opt
+                    && resume_offset >= tot
+                {
+                    resume_offset = 0;
+                }
+                if resume_offset > 0 {
+                    self.disk_pool
+                        .set_len(opened.clone(), resume_offset)
+                        .await?;
+                }
+                opened
+            } else {
+                let opened = self
+                    .disk_pool
+                    .open_or_create(part_path.clone(), Some(0), cfg.enable_sparse_files)
+                    .await?;
+                if resume_offset == 0 {
+                    self.disk_pool.set_len(opened.clone(), 0).await?;
+                }
+                opened
+            };
+
+            item.segments.clear();
+            item.segments.push(SegmentChunk {
+                segment_index: 1,
+                start_byte: 0,
+                end_byte: total_opt.map_or(-1, |t| (t as i64) - 1),
+                downloaded_bytes: resume_offset as i64,
+                segment_state: "FTP Receiving...".to_string(),
+                part_file_path: item.part_file_path.clone(),
+                ..Default::default()
+            });
+            item.downloaded_bytes = resume_offset as i64;
+            item.set_status(DownloadStatus::Downloading, "Receiving FTP data...");
+
+            let mut ctrl = FtpControlSession::connect(
+                &self.policy,
+                &parsed,
+                effective_tls,
+                &user,
+                &pass,
+                self.custom_ca_cert.as_ref(),
+                &cancel,
+            )
+            .await?;
+
+            let mut data_stream = ctrl
+                .open_retr_data_stream(&remote_path, resume_offset, use_passive, &cancel)
+                .await?;
+
+            let mut cursor = resume_offset;
+            let mut read_buf = vec![0u8; 64 * 1024];
+            let mut write_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+            let mut spare_buf = BytesMut::with_capacity(DISK_WRITE_CHUNK_BYTES);
+            let started_at = Instant::now();
+
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(MhsError::Cancelled);
+                }
+                let n = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                    res = tokio::time::timeout(FTP_IO_TIMEOUT, data_stream.read(&mut read_buf)) => {
+                        res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP data read timed out")))??
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                apply_gcra_limit(item_limiter.as_deref(), n, &cancel).await?;
+                apply_gcra_limit(Some(&self.global_limiter), n, &cancel).await?;
+
+                write_buf.extend_from_slice(&read_buf[..n]);
+                cursor = cursor.saturating_add(n as u64);
+
+                if write_buf.len() >= DISK_WRITE_CHUNK_BYTES {
+                    let write_off = cursor - write_buf.len() as u64;
+                    let next_buf = std::mem::replace(&mut spare_buf, BytesMut::new());
+                    let owned = std::mem::replace(&mut write_buf, next_buf);
+                    spare_buf = self
+                        .disk_pool
+                        .write_reusable_at(pf.clone(), write_off, owned)
+                        .await?;
+                }
+
+                if let Some(ref cb) = progress_cb {
+                    let elapsed = started_at.elapsed().as_secs_f64().max(0.2);
+                    cb(TransferProgress {
+                        downloaded_bytes: cursor,
+                        total_bytes: total_opt,
+                        speed_bps: cursor as f64 / elapsed,
+                        eta_seconds: None,
+                        active_workers: 1,
+                        status_text: "Receiving FTP data...".to_string(),
+                    });
+                }
+            }
+
+            if !write_buf.is_empty() {
+                let write_off = cursor - write_buf.len() as u64;
+                let _ = self
+                    .disk_pool
+                    .write_reusable_at(pf.clone(), write_off, write_buf)
+                    .await?;
+            }
+            drop(data_stream);
+            let _ = ctrl.finish_retr_reply(&cancel).await;
+            let _ = ctrl.quit().await;
+
+            if let Some(expected_total) = total_opt
+                && cursor < expected_total
+            {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!("FTP transfer ended at {cursor}/{expected_total} bytes"),
+                )));
+            }
+
+            if let Some(seg) = item.segments.first_mut() {
+                seg.downloaded_bytes = cursor as i64;
+                seg.segment_state = "Completed.".to_string();
+            }
+            (false, 1, pf)
+        };
+
+        self.disk_pool.flush_all(part_file.clone()).await?;
+        let (sha256_hex, final_len) = self
+            .disk_pool
+            .compute_sha256_and_len(part_file.clone())
+            .await?;
+        drop(part_file);
+
+        finalize_move(&part_path, &target_path)?;
+        if cfg.write_zone_identifier {
+            write_zone_identifier(&target_path, &item.url, &item.referer).map_err(map_win32)?;
+        }
+
+        let final_segments = item.segments.clone();
+        apply_completed_item_fields(item, &sha256_hex, final_len, final_segments);
+
+        Ok(FtpTransferOutcome {
+            target_path,
+            total_bytes: final_len,
+            sha256_hex,
+            used_multi_segment,
+            segments_used,
+            tls_mode: effective_tls,
+        })
+    }
+}
+
+enum FtpStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl FtpStream {
+    fn into_plain(self) -> MhsResult<TcpStream> {
+        match self {
+            Self::Plain(s) => Ok(s),
+            Self::Tls(_) => Err(MhsError::Internal("FTP stream is already TLS".into())),
+        }
+    }
+}
+
+impl AsyncRead for FtpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for FtpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+struct FtpControlSession {
+    reader: BufReader<FtpStream>,
+    policy: Arc<NetworkPolicyManager>,
+    binding: Option<ResolvedNicBinding>,
+    host: String,
+    peer_ip: IpAddr,
+    local_ip: IpAddr,
+    tls_mode: FtpTlsMode,
+    custom_ca_cert: Option<native_tls::Certificate>,
+}
+
+impl FtpControlSession {
+    async fn connect(
+        policy: &Arc<NetworkPolicyManager>,
+        parsed: &Url,
+        tls_mode: FtpTlsMode,
+        user: &str,
+        pass: &str,
+        custom_ca_cert: Option<&native_tls::Certificate>,
+        cancel: &CancellationToken,
+    ) -> MhsResult<Self> {
+        validate_ftp_command_token("FTP username", user)?;
+        validate_ftp_command_token("FTP password", pass)?;
+
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| MhsError::InvalidUrl("FTP URL missing host".into()))?
+            .trim_matches(['[', ']'])
+            .to_string();
+        let default_port = match tls_mode {
+            FtpTlsMode::Implicit => 990,
+            FtpTlsMode::Plain | FtpTlsMode::Explicit => 21,
+        };
+        let port = parsed.port().unwrap_or(default_port);
+
+        let addrs = policy.resolver().resolve_socket_addrs(&host, port).await?;
+        let binding = policy.nic_manager().resolve_active_binding()?;
+
+        let tcp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+            res = dial_tcp_bound(&addrs, binding.as_ref(), FTP_CONNECT_TIMEOUT) => res?,
+        };
+        let peer_ip = tcp.peer_addr()?.ip();
+        let local_ip = tcp.local_addr()?.ip();
+
+        let stream = if tls_mode == FtpTlsMode::Implicit {
+            FtpStream::Tls(Box::new(upgrade_to_tls(tcp, &host, custom_ca_cert).await?))
+        } else {
+            FtpStream::Plain(tcp)
+        };
+
+        let mut sess = Self {
+            reader: BufReader::new(stream),
+            policy: policy.clone(),
+            binding,
+            host,
+            peer_ip,
+            local_ip,
+            tls_mode,
+            custom_ca_cert: custom_ca_cert.cloned(),
+        };
+
+        let (code, msg) = sess.read_reply(cancel).await?;
+        if code != 220 {
+            return Err(MhsError::Io(io::Error::other(format!(
+                "unexpected FTP greeting {code}: {msg}"
+            ))));
+        }
+
+        if tls_mode == FtpTlsMode::Explicit {
+            let (auth_code, auth_msg) = sess.command("AUTH TLS", cancel).await?;
+            if auth_code != 234 {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP AUTH TLS rejected ({auth_code}): {auth_msg}"
+                ))));
+            }
+            let inner = sess.reader.into_inner().into_plain()?;
+            let tls = upgrade_to_tls(inner, &sess.host, sess.custom_ca_cert.as_ref()).await?;
+            sess.reader = BufReader::new(FtpStream::Tls(Box::new(tls)));
+        }
+
+        let (u_code, u_msg) = sess.command(&format!("USER {user}"), cancel).await?;
+        match u_code {
+            230 => {}
+            331 => {
+                let (p_code, p_msg) = sess.command(&format!("PASS {pass}"), cancel).await?;
+                if p_code != 230 && p_code != 202 {
+                    return Err(MhsError::AuthRequired(format!(
+                        "FTP login rejected ({p_code}): {p_msg}"
+                    )));
+                }
+            }
+            332 | 530 => {
+                return Err(MhsError::AuthRequired(format!(
+                    "FTP USER rejected ({u_code}): {u_msg}"
+                )));
+            }
+            _ => {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP USER unexpected status ({u_code}): {u_msg}"
+                ))));
+            }
+        }
+
+        if tls_mode != FtpTlsMode::Plain {
+            let (pbsz_code, pbsz_msg) = sess.command("PBSZ 0", cancel).await?;
+            if pbsz_code != 200 {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP PBSZ 0 failed ({pbsz_code}): {pbsz_msg}"
+                ))));
+            }
+            let (prot_code, prot_msg) = sess.command("PROT P", cancel).await?;
+            if prot_code != 200 {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP PROT P failed ({prot_code}): {prot_msg}"
+                ))));
+            }
+        }
+
+        let (type_code, type_msg) = sess.command("TYPE I", cancel).await?;
+        if type_code != 200 {
+            return Err(MhsError::Io(io::Error::other(format!(
+                "FTP TYPE I failed ({type_code}): {type_msg}"
+            ))));
+        }
+
+        Ok(sess)
+    }
+
+    async fn size(
+        &mut self,
+        remote_path: &str,
+        cancel: &CancellationToken,
+    ) -> MhsResult<Option<u64>> {
+        validate_ftp_command_token("FTP SIZE path", remote_path)?;
+        let (code, msg) = self.command(&format!("SIZE {remote_path}"), cancel).await?;
+        if code == 213 {
+            let parsed = msg.trim().parse::<u64>().map_err(|_| {
+                MhsError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid FTP SIZE reply: {msg:?}"),
+                ))
+            })?;
+            Ok(Some(parsed))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn mdtm(
+        &mut self,
+        remote_path: &str,
+        cancel: &CancellationToken,
+    ) -> MhsResult<Option<String>> {
+        validate_ftp_command_token("FTP MDTM path", remote_path)?;
+        let (code, msg) = self.command(&format!("MDTM {remote_path}"), cancel).await?;
+        if code == 213 {
+            Ok(parse_mdtm_http_date(&msg))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn open_retr_data_stream(
+        &mut self,
+        remote_path: &str,
+        start_offset: u64,
+        use_passive: bool,
+        cancel: &CancellationToken,
+    ) -> MhsResult<FtpStream> {
+        validate_ftp_command_token("FTP RETR path", remote_path)?;
+
+        if use_passive {
+            let data_addr = self.negotiate_passive_addr(cancel).await?;
+            let data_addrs = [data_addr];
+            let data_tcp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                res = dial_tcp_bound(&data_addrs, self.binding.as_ref(), FTP_CONNECT_TIMEOUT) => res?,
+            };
+            if start_offset > 0 {
+                let (rc, rmsg) = self
+                    .command(&format!("REST {start_offset}"), cancel)
+                    .await?;
+                if rc != 350 && !(200..300).contains(&rc) {
+                    return Err(MhsError::Io(io::Error::other(format!(
+                        "FTP REST {start_offset} rejected ({rc}): {rmsg}"
+                    ))));
+                }
+            }
+            let (retr_code, retr_msg) =
+                self.command(&format!("RETR {remote_path}"), cancel).await?;
+            if retr_code != 150 && retr_code != 125 {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP RETR failed ({retr_code}): {retr_msg}"
+                ))));
+            }
+            if self.tls_mode != FtpTlsMode::Plain {
+                let tls =
+                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref()).await?;
+                Ok(FtpStream::Tls(Box::new(tls)))
+            } else {
+                Ok(FtpStream::Plain(data_tcp))
+            }
+        } else {
+            let listener = TcpListener::bind(SocketAddr::new(self.local_ip, 0)).await?;
+            let local_port = listener.local_addr()?.port();
+            self.send_active_port_cmd(local_port, cancel).await?;
+
+            if start_offset > 0 {
+                let (rc, rmsg) = self
+                    .command(&format!("REST {start_offset}"), cancel)
+                    .await?;
+                if rc != 350 && !(200..300).contains(&rc) {
+                    return Err(MhsError::Io(io::Error::other(format!(
+                        "FTP REST {start_offset} rejected ({rc}): {rmsg}"
+                    ))));
+                }
+            }
+            let (retr_code, retr_msg) =
+                self.command(&format!("RETR {remote_path}"), cancel).await?;
+            if retr_code != 150 && retr_code != 125 {
+                return Err(MhsError::Io(io::Error::other(format!(
+                    "FTP RETR failed ({retr_code}): {retr_msg}"
+                ))));
+            }
+
+            let (data_tcp, accepted_peer) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                res = tokio::time::timeout(FTP_CONNECT_TIMEOUT, listener.accept()) => {
+                    res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP active data accept timed out")))??
+                }
+            };
+            if accepted_peer.ip() != self.peer_ip {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "blocked unexpected active FTP data peer {} (expected {})",
+                    accepted_peer.ip(),
+                    self.peer_ip
+                )));
+            }
+            if self.tls_mode != FtpTlsMode::Plain {
+                let tls =
+                    upgrade_to_tls(data_tcp, &self.host, self.custom_ca_cert.as_ref()).await?;
+                Ok(FtpStream::Tls(Box::new(tls)))
+            } else {
+                Ok(FtpStream::Plain(data_tcp))
+            }
+        }
+    }
+
+    async fn negotiate_passive_addr(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> MhsResult<SocketAddr> {
+        let (epsv_code, epsv_msg) = self.command("EPSV", cancel).await?;
+        if epsv_code == 229 {
+            let port = parse_epsv_response(&epsv_msg)?;
+            return Ok(SocketAddr::new(self.peer_ip, port));
+        }
+        if !matches!(epsv_code, 500 | 501 | 502 | 504 | 522) {
+            return Err(MhsError::Io(io::Error::other(format!(
+                "FTP EPSV failed ({epsv_code}): {epsv_msg}"
+            ))));
+        }
+
+        let (pasv_code, pasv_msg) = self.command("PASV", cancel).await?;
+        if pasv_code != 227 {
+            return Err(MhsError::Io(io::Error::other(format!(
+                "FTP PASV failed ({pasv_code}): {pasv_msg}"
+            ))));
+        }
+        let (pasv_ip, pasv_port) = parse_pasv_response(&pasv_msg)?;
+        if pasv_ip.is_unspecified() {
+            return Err(MhsError::SsrfBlocked(
+                "FTP PASV returned unspecified IP 0.0.0.0".into(),
+            ));
+        }
+
+        let ip_addr = IpAddr::V4(pasv_ip);
+        if !self.peer_ip.is_loopback() && ip_addr.is_loopback() {
+            return Err(MhsError::SsrfBlocked(format!(
+                "blocked FTP PASV loopback bounce {pasv_ip} from remote control peer {}",
+                self.peer_ip
+            )));
+        }
+        // Validate PASV IP through HickorySsrfResolver (SSRF policy + LoopbackPolicy + VPN NIC family check)
+        self.policy
+            .resolver()
+            .resolve_ips_for_host(&pasv_ip.to_string())
+            .await?;
+
+        if let Some(ref b) = self.binding
+            && !b.supports_family(IpFamily::V4)
+        {
+            return Err(MhsError::VpnKillSwitch(format!(
+                "VPN kill-switch blocked PASV IPv4 endpoint {}: bound adapter '{}' lacks IPv4",
+                pasv_ip, b.adapter_name
+            )));
+        }
+
+        Ok(SocketAddr::new(ip_addr, pasv_port))
+    }
+
+    async fn send_active_port_cmd(
+        &mut self,
+        local_port: u16,
+        cancel: &CancellationToken,
+    ) -> MhsResult<()> {
+        let proto = match self.local_ip {
+            IpAddr::V4(_) => 1,
+            IpAddr::V6(_) => 2,
+        };
+        let (eprt_code, eprt_msg) = self
+            .command(
+                &format!("EPRT |{proto}|{}|{local_port}|", self.local_ip),
+                cancel,
+            )
+            .await?;
+        if eprt_code == 200 {
+            return Ok(());
+        }
+        if let IpAddr::V4(v4) = self.local_ip
+            && matches!(eprt_code, 500 | 501 | 502 | 504)
+        {
+            let [a, b, c, d] = v4.octets();
+            let p1 = local_port >> 8;
+            let p2 = local_port & 0xFF;
+            let (pc, pm) = self
+                .command(&format!("PORT {a},{b},{c},{d},{p1},{p2}"), cancel)
+                .await?;
+            if pc == 200 {
+                return Ok(());
+            }
+            return Err(MhsError::Io(io::Error::other(format!(
+                "FTP PORT failed ({pc}): {pm}"
+            ))));
+        }
+        Err(MhsError::Io(io::Error::other(format!(
+            "FTP EPRT failed ({eprt_code}): {eprt_msg}"
+        ))))
+    }
+
+    async fn finish_retr_reply(&mut self, cancel: &CancellationToken) -> MhsResult<()> {
+        let (code, msg) = self.read_reply(cancel).await?;
+        if (200..300).contains(&code) {
+            Ok(())
+        } else {
+            Err(MhsError::Io(io::Error::other(format!(
+                "FTP transfer completion failed ({code}): {msg}"
+            ))))
+        }
+    }
+
+    async fn quit(&mut self) -> MhsResult<()> {
+        let _ = self.reader.get_mut().write_all(b"QUIT\r\n").await;
+        let _ = self.reader.get_mut().flush().await;
+        Ok(())
+    }
+
+    async fn command(&mut self, cmd: &str, cancel: &CancellationToken) -> MhsResult<(u16, String)> {
+        validate_ftp_command_token("FTP command", cmd)?;
+        let line = format!("{cmd}\r\n");
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+            res = tokio::time::timeout(FTP_IO_TIMEOUT, self.reader.get_mut().write_all(line.as_bytes())) => {
+                res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP command write timed out")))??
+            }
+        }
+        let _ = self.reader.get_mut().flush().await;
+        self.read_reply(cancel).await
+    }
+
+    async fn read_reply(&mut self, cancel: &CancellationToken) -> MhsResult<(u16, String)> {
+        let mut lines_read = 0usize;
+        let mut expected_code: Option<[u8; 3]> = None;
+        let mut body = String::new();
+
+        loop {
+            lines_read += 1;
+            if lines_read > MAX_FTP_REPLY_LINES {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "FTP reply exceeded maximum line count",
+                )));
+            }
+            let mut raw_line = String::new();
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(MhsError::Cancelled),
+                res = tokio::time::timeout(FTP_IO_TIMEOUT, self.reader.read_line(&mut raw_line)) => {
+                    res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP reply read timed out")))??
+                }
+            };
+            if n == 0 {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "FTP server closed control connection",
+                )));
+            }
+            if raw_line.len() > MAX_FTP_REPLY_LINE_BYTES {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "FTP reply line exceeded 8 KiB cap",
+                )));
+            }
+            let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+            let bytes = trimmed.as_bytes();
+
+            if let Some(code_bytes) = expected_code {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                if bytes.len() >= 4 && bytes[..3] == code_bytes && bytes[3] == b' ' {
+                    body.push_str(trimmed[4..].trim());
+                    let code_num = std::str::from_utf8(&code_bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    return Ok((code_num, body));
+                }
+                body.push_str(trimmed);
+                continue;
+            }
+
+            if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+                return Err(MhsError::Io(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("malformed FTP reply line: {trimmed:?}"),
+                )));
+            }
+            let code_bytes = [bytes[0], bytes[1], bytes[2]];
+            let code_num = std::str::from_utf8(&code_bytes)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+
+            if bytes.len() >= 4 && bytes[3] == b'-' {
+                expected_code = Some(code_bytes);
+                body.push_str(trimmed[4..].trim());
+            } else {
+                let text = if bytes.len() > 4 {
+                    trimmed[4..].trim().to_string()
+                } else {
+                    String::new()
+                };
+                return Ok((code_num, text));
+            }
+        }
+    }
+}
+
+async fn upgrade_to_tls(
+    stream: TcpStream,
+    host: &str,
+    custom_ca_cert: Option<&native_tls::Certificate>,
+) -> MhsResult<TlsStream<TcpStream>> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(cert) = custom_ca_cert {
+        builder.add_root_certificate(cert.clone());
+    }
+    let native = builder
+        .build()
+        .map_err(|e| MhsError::Internal(format!("SChannel TLS builder failed: {e}")))?;
+    let connector = tokio_native_tls::TlsConnector::from(native);
+    connector
+        .connect(host, stream)
+        .await
+        .map_err(|e| MhsError::Io(io::Error::other(format!("FTPS TLS handshake failed: {e}"))))
+}
+
+fn resolve_ftp_credentials(
+    parsed: &Url,
+    item: Option<&DownloadItem>,
+    cfg: &AppConfig,
+) -> MhsResult<(String, String)> {
+    let mut user = item.map(|i| i.auth_user.clone()).unwrap_or_default();
+    let mut pass = item
+        .map(|i| i.auth_password.expose().to_string())
+        .unwrap_or_default();
+
+    if user.trim().is_empty() && !parsed.username().is_empty() {
+        user = percent_decode_str(parsed.username());
+        if let Some(pw) = parsed.password() {
+            pass = percent_decode_str(pw);
+        }
+    }
+
+    if user.trim().is_empty()
+        && let Some((saved_user, saved_pass)) = find_site_credential_for_url(parsed, cfg)
+    {
+        user = saved_user;
+        pass = saved_pass;
+    }
+
+    if user.trim().is_empty() {
+        user = "anonymous".to_string();
+        if pass.is_empty() {
+            pass = "anonymous@example.com".to_string();
+        }
+    }
+
+    validate_ftp_command_token("FTP username", &user)?;
+    validate_ftp_command_token("FTP password", &pass)?;
+    Ok((user, pass))
+}
+
+fn find_site_credential_for_url(target: &Url, cfg: &AppConfig) -> Option<(String, String)> {
+    let target_host = target.host_str()?.to_ascii_lowercase();
+    let target_scheme = target.scheme().to_ascii_lowercase();
+    let target_path = if target.path().is_empty() {
+        "/"
+    } else {
+        target.path()
+    }
+    .to_ascii_lowercase();
+
+    for cred in &cfg.site_logins {
+        let mut pat = cred.server_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        let mut required_scheme = "";
+        for prefix in ["https://", "http://", "ftps://", "ftp://"] {
+            if let Some(rest) = pat.strip_prefix(prefix) {
+                required_scheme = &prefix[..prefix.len() - 3];
+                pat = rest.to_string();
+                break;
+            }
+        }
+        if !required_scheme.is_empty() && required_scheme != target_scheme {
+            continue;
+        }
+        let (mut pat_host, pat_path) = match pat.split_once('/') {
+            Some((h, p)) => (h.trim_end_matches(':').to_string(), format!("/{p}")),
+            None => (pat.trim_end_matches(':').to_string(), String::new()),
+        };
+        if let Some(colon) = pat_host.rfind(':')
+            && !pat_host.contains(']')
+            && let Ok(explicit_port) = pat_host[colon + 1..].parse::<u16>()
+        {
+            if target.port_or_known_default() != Some(explicit_port) {
+                continue;
+            }
+            pat_host.truncate(colon);
+        }
+        if pat_host.is_empty() {
+            continue;
+        }
+        let host_matches = if let Some(suffix) = pat_host.strip_prefix('*') {
+            target_host.ends_with(suffix)
+                || target_host == suffix.trim_start_matches('.')
+                || wildcard_matches(&target_host, &pat_host)
+        } else {
+            target_host == pat_host
+        };
+        if !host_matches {
+            continue;
+        }
+        if !pat_path.is_empty() && pat_path != "/" {
+            let norm = pat_path.trim_end_matches('/');
+            if target_path != norm && !target_path.starts_with(&format!("{norm}/")) {
+                continue;
+            }
+        }
+        return Some((cred.user_name.clone(), cred.password.expose().to_string()));
+    }
+    None
+}
+
+fn remote_ftp_path(parsed: &Url) -> MhsResult<String> {
+    let decoded = percent_decode_str(parsed.path());
+    validate_ftp_command_token("FTP path", &decoded)?;
+    let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
+    if trimmed.is_empty() {
+        return Err(MhsError::InvalidUrl(
+            "FTP URL missing remote file path".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_mdtm_http_date(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?.trim();
+    let base14 = token.split('.').next()?.trim();
+    if base14.len() != 14 {
+        return None;
+    }
+    let dt = NaiveDateTime::parse_from_str(base14, "%Y%m%d%H%M%S").ok()?;
+    Some(dt.and_utc().format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
