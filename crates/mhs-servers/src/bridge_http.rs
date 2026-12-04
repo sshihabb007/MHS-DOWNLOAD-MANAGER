@@ -110,6 +110,33 @@ pub struct YouTubeResolvedStream {
     pub audio_companion_bytes: i64,
 }
 
+impl From<mhs_app::YouTubeResolvedStream> for YouTubeResolvedStream {
+    fn from(s: mhs_app::YouTubeResolvedStream) -> Self {
+        Self {
+            itag: s.itag,
+            url: s.url,
+            mime_type: s.mime_type,
+            codecs: s.codecs,
+            ext: s.ext,
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            resolution: s.resolution,
+            track_role: s.track_role,
+            has_video: s.has_video,
+            has_audio: s.has_audio,
+            size_bytes: s.size_bytes,
+            bitrate: s.bitrate,
+            is_original_audio: s.is_original_audio,
+            is_drc_audio: s.is_drc_audio,
+            is_hdr: s.is_hdr,
+            user_agent: s.user_agent,
+            audio_companion_url: s.audio_companion_url,
+            audio_companion_bytes: s.audio_companion_bytes,
+        }
+    }
+}
+
 /// Reply payload for `/shihab/yt-streams` matching C# `ShihabYouTubeStreamsReplyDto`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +148,20 @@ pub struct YouTubeStreamsReply {
     pub client_used: String,
     pub error: String,
     pub streams: Vec<YouTubeResolvedStream>,
+}
+
+impl From<mhs_app::YouTubeStreamsReply> for YouTubeStreamsReply {
+    fn from(r: mhs_app::YouTubeStreamsReply) -> Self {
+        Self {
+            ok: r.ok,
+            video_id: r.video_id,
+            title: r.title,
+            duration_sec: r.duration_sec,
+            client_used: r.client_used,
+            error: r.error,
+            streams: r.streams.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 /// Wire payload for `POST /shihab/capture` matching C# `ShihabCapturedLinkDto`.
@@ -1642,13 +1683,17 @@ async fn route_yt_streams(
         return (status, serialize_json_or_fallback(&reply)).into_response();
     }
 
-    let reply = YouTubeStreamsReply {
-        ok: false,
-        video_id,
-        error: "YouTube InnerTube resolver is not configured in this build phase".to_string(),
-        ..Default::default()
+    let reply: YouTubeStreamsReply = state
+        .kernel
+        .resolve_youtube_streams(&video_id, &visitor_data, force)
+        .await
+        .into();
+    let status = if reply.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
     };
-    (StatusCode::BAD_REQUEST, serialize_json_or_fallback(&reply)).into_response()
+    (status, serialize_json_or_fallback(&reply)).into_response()
 }
 
 async fn route_video_info(State(state): State<Arc<BridgeState>>, body: Bytes) -> impl IntoResponse {
@@ -1680,10 +1725,25 @@ async fn route_video_info(State(state): State<Arc<BridgeState>>, body: Bytes) ->
         }
     }
 
-    json_value_reply(
-        StatusCode::BAD_REQUEST,
-        &json!({"ok": false, "error": "Unable to probe video metadata"}),
-    )
+    match state
+        .kernel
+        .query_video_or_playlist_info(parsed.as_str(), is_playlist)
+        .await
+    {
+        Ok(summary) => json_value_reply(StatusCode::OK, &summary),
+        Err(err) => {
+            let msg = err.to_string();
+            let effective = if msg.trim().is_empty() {
+                "Unable to probe video metadata".to_string()
+            } else {
+                msg
+            };
+            json_value_reply(
+                StatusCode::BAD_REQUEST,
+                &json!({"ok": false, "error": effective}),
+            )
+        }
+    }
 }
 
 fn automation_api_disabled_response() -> axum::response::Response {

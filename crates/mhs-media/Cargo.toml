@@ -10,7 +10,9 @@ mhs-win32.workspace = true
 mhs-storage.workspace = true
 mhs-net.workspace = true
 mhs-muxer.workspace = true
+bytes.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,3 +26,6 @@ subtle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+axum.workspace = true
+zip.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

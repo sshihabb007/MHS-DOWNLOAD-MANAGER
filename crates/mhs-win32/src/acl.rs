@@ -10,15 +10,18 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid,
-    GetTokenInformation, InitializeSecurityDescriptor, IsValidSid, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CONTAINER_INHERIT_ACE,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, GetTokenInformation, InitializeSecurityDescriptor, IsValidSid,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -419,6 +422,140 @@ pub fn get_windows_user_name() -> Win32Result<String> {
         }
         return Err(Win32Error::from_win32_code("GetUserNameW", err));
     }
+}
+
+struct LocalFreeSd(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalFreeSd {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW` via `LocalAlloc`.
+            unsafe {
+                LocalFree(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+struct LocalFreeWide(*mut u16);
+
+impl Drop for LocalFreeWide {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW` via `LocalAlloc`.
+            unsafe {
+                LocalFree(self.0.cast());
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+/// Snapshot of a filesystem object's protected DACL state and ACE SID/mask list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaclInspection {
+    pub is_protected: bool,
+    pub aces: Vec<(String, u32)>,
+    pub current_user_sid: String,
+}
+
+fn sid_ptr_to_string(sid: PSID) -> Win32Result<String> {
+    let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid` is a valid Win32 SID pointer; output is freed via `LocalFreeWide`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_str_ptr) } == 0 {
+        return Err(Win32Error::from_last_error("ConvertSidToStringSidW"));
+    }
+    let _guard = LocalFreeWide(sid_str_ptr);
+    if sid_str_ptr.is_null() {
+        return Err(Win32Error::InvalidHandle("ConvertSidToStringSidW"));
+    }
+    let mut len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` guarantees NUL termination.
+    unsafe {
+        while *sid_str_ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: `sid_str_ptr` contains `len` readable UTF-16 code units.
+    let slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, len) };
+    Ok(String::from_utf16_lossy(slice))
+}
+
+/// Inspects the DACL control flag (`SE_DACL_PROTECTED`) and allowed SID/access-mask entries of `path`.
+pub fn inspect_file_dacl(path: &Path) -> Win32Result<DaclInspection> {
+    let user_sid_words = current_process_user_sid()?;
+    let current_user_sid = sid_ptr_to_string(user_sid_words.as_ptr() as PSID)?;
+
+    let path_wide = path_to_wide_null(path)?;
+    let mut pdacl: *mut ACL = ptr::null_mut();
+    let mut psd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+
+    // SAFETY: `path_wide` is NUL-terminated UTF-16; `psd` is wrapped in `LocalFreeSd`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut pdacl,
+            ptr::null_mut(),
+            &mut psd,
+        )
+    };
+    let _sd_guard = LocalFreeSd(psd);
+    if status != ERROR_SUCCESS {
+        return Err(Win32Error::from_win32_code("GetNamedSecurityInfoW", status));
+    }
+
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    // SAFETY: `psd` is valid for reading its security descriptor control bits.
+    if unsafe { GetSecurityDescriptorControl(psd, &mut control, &mut revision) } == 0 {
+        return Err(Win32Error::from_last_error("GetSecurityDescriptorControl"));
+    }
+    if pdacl.is_null() {
+        return Err(Win32Error::InvalidHandle("GetNamedSecurityInfoW(DACL)"));
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: `size_info` matches `AclSizeInformation`.
+    let ok_acl = unsafe {
+        GetAclInformation(
+            pdacl,
+            (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    if ok_acl == 0 {
+        return Err(Win32Error::from_last_error("GetAclInformation"));
+    }
+
+    let mut aces = Vec::with_capacity(size_info.AceCount as usize);
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        // SAFETY: `idx < size_info.AceCount` within valid `pdacl`.
+        if unsafe { GetAce(pdacl, idx, &mut ace_ptr) } == 0 {
+            return Err(Win32Error::from_last_error("GetAce"));
+        }
+        // SAFETY: ACE header verified within ACL bounds.
+        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+        let sid_string = sid_ptr_to_string(sid_ptr)?;
+        aces.push((sid_string, ace.Mask));
+    }
+
+    Ok(DaclInspection {
+        is_protected: (control & SE_DACL_PROTECTED) != 0,
+        aces,
+        current_user_sid,
+    })
 }
 
 /// Returns `%LOCALAPPDATA%` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)` with no trailing backslash.

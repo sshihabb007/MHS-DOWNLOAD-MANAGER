@@ -1,25 +1,30 @@
 use std::ffi::OsString;
+use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_WRITE, GetLastError,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW,
-    GetFileAttributesW, GetFullPathNameW, GetLongPathNameW, GetVolumeInformationW,
-    INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, RemoveDirectoryW, SetFileAttributesW, WriteFile,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileAttributeTagInfo, GetDiskFreeSpaceExW,
+    GetFileAttributesW, GetFileInformationByHandleEx, GetFullPathNameW, GetLongPathNameW,
+    GetVolumeInformationW, INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    RemoveDirectoryW, SetFileAttributesW, WriteFile,
 };
 
 use crate::error::{
     OwnedHandle, Win32Error, Win32Result, path_to_wide_null, strip_non_unc_verbatim_str,
     wide_slice_to_string,
 };
+use crate::process::disable_handle_inheritance;
 
 /// Minimum free disk margin required after allocating `required_bytes` (128 MiB).
 pub const DISK_SAFETY_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
@@ -569,6 +574,85 @@ pub fn check_disk_preflight(dir: &Path, required_bytes: u64) -> Win32Result<Disk
         total_bytes,
         free_bytes,
     })
+}
+
+/// Opens an existing regular file read-only with `FILE_SHARE_READ` ONLY (denying concurrent
+/// writes, renames, and deletes) and `bInheritHandle = FALSE` / cleared `HANDLE_FLAG_INHERIT`,
+/// refusing any reparse point or directory along the path or at the leaf (`SEC-10` TOCTOU pinning).
+pub fn open_pinned_read_only_no_inherit(path: &Path) -> Win32Result<File> {
+    if has_reparse_point_in_path(path) {
+        return Err(Win32Error::ReparsePointDetected(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    let path_wide = path_to_wide_null(path)?;
+
+    // SAFETY: `path_wide` is NUL-terminated UTF-16. `lpSecurityAttributes` is NULL (non-inheritable),
+    // `dwShareMode` is strictly `FILE_SHARE_READ` (denies concurrent write/rename/delete), and
+    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following a leaf symlink/reparse point.
+    let raw = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    let owned = match OwnedHandle::new("CreateFileW(pinned_read_only)", raw) {
+        Ok(h) => h,
+        Err(err) => {
+            // Without `FILE_FLAG_BACKUP_SEMANTICS`, opening a directory fails with `ERROR_ACCESS_DENIED`.
+            // Report a clear `PathUnsafe` error when the path resolves to a directory.
+            // SAFETY: `path_wide` is NUL-terminated UTF-16.
+            let attrs = unsafe { GetFileAttributesW(path_wide.as_ptr()) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return Err(Win32Error::PathUnsafe(format!(
+                    "pinned path is a directory, not a regular file: {}",
+                    path.display()
+                )));
+            }
+            return Err(err);
+        }
+    };
+
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: `tag_info` matches `FileAttributeTagInfo` for `GetFileInformationByHandleEx`.
+    let info_ok = unsafe {
+        GetFileInformationByHandleEx(
+            owned.as_raw(),
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if info_ok == 0 {
+        return Err(Win32Error::from_last_error(
+            "GetFileInformationByHandleEx(FileAttributeTagInfo)",
+        ));
+    }
+    if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(Win32Error::ReparsePointDetected(
+            path.to_string_lossy().into_owned(),
+        ));
+    }
+    if (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(Win32Error::PathUnsafe(format!(
+            "pinned path is a directory, not a regular file: {}",
+            path.display()
+        )));
+    }
+
+    disable_handle_inheritance(owned.as_raw() as isize)?;
+
+    // SAFETY: `owned.into_raw()` transfers unique ownership of a verified, non-inheritable,
+    // read-only pinned file handle into `std::fs::File`.
+    Ok(unsafe { File::from_raw_handle(owned.into_raw() as RawHandle) })
 }
 
 /// Queries available free bytes for the calling user on `dir`'s volume.

@@ -18,7 +18,8 @@ use mhs_win32::error::Win32Error;
 use mhs_win32::fs_ops::{
     DISK_SAFETY_MARGIN_BYTES, FAT32_MAX_FILE_SIZE_BYTES, check_disk_preflight,
     get_long_path_no_verbatim, has_reparse_point_in_path, move_file_atomic, move_file_no_replace,
-    safe_delete_dir_no_follow, strip_verbatim_prefix, write_zone_identifier,
+    open_pinned_read_only_no_inherit, safe_delete_dir_no_follow, strip_verbatim_prefix,
+    write_zone_identifier,
 };
 use mhs_win32::mutex::{
     INSTALLER_ACTIVE_MUTEX_NAME, InstanceMutex, acquire_installer_mutex, is_installer_mutex_active,
@@ -1368,4 +1369,55 @@ fn watchdog_heartbeat_mapping_scrubber_and_dirty_exit() {
     assert!(log_path.exists());
     let log_text = std::fs::read_to_string(&log_path).unwrap();
     assert!(log_text.contains("0x00000007"));
+}
+
+#[test]
+fn open_pinned_read_only_no_inherit_blocks_write_delete_and_junctions() {
+    use std::io::Read as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let payload_path = tmp.path().join("pinned.exe");
+    std::fs::write(&payload_path, b"MZ-PINNED-PAYLOAD").unwrap();
+
+    let mut pinned = open_pinned_read_only_no_inherit(&payload_path).expect("pin regular file");
+    let raw = pinned.as_raw_handle() as isize;
+    assert!(
+        !is_handle_inheritable(raw).expect("is_handle_inheritable"),
+        "pinned handle MUST be non-inheritable"
+    );
+
+    let mut read_back = Vec::new();
+    pinned.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, b"MZ-PINNED-PAYLOAD");
+
+    // Write, rename, and delete MUST all fail while pinned read-only handle is held.
+    assert!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&payload_path)
+            .is_err()
+    );
+    assert!(std::fs::rename(&payload_path, tmp.path().join("renamed.exe")).is_err());
+    assert!(std::fs::remove_file(&payload_path).is_err());
+
+    drop(pinned);
+    std::fs::remove_file(&payload_path).expect("delete succeeds once pin handle drops");
+
+    // Directory & junction rejection
+    let dir = tmp.path().join("subdir");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(matches!(
+        open_pinned_read_only_no_inherit(&dir),
+        Err(Win32Error::PathUnsafe(_))
+    ));
+
+    let junc = tmp.path().join("pinned_junc");
+    create_junction(&junc, &dir);
+    let target_in_dir = dir.join("secret.bin");
+    std::fs::write(&target_in_dir, b"abc").unwrap();
+    assert!(matches!(
+        open_pinned_read_only_no_inherit(&junc.join("secret.bin")),
+        Err(Win32Error::ReparsePointDetected(_))
+    ));
 }

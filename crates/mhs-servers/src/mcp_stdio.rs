@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mhs_app::try_validate_local_torrent_file_path;
+use mhs_app::{
+    check_for_updates_blocking, inspect_torrent_target_blocking, probe_video_info_blocking,
+    try_validate_local_torrent_file_path,
+};
 use mhs_core::error::MhsResult;
 use mhs_core::format::format_bytes;
 use mhs_core::models::{AppConfig, CategoryRule, DownloadItem, DownloadStatus};
@@ -21,7 +24,6 @@ use serde_json::{Value, json};
 
 use crate::bridge_http::validate_external_http_url;
 use crate::native_host::http_loopback_request;
-use crate::remote_ui::inspect_bencode_torrent_bytes;
 
 /// Maximum accepted JSON-RPC line length in characters (`2,097,152`).
 pub const MAX_MCP_LINE_CHARS: usize = 2_097_152;
@@ -33,7 +35,6 @@ pub const MCP_SERVER_NAME: &str = "mhs-download-manager-mcp";
 pub const COMPATIBLE_YTDLP_FORMAT: &str = "bv*[vcodec^=avc]+ba[acodec^=mp4a]/b[ext=mp4]/b";
 
 const LIVE_BRIDGE_TIMEOUT: Duration = Duration::from_millis(2500);
-const MAX_LOCAL_TORRENT_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Optional Phase 5 hook for probing video or playlist metadata (`url`, `is_playlist`).
 pub type McpVideoInfoFn = Arc<dyn Fn(&str, bool) -> Result<String, String> + Send + Sync>;
@@ -629,8 +630,10 @@ fn execute_mcp_tool_call(
                 }
                 Err(_) => {}
             }
-            "Error: Video metadata probing requires Phase 5 mhs-media helper integration."
-                .to_string()
+            match probe_video_info_blocking(&store, &cfg, safe_url.as_str(), is_playlist) {
+                Ok(val) => val.to_string(),
+                Err(err) => format!("Error: {err}"),
+            }
         }
         "torrent_info" => {
             let target = json_str(args, "target")
@@ -646,7 +649,7 @@ fn execute_mcp_tool_call(
                     Err(e) => format!("Error: {e}"),
                 };
             }
-            match inspect_local_torrent_summary(target) {
+            match inspect_torrent_target_blocking(&cfg, target) {
                 Ok(meta) => format!(
                     "Name: {}\nInfoHash: {}\nTotalSize: {}\nFiles: {}",
                     meta.name,
@@ -664,10 +667,15 @@ fn execute_mcp_tool_call(
                     Err(e) => format!("Update check failed: {e}"),
                 };
             }
-            format!(
-                "Update check requires Phase 5 mhs-media updater integration (current version: v{}).",
-                env!("CARGO_PKG_VERSION")
-            )
+            match check_for_updates_blocking(&cfg, false) {
+                Ok(res) if !res.ok => format!("Update check failed: {}", res.error_message),
+                Ok(res) if res.update_available => format!(
+                    "Update available: v{} (installed: v{}) — {}",
+                    res.latest_version, res.current_version, res.html_url
+                ),
+                Ok(res) => format!("Up to date (v{}).", res.current_version),
+                Err(err) => format!("Update check failed: {err}"),
+            }
         }
         _ => format!("Unknown tool: {tool_name}"),
     }
@@ -732,22 +740,6 @@ fn probe_single_url_summary(url: &str, cfg: &AppConfig) -> String {
         Ok(summary) => summary,
         Err(e) => format!("Probe error: {e}"),
     }
-}
-
-pub(crate) fn inspect_local_torrent_summary(
-    target: &str,
-) -> Result<crate::remote_ui::BencodeTorrentInfo, String> {
-    let Some(valid_path) = try_validate_local_torrent_file_path(target) else {
-        return Err(
-            "Torrent/magnet remote inspection requires Phase 5 mhs-torrent integration (only local .torrent files are supported offline).".to_string(),
-        );
-    };
-    let meta = std::fs::metadata(&valid_path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_LOCAL_TORRENT_READ_BYTES {
-        return Err("Local .torrent file exceeds 32 MiB limit.".to_string());
-    }
-    let bytes = std::fs::read(&valid_path).map_err(|e| e.to_string())?;
-    inspect_bencode_torrent_bytes(&bytes)
 }
 
 // ---------------------------------------------------------------------------

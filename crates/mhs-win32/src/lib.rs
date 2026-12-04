@@ -26,8 +26,9 @@ pub use error::{Win32Error, Win32Result};
 pub use fs_ops::{
     DISK_SAFETY_MARGIN_BYTES, DiskInfo, FAT32_MAX_FILE_SIZE_BYTES, check_disk_preflight,
     get_available_disk_bytes, get_long_path_no_verbatim, has_reparse_point_in_path,
-    move_file_atomic, move_file_no_replace, safe_delete_dir_no_follow, schedule_delete_on_reboot,
-    strip_verbatim_prefix, write_zone_identifier,
+    move_file_atomic, move_file_no_replace, open_pinned_read_only_no_inherit,
+    safe_delete_dir_no_follow, schedule_delete_on_reboot, strip_verbatim_prefix,
+    write_zone_identifier,
 };
 pub use mutex::{
     INSTALLER_ACTIVE_MUTEX_NAME, InstallerMutexGuard, InstanceMutex, acquire_installer_mutex,
@@ -58,8 +59,8 @@ pub use shell_link::{
 
 #[cfg(feature = "full")]
 pub use acl::{
-    apply_restricted_dir_acl, apply_restricted_file_acl, create_restricted_file,
-    get_local_app_data_dir, get_netbios_computer_name, get_windows_user_name,
+    DaclInspection, apply_restricted_dir_acl, apply_restricted_file_acl, create_restricted_file,
+    get_local_app_data_dir, get_netbios_computer_name, get_windows_user_name, inspect_file_dacl,
 };
 #[cfg(feature = "full")]
 pub use dpapi::{dpapi_protect, dpapi_unprotect};

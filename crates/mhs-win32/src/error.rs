@@ -128,7 +128,6 @@ impl OwnedHandle {
     }
 
     /// Transfers ownership of the raw handle out without calling `CloseHandle`.
-    #[cfg(feature = "full")]
     pub(crate) fn into_raw(self) -> HANDLE {
         let h = self.0;
         std::mem::forget(self);

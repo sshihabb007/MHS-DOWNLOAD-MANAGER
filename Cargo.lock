@@ -1368,6 +1368,8 @@ dependencies = [
 name = "mhs-media"
 version = "2.0.0"
 dependencies = [
+ "axum",
+ "bytes",
  "chrono",
  "mhs-core",
  "mhs-muxer",
@@ -1383,8 +1385,10 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

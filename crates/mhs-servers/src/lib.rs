@@ -35,6 +35,7 @@ pub use native_host::{
     INSTALLER_UPDATING_MESSAGE, MAX_NATIVE_MESSAGE_BYTES, NativeBoolProbeFn, NativeHostOptions,
     NativeInstanceProbeFn, NativeLauncherFn, NativeYtStreamsFn, handle_native_frame,
     run_native_messaging_loop, run_native_messaging_loop_with_io,
+    run_native_messaging_loop_with_options,
 };
 pub use remote_ui::{
     DEFAULT_REMOTE_UI_PORT, MAX_CONCURRENT_REMOTE_CONNECTIONS, MAX_PAIR_ATTEMPTS_PER_MINUTE,

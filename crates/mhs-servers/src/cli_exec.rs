@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use mhs_app::{CliCommand, CliSubcommand, ParsedCliArgs};
+use mhs_app::{
+    CliCommand, CliSubcommand, ParsedCliArgs, check_for_updates_blocking, create_torrent_blocking,
+    download_verify_and_apply_update_blocking, inspect_torrent_target_blocking,
+    install_media_helper_blocking, probe_video_info_blocking,
+};
 use mhs_core::error::MhsResult;
 use mhs_core::format::format_bytes;
 use mhs_engine::MAIN_QUEUE_NAME;
@@ -15,8 +19,8 @@ use crate::mcp_stdio::{
     ActionDispatchResult, COMPATIBLE_YTDLP_FORMAT, DispatchAddInput, McpCheckUpdatesFn,
     McpTorrentInfoFn, McpVideoInfoFn, apply_action_live_or_offline, build_offline_status_rows_json,
     build_status_query_string, extract_error_or_fallback, filter_offline_items,
-    inspect_local_torrent_summary, is_allowed_target_for_kind, is_magnet_or_torrent_input,
-    queue_or_dispatch_item, resolve_effective_bridge_port, try_call_live_bridge,
+    is_allowed_target_for_kind, is_magnet_or_torrent_input, queue_or_dispatch_item,
+    resolve_effective_bridge_port, try_call_live_bridge,
 };
 use crate::remote_ui::{get_primary_lan_ip, is_pairing_code_valid_not_expired, render_qr_unicode};
 
@@ -219,11 +223,16 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                 }
                 Err(_) => {}
             }
-            writeln!(
-                err_out,
-                "Video metadata probing requires Phase 5 mhs-media helper integration."
-            )?;
-            Ok(1)
+            match probe_video_info_blocking(&store, &cfg, safe_url.as_str(), is_playlist) {
+                Ok(val) => {
+                    writeln!(out, "{val}")?;
+                    Ok(0)
+                }
+                Err(e) => {
+                    writeln!(err_out, "{e}")?;
+                    Ok(1)
+                }
+            }
         }
         CliSubcommand::TorrentInfo => {
             let Some(target) = cmd.args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
@@ -246,7 +255,7 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                     }
                 }
             }
-            match inspect_local_torrent_summary(target) {
+            match inspect_torrent_target_blocking(&cfg, target) {
                 Ok(meta) => {
                     if cmd.output_json {
                         writeln!(
@@ -321,11 +330,20 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                     }
                 }
             }
-            writeln!(
-                err_out,
-                "Failed to create torrent: torrent creation requires Phase 5 mhs-torrent integration."
-            )?;
-            Ok(1)
+            match create_torrent_blocking(src, &out_file, &cfg) {
+                Ok(created) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": true, "outputPath": created}))?;
+                    } else {
+                        writeln!(out, "Created torrent: {created}")?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    writeln!(err_out, "Failed to create torrent: {e}")?;
+                    Ok(1)
+                }
+            }
         }
         CliSubcommand::InstallYtdlp
         | CliSubcommand::InstallFfmpeg
@@ -352,13 +370,20 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                     }
                 }
             }
-            writeln!(
-                err_out,
-                "Helper installation for '{tool}' requires Phase 5 mhs-media integration."
-            )?;
-            Ok(1)
+            match install_media_helper_blocking(&store, &cfg, tool) {
+                Ok(msg) => {
+                    if !msg.is_empty() {
+                        writeln!(out, "{msg}")?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    writeln!(err_out, "{e}")?;
+                    Ok(1)
+                }
+            }
         }
-        CliSubcommand::CheckUpdate | CliSubcommand::CheckUpdates | CliSubcommand::Update => {
+        CliSubcommand::CheckUpdate | CliSubcommand::CheckUpdates => {
             if let Some(ref hook) = options.check_updates_hook {
                 match hook() {
                     Ok(msg) => {
@@ -387,24 +412,116 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
                     }
                 }
             }
-            let msg = format!(
-                "Auto-updater requires Phase 5 mhs-media integration (installed: v{}).",
-                env!("CARGO_PKG_VERSION")
-            );
-            if cmd.output_json {
-                writeln!(
-                    out,
-                    "{}",
-                    json!({
-                        "ok": false,
-                        "currentVersion": env!("CARGO_PKG_VERSION"),
-                        "error": msg,
-                    })
-                )?;
-            } else {
-                writeln!(err_out, "{msg}")?;
+            match check_for_updates_blocking(&cfg, true) {
+                Ok(res) => {
+                    cfg.last_update_check_utc = Utc::now().to_rfc3339();
+                    let _ = store.save_config(&cfg);
+                    if !res.ok {
+                        if cmd.output_json {
+                            writeln!(out, "{}", json!({"ok": false, "error": res.error_message}))?;
+                        } else {
+                            writeln!(err_out, "Update check failed: {}", res.error_message)?;
+                        }
+                        return Ok(1);
+                    }
+                    if cmd.output_json {
+                        let asset_name = res
+                            .primary_asset
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .unwrap_or_default();
+                        let asset_url = res
+                            .primary_asset
+                            .as_ref()
+                            .map(|a| a.browser_download_url.clone())
+                            .unwrap_or_default();
+                        writeln!(
+                            out,
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "updateAvailable": res.update_available,
+                                "currentVersion": res.current_version,
+                                "latestVersion": res.latest_version,
+                                "installKind": format!("{:?}", res.install_mode),
+                                "assetName": asset_name,
+                                "assetUrl": asset_url,
+                            })
+                        )?;
+                    } else if res.update_available {
+                        let asset_name = res
+                            .primary_asset
+                            .as_ref()
+                            .map(|a| a.name.as_str())
+                            .unwrap_or("N/A");
+                        let asset_size = res.primary_asset.as_ref().map_or(0, |a| a.size);
+                        writeln!(
+                            out,
+                            "Update Available : v{} (installed: v{})",
+                            res.latest_version, res.current_version
+                        )?;
+                        writeln!(out, "Install Mode     : {:?}", res.install_mode)?;
+                        writeln!(
+                            out,
+                            "Package Asset    : {} ({})",
+                            asset_name,
+                            format_bytes(asset_size)
+                        )?;
+                        writeln!(out, "Release Page     : {}", res.html_url)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "MHS Download Manager v{} is up to date.",
+                            res.current_version
+                        )?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": false, "error": e}))?;
+                    } else {
+                        writeln!(err_out, "Update check failed: {e}")?;
+                    }
+                    Ok(1)
+                }
             }
-            Ok(1)
+        }
+        CliSubcommand::Update => {
+            if let Some(ref hook) = options.check_updates_hook {
+                match hook() {
+                    Ok(msg) => {
+                        writeln!(out, "{msg}")?;
+                        return Ok(0);
+                    }
+                    Err(e) => {
+                        writeln!(err_out, "Update failed: {e}")?;
+                        return Ok(1);
+                    }
+                }
+            }
+            let verify_only = cmd
+                .args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("--verify-only"));
+            match download_verify_and_apply_update_blocking(&store, &cfg, verify_only) {
+                Ok(msg) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": true, "message": msg}))?;
+                    } else {
+                        writeln!(out, "{msg}")?;
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cmd.output_json {
+                        writeln!(out, "{}", json!({"ok": false, "error": e}))?;
+                    } else {
+                        writeln!(err_out, "Update failed: {e}")?;
+                    }
+                    Ok(1)
+                }
+            }
         }
     }
 }

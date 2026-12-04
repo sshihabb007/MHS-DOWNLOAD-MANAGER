@@ -1260,3 +1260,154 @@ async fn round1_superseded_cancelled_transfer_cannot_overwrite_resumed_run() {
     srv.abort();
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn phase5_kernel_rss_polling_torrent_facades_and_ytdlp_wiring() {
+    use mhs_app::{create_torrent_blocking, inspect_torrent_target_blocking};
+    use mhs_core::models::RssFeedConfig;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let store = make_test_store(&tmp);
+
+    // 1. Seed a local RSS mock HTTP feed that transitions from backlog -> 1 new episode.
+    let rss_xml_initial = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test Feed</title>
+<item><title>Alpha S01E01</title><guid>ep1</guid><link>https://rss.example.invalid/alpha_s01e01.zip</link></item>
+</channel></rss>"#;
+    let rss_xml_updated = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Test Feed</title>
+<item><title>Alpha S01E01</title><guid>ep1</guid><link>https://rss.example.invalid/alpha_s01e01.zip</link></item>
+<item><title>Alpha S01E02</title><guid>ep2</guid><link>https://rss.example.invalid/alpha_s01e02.zip</link></item>
+</channel></rss>"#;
+
+    let body_state = Arc::new(std::sync::Mutex::new(rss_xml_initial.to_string()));
+    let body_srv = body_state.clone();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rss mock");
+    let port = listener.local_addr().expect("rss addr").port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let xml = body_srv.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let dl_dir = tmp.path().join("rss_dl");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir rss_dl");
+
+    let mut cfg = store.load_config().expect("load cfg");
+    cfg.rss_feeds.push(RssFeedConfig {
+        feed_id: "feed-phase5".to_string(),
+        title: "RSS Feed".to_string(),
+        feed_url: format!("http://127.0.0.1:{port}/rss.xml"),
+        filter_pattern: "*Alpha*".to_string(),
+        save_directory: dl_dir.to_string_lossy().into_owned(),
+        category_name: "General".to_string(),
+        auto_download: true,
+        check_interval_minutes: 5,
+        ..Default::default()
+    });
+    store.save_config(&cfg).expect("save rss cfg");
+
+    let kernel =
+        AppKernel::with_store(store.clone(), LoopbackPolicy::AllowLoopbackLiteral).expect("kernel");
+
+    // First poll seeds backlog cleanly without downloading historical items.
+    assert_eq!(kernel.poll_rss_feeds_once().await.expect("poll 1"), 0);
+    assert!(kernel.config_snapshot().rss_feeds[0].initial_backlog_seeded);
+
+    // Clear last_checked and serve new episode -> second poll enqueues `ep2` cleanly.
+    *body_state.lock().unwrap() = rss_xml_updated.to_string();
+    kernel
+        .modify_config(|c| {
+            c.rss_feeds[0].last_checked.clear();
+        })
+        .expect("reset last_checked");
+    assert_eq!(kernel.poll_rss_feeds_once().await.expect("poll 2"), 1);
+    let items = kernel.items_snapshot();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].url.contains("alpha_s01e02.zip"));
+
+    // 2. Real InnerTube input validation wired on AppKernel.
+    let bad_yt = kernel.resolve_youtube_streams("short", "", false).await;
+    assert!(!bad_yt.ok);
+    assert!(bad_yt.error.contains("Invalid"));
+
+    // 3. Real mhs-torrent creator + inspector facades (including magnet:? URIs).
+    let tor_src = tmp.path().join("pkg");
+    std::fs::create_dir_all(&tor_src).expect("mkdir pkg");
+    std::fs::write(tor_src.join("sample.dat"), b"phase5-torrent-payload").expect("write sample");
+    let tor_out = tmp.path().join("pkg.torrent");
+    let created = create_torrent_blocking(
+        tor_src.to_str().unwrap(),
+        tor_out.to_str().unwrap(),
+        &kernel.config_snapshot(),
+    )
+    .expect("create torrent");
+    assert_eq!(PathBuf::from(&created), tor_out);
+
+    let inspected = inspect_torrent_target_blocking(&kernel.config_snapshot(), &created)
+        .expect("inspect local .torrent");
+    assert_eq!(inspected.name, "pkg");
+    assert_eq!(inspected.files.len(), 1);
+
+    let mag_info = inspect_torrent_target_blocking(
+        &kernel.config_snapshot(),
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Fedora",
+    )
+    .expect("inspect magnet");
+    assert_eq!(mag_info.name, "Fedora");
+    assert_eq!(
+        mag_info.info_hash_hex,
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+
+    // 4. Queuing a ytdlp job without yt-dlp.exe installed fails via real MediaHelpersManager (not Phase 4 stub).
+    let mut ev_rx = kernel.subscribe_events();
+    let yt_row = kernel
+        .add_capture(AddDownloadRequest {
+            url: "https://example.com/watch?v=dQw4w9WgXcQ".into(),
+            save_directory: Some(dl_dir.to_string_lossy().into_owned()),
+            kind: Some("ytdlp".into()),
+            start_immediately: true,
+            ..Default::default()
+        })
+        .expect("queue ytdlp job");
+
+    let mut saw_real_helper_err = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(UiEvent::DownloadFailed { id, error, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            && id == yt_row.id
+        {
+            assert!(
+                !error.contains("unavailable in this build phase"),
+                "unexpected Phase 4 stub: {error}"
+            );
+            saw_real_helper_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_real_helper_err,
+        "ytdlp job should run MediaHelpersManager and report missing yt-dlp.exe"
+    );
+
+    srv.abort();
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}

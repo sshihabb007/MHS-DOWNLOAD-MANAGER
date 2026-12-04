@@ -835,6 +835,21 @@ impl MhsHttpClient {
 
     /// Executes `spec` following up to `MAX_HTTP_REDIRECTS` (10) SSRF-checked hops and stripping cross-origin secrets.
     pub async fn send(&self, spec: HttpRequestSpec) -> MhsResult<reqwest::Response> {
+        self.send_inner(spec, true).await
+    }
+
+    /// Executes a single HTTP hop for `spec` with full SSRF, NIC, PAC, and proxy policy checks
+    /// without following `30x` redirects internally (used when callers must enforce strict origin
+    /// allowlists before dialing any redirect `Location`).
+    pub async fn send_no_redirects(&self, spec: HttpRequestSpec) -> MhsResult<reqwest::Response> {
+        self.send_inner(spec, false).await
+    }
+
+    async fn send_inner(
+        &self,
+        spec: HttpRequestSpec,
+        follow_redirects: bool,
+    ) -> MhsResult<reqwest::Response> {
         let initial_uri = validate_http_only_url(&spec.url)?;
         let initial_host = initial_uri.host_str().unwrap_or("");
         self.policy.resolver.validate_target_host(initial_host)?;
@@ -911,6 +926,9 @@ impl MhsHttpClient {
                 ) {
                     continue;
                 }
+                if lower == "content-type" && current_post_body.is_none() {
+                    continue;
+                }
                 if (strip_creds || strip_auth_only)
                     && matches!(lower.as_str(), "authorization" | "referer" | "origin")
                 {
@@ -966,9 +984,11 @@ impl MhsHttpClient {
                 && spec.range.is_none_or(|(s, _)| s <= 0)
                 && let Some(ref body) = current_post_body
             {
-                req_builder = req_builder
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(body.clone());
+                if !spec.headers.contains_key(CONTENT_TYPE) {
+                    req_builder =
+                        req_builder.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+                }
+                req_builder = req_builder.body(body.clone());
             }
 
             let cur_host = current_url
@@ -1023,6 +1043,9 @@ impl MhsHttpClient {
             }
 
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if !follow_redirects {
+                    return Ok(resp);
+                }
                 if !strip_creds && !spec.omit_cookies {
                     active_cookies = merge_cookie_headers(&active_cookies, resp.headers());
                 }

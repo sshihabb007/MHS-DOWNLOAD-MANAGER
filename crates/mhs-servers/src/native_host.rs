@@ -123,10 +123,15 @@ pub fn run_native_messaging_loop(
     bridge_port: u16,
     custom_config_dir: Option<&Path>,
 ) -> MhsResult<i32> {
+    let options = NativeHostOptions::new(bridge_port, custom_config_dir.map(Path::to_path_buf));
+    run_native_messaging_loop_with_options(&options)
+}
+
+/// Runs the Chrome/Firefox Native Messaging 4-byte LE stdio loop with explicit [`NativeHostOptions`].
+pub fn run_native_messaging_loop_with_options(options: &NativeHostOptions) -> MhsResult<i32> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let options = NativeHostOptions::new(bridge_port, custom_config_dir.map(Path::to_path_buf));
-    run_native_messaging_loop_with_io(stdin.lock(), stdout.lock(), &options)
+    run_native_messaging_loop_with_io(stdin.lock(), stdout.lock(), options)
 }
 
 /// Runs the Native Messaging 4-byte LE framed JSON loop over arbitrary `Read`/`Write` streams.

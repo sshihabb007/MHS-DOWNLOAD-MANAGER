@@ -4,16 +4,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mhs_app::{AddDownloadRequest, AppKernel, LaunchMode, ParsedCliArgs, UiEvent};
+use mhs_app::{
+    AddDownloadRequest, AppKernel, LaunchMode, ParsedCliArgs, UiEvent,
+    resolve_youtube_streams_blocking,
+};
 use mhs_core::error::MhsResult;
 use mhs_servers::{
     BridgeHooks, BridgeServerOptions, Cnl2ServerOptions, DEFAULT_BRIDGE_PORT, DEFAULT_CNL2_PORT,
-    DEFAULT_REMOTE_UI_PORT, MAIN_QUEUE_NAME, RemoteUiServerOptions,
+    DEFAULT_REMOTE_UI_PORT, MAIN_QUEUE_NAME, NativeHostOptions, RemoteUiServerOptions,
     forward_cli_to_running_instance, run_cli_subcommand, run_mcp_stdio_server,
-    run_native_messaging_loop, start_bridge_server_with_options, start_cnl2_server_with_options,
-    start_remote_ui_server_with_options,
+    run_native_messaging_loop_with_options, start_bridge_server_with_options,
+    start_cnl2_server_with_options, start_remote_ui_server_with_options,
 };
 use mhs_storage::{SecretsVault, StateStore};
 use mhs_win32::{
@@ -51,7 +55,15 @@ fn run_entry() -> MhsResult<i32> {
     // 2. Native Messaging Host (runs strictly pre-Tokio, < 10 ms; never attach parent console).
     if matches!(parsed.launch_mode, LaunchMode::NativeMessagingHost) {
         let port = resolve_configured_bridge_port(custom_dir).unwrap_or(DEFAULT_BRIDGE_PORT);
-        return run_native_messaging_loop(port, custom_dir);
+        let mut opts = NativeHostOptions::new(port, custom_dir.map(Path::to_path_buf));
+        let cfg_dir_owned = parsed.custom_config_dir.clone();
+        opts.yt_streams_fallback = Some(Arc::new(move |video_id, visitor_data| {
+            let cfg = StateStore::new(cfg_dir_owned.as_deref())
+                .and_then(|s| s.load_config())
+                .unwrap_or_default();
+            resolve_youtube_streams_blocking(&cfg, video_id, visitor_data).into()
+        }));
+        return run_native_messaging_loop_with_options(&opts);
     }
 
     // 3. MCP JSON-RPC 2.0 stdio server (runs strictly pre-Tokio; never attach parent console).
@@ -208,6 +220,10 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
     let mut events_rx = kernel.subscribe_events();
     let mut scheduler_tick = tokio::time::interval(Duration::from_secs(5));
     scheduler_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut rss_tick_counter: u32 = 0;
+    let rss_polling = Arc::new(AtomicBool::new(false));
+    let mut update_tick_counter: u32 = if parsed.auto_close_ms == 0 { 4319 } else { 0 };
+    let update_polling = Arc::new(AtomicBool::new(false));
 
     let auto_close_sleep = (parsed.auto_close_ms > 0)
         .then(|| tokio::time::sleep(Duration::from_millis(u64::from(parsed.auto_close_ms))));
@@ -236,6 +252,38 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
             }
             _ = scheduler_tick.tick() => {
                 kernel.tick_scheduler();
+
+                rss_tick_counter = rss_tick_counter.saturating_add(1);
+                if rss_tick_counter >= 12
+                    && !kernel.config_snapshot().rss_feeds.is_empty()
+                    && rss_polling
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    rss_tick_counter = 0;
+                    let k = kernel.clone();
+                    let guard = rss_polling.clone();
+                    tokio::spawn(async move {
+                        let _ = k.poll_rss_feeds_once().await;
+                        guard.store(false, Ordering::Release);
+                    });
+                }
+
+                update_tick_counter = update_tick_counter.saturating_add(1);
+                if update_tick_counter >= 4320
+                    && kernel.config_snapshot().auto_check_updates
+                    && update_polling
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    update_tick_counter = 0;
+                    let k = kernel.clone();
+                    let guard = update_polling.clone();
+                    tokio::spawn(async move {
+                        let _ = k.check_for_updates(false).await;
+                        guard.store(false, Ordering::Release);
+                    });
+                }
             }
             ev = events_rx.recv() => {
                 match ev {

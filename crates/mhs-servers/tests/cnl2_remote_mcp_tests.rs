@@ -1281,11 +1281,52 @@ async fn d5_cli_31_subcommands_live_bridge_and_offline_fallback() {
 
     out.clear();
     err.clear();
-    let tcreate_cmd = CliCommand::from_raw_args(&["torrent-create".to_string(), "src".to_string()]);
+    let missing_tcreate_src = tmp.path().join("does_not_exist_torrent_src");
+    let tcreate_err_cmd = CliCommand::from_raw_args(&[
+        "torrent-create".to_string(),
+        missing_tcreate_src.to_string_lossy().into_owned(),
+    ]);
     assert_eq!(
-        run_cli_subcommand_with_io(&tcreate_cmd, &off_opts, &mut out, &mut err).unwrap(),
+        run_cli_subcommand_with_io(&tcreate_err_cmd, &off_opts, &mut out, &mut err).unwrap(),
         1
     );
+
+    let tor_src_dir = tmp.path().join("torrent_source_bundle");
+    std::fs::create_dir_all(&tor_src_dir).unwrap();
+    std::fs::write(
+        tor_src_dir.join("payload.bin"),
+        b"mhs-torrent-create-smoke-bytes",
+    )
+    .unwrap();
+    let tor_out_file = tmp.path().join("created_bundle.torrent");
+    out.clear();
+    err.clear();
+    let tcreate_ok_cmd = CliCommand::from_raw_args(&[
+        "torrent-create".to_string(),
+        tor_src_dir.to_string_lossy().into_owned(),
+        tor_out_file.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&tcreate_ok_cmd, &off_opts, &mut out, &mut err).unwrap(),
+        0,
+        "torrent-create failed: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(tor_out_file.is_file());
+    out.clear();
+    err.clear();
+    let tinfo_created_cmd = CliCommand::from_raw_args(&[
+        "torrent-info".to_string(),
+        tor_out_file.to_string_lossy().into_owned(),
+        "--json".to_string(),
+    ]);
+    assert_eq!(
+        run_cli_subcommand_with_io(&tinfo_created_cmd, &off_opts, &mut out, &mut err).unwrap(),
+        0
+    );
+    let created_info: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created_info["name"], json!("torrent_source_bundle"));
+    assert_eq!(created_info["fileCount"], json!(1));
 
     // 3. Optional end-to-end compiled `mdm.exe` smoke test when `mdm.exe` is built in target dir
     if let Some(mdm_exe) = find_compiled_mdm_exe() {
