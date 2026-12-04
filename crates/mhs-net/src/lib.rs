@@ -5,6 +5,7 @@ pub mod dns;
 pub mod geoip;
 pub mod nic_watcher;
 pub mod pac;
+mod relay;
 pub mod subprocess_proxy;
 
 pub use client::{
@@ -22,7 +23,7 @@ pub use geoip::{format_country_badge_text, lookup_geoip_code};
 pub use nic_watcher::{
     AdapterSource, IpFamily, NetworkAdapterInfo, NetworkEvent, NicBindingManager,
     ResolvedNicBinding, Win32AdapterSource, bind_socket_to_ipv4, bind_socket_to_nic,
-    dial_tcp_bound, is_any_adapter_spec, resolve_binding_from_adapters,
+    bound_socket_bind_count, dial_tcp_bound, is_any_adapter_spec, resolve_binding_from_adapters,
 };
 pub use pac::{
     MAX_PAC_BYTES, PAC_CACHE_TTL, PacEvaluator, PacRoute, evaluate_pac_find_proxy_for_url,

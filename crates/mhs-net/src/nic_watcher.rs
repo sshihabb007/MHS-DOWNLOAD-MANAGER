@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -201,6 +201,13 @@ pub fn is_any_adapter_spec(raw: &str) -> bool {
         || w.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("Any "))
 }
 
+static BOUND_SOCKET_BIND_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative count of sockets bound via [`bind_socket_to_nic`].
+pub fn bound_socket_bind_count() -> u64 {
+    BOUND_SOCKET_BIND_COUNT.load(Ordering::Relaxed)
+}
+
 /// Binds a `socket2::Socket` strictly to `binding` using BOTH Windows `IP_UNICAST_IF`/`IPV6_UNICAST_IF`
 /// and `socket.bind(local_ip)`, failing closed with [`MhsError::VpnKillSwitch`] on family mismatch.
 pub fn bind_socket_to_nic(
@@ -264,7 +271,9 @@ pub fn bind_socket_to_nic(
                 "socket bind to '{}' ({local_ip}) failed: {e}",
                 binding.adapter_name
             ))
-        })
+        })?;
+    BOUND_SOCKET_BIND_COUNT.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Convenience helper binding an IPv4 `socket2::Socket` via [`bind_socket_to_nic`].
@@ -411,6 +420,19 @@ impl Drop for IpChangeWatcherHandle {
     }
 }
 
+struct IpChangeWatcherOwner {
+    handle: Mutex<Option<IpChangeWatcherHandle>>,
+    has_os_watcher: Arc<AtomicBool>,
+}
+
+impl Drop for IpChangeWatcherOwner {
+    fn drop(&mut self) {
+        self.has_os_watcher.store(false, Ordering::Release);
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard.take());
+    }
+}
+
 type CachedBindingSlot = Option<(u64, String, Instant, Option<ResolvedNicBinding>)>;
 
 struct NicManagerInner {
@@ -422,8 +444,8 @@ struct NicManagerInner {
     restore_notify: Arc<Notify>,
     restore_seq: AtomicU64,
     restore_debounce: Duration,
-    watcher: Mutex<Option<IpChangeWatcherHandle>>,
-    debounce_started: Mutex<bool>,
+    has_os_watcher: Arc<AtomicBool>,
+    debounce_started: AtomicBool,
 }
 
 impl NicManagerInner {
@@ -431,23 +453,19 @@ impl NicManagerInner {
         let wanted = self
             .bound_adapter
             .read()
-            .expect("bound_adapter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         if is_any_adapter_spec(&wanted) {
             return Ok(None);
         }
 
         let epoch = self.epoch.load(Ordering::Acquire);
-        let has_os_watcher = self
-            .watcher
-            .lock()
-            .expect("watcher lock poisoned")
-            .is_some();
+        let has_os_watcher = self.has_os_watcher.load(Ordering::Acquire);
         {
             let guard = self
                 .cached_binding
                 .read()
-                .expect("cached_binding lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_epoch, cached_name, cached_at, cached_binding)) = guard.as_ref()
                 && *cached_epoch == epoch
                 && cached_name.eq_ignore_ascii_case(wanted.trim())
@@ -467,7 +485,7 @@ impl NicManagerInner {
             let mut guard = self
                 .cached_binding
                 .write()
-                .expect("cached_binding lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *guard = Some((
                 epoch,
                 wanted.trim().to_string(),
@@ -478,7 +496,7 @@ impl NicManagerInner {
             let mut guard = self
                 .cached_binding
                 .write()
-                .expect("cached_binding lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *guard = None;
         }
         res
@@ -490,7 +508,7 @@ impl NicManagerInner {
             let mut guard = self
                 .cached_binding
                 .write()
-                .expect("cached_binding lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *guard = None;
         }
         let _ = self.events_tx.send(NetworkEvent::AdapterChanged { epoch });
@@ -498,7 +516,7 @@ impl NicManagerInner {
         let wanted = self
             .bound_adapter
             .read()
-            .expect("bound_adapter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         if !is_any_adapter_spec(&wanted)
             && let Err(e) = self.resolve_active_binding()
@@ -518,6 +536,7 @@ impl NicManagerInner {
 #[derive(Clone)]
 pub struct NicBindingManager {
     inner: Arc<NicManagerInner>,
+    watcher_owner: Arc<IpChangeWatcherOwner>,
 }
 
 impl NicBindingManager {
@@ -538,6 +557,7 @@ impl NicBindingManager {
         restore_debounce: Duration,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(64);
+        let has_os_watcher = Arc::new(AtomicBool::new(false));
         Self {
             inner: Arc::new(NicManagerInner {
                 epoch: AtomicU64::new(1),
@@ -548,8 +568,12 @@ impl NicBindingManager {
                 restore_notify: Arc::new(Notify::new()),
                 restore_seq: AtomicU64::new(0),
                 restore_debounce,
-                watcher: Mutex::new(None),
-                debounce_started: Mutex::new(false),
+                has_os_watcher: has_os_watcher.clone(),
+                debounce_started: AtomicBool::new(false),
+            }),
+            watcher_owner: Arc::new(IpChangeWatcherOwner {
+                handle: Mutex::new(None),
+                has_os_watcher,
             }),
         }
     }
@@ -558,7 +582,11 @@ impl NicBindingManager {
     pub fn start_os_watcher(&self) -> MhsResult<()> {
         self.ensure_debounce_task_started();
 
-        let mut watcher_guard = self.inner.watcher.lock().expect("watcher lock poisoned");
+        let mut watcher_guard = self
+            .watcher_owner
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if watcher_guard.is_some() {
             return Ok(());
         }
@@ -589,22 +617,23 @@ impl NicBindingManager {
             handle,
             ctx_ptr: weak_ctx,
         });
+        self.inner.has_os_watcher.store(true, Ordering::Release);
         Ok(())
     }
 
     fn ensure_debounce_task_started(&self) {
-        let mut started = self
+        if self
             .inner
             .debounce_started
-            .lock()
-            .expect("debounce lock poisoned");
-        if *started {
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.inner.debounce_started.store(false, Ordering::Release);
             return;
         };
-        *started = true;
         let weak = Arc::downgrade(&self.inner);
         rt.spawn(async move {
             loop {
@@ -630,7 +659,12 @@ impl NicBindingManager {
                                 return;
                             };
                             if inner.restore_seq.load(Ordering::Acquire) == seq_before {
-                                if is_any_adapter_spec(&inner.bound_adapter.read().expect("lock").clone()) {
+                                let wanted = inner
+                                    .bound_adapter
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if is_any_adapter_spec(&wanted) {
                                     if let Ok(adapters) = inner.source.list_adapters()
                                         && adapters.iter().any(|a| a.is_up && !a.is_loopback && (!a.ipv4_addrs.is_empty() || !a.ipv6_addrs.is_empty()))
                                     {
@@ -660,7 +694,7 @@ impl NicBindingManager {
                 .inner
                 .bound_adapter
                 .write()
-                .expect("bound_adapter lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *guard = adapter.into();
         }
         self.notify_adapter_changed();
@@ -671,7 +705,7 @@ impl NicBindingManager {
         self.inner
             .bound_adapter
             .read()
-            .expect("bound_adapter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 

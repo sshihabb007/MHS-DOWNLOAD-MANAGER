@@ -18,9 +18,10 @@ use mhs_net::{
     AdapterSource, DnsLookupBackend, HickorySsrfResolver, HttpRequestSpec, IpFamily,
     LoopbackPolicy, NetworkAdapterInfo, NetworkEvent, NetworkPolicyManager, NicBindingManager,
     PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
-    bind_socket_to_nic, evaluate_pac_find_proxy_for_url, format_country_badge_text,
-    is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
-    parse_content_disposition_name, parse_pac_route,
+    bind_socket_to_nic, bound_socket_bind_count, evaluate_pac_find_proxy_for_url,
+    format_country_badge_text, is_trusted_same_cluster_cookie_redirect,
+    is_unexpected_html_error_payload, lookup_geoip_code, parse_content_disposition_name,
+    parse_pac_route,
 };
 use reqwest::Method;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -1384,4 +1385,696 @@ async fn subprocess_proxy_routes_socks5h_with_auth_and_enforces_host_ssrf() {
 
     socks_task.await.unwrap();
     proxy.stop();
+}
+
+#[tokio::test]
+async fn bound_nic_routes_client_pac_and_doh_via_bound_connector_and_blocks_ipv6_leak() {
+    // 1. Unbound config must preserve zero-proxy fast path (no internal relay started)
+    let unbound_nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let unbound_policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        unbound_nic,
+        LoopbackPolicy::Deny,
+    );
+    let _ = unbound_policy.http_client().unwrap();
+    assert_eq!(unbound_policy.internal_nic_proxy_addr(), None);
+
+    // 2. Bound IPv4-only NIC lazily starts internal NIC relay and enforces IP_UNICAST_IF + kill-switch
+    let src = Arc::new(MockAdapterSource::new(vec![make_adapter(
+        "ProtonVPN",
+        true,
+        vec![Ipv4Addr::new(10, 8, 0, 2)],
+        17,
+        vec![],
+        0,
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source("ProtonVPN", src.clone()));
+    let cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        ..Default::default()
+    };
+    let policy = NetworkPolicyManager::with_components(
+        cfg,
+        nic.clone(),
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+    assert!(policy.internal_nic_proxy_addr().is_some());
+
+    // IPv6 literal target fails closed on IPv4-only bound NIC
+    assert!(matches!(
+        client
+            .send(HttpRequestSpec::new(
+                Method::GET,
+                "http://[2001:db8::1]/test"
+            ))
+            .await
+            .unwrap_err(),
+        MhsError::VpnKillSwitch(_)
+    ));
+
+    // IPv6 SOCKS5 and Manual HTTP proxies fail closed on IPv4-only bound NIC
+    let socks6_cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        proxy_mode: "SOCKS5".to_string(),
+        use_socks_proxy: true,
+        socks_host: "2001:db8::1".to_string(),
+        socks_port: 1080,
+        ..Default::default()
+    };
+    let socks6_policy =
+        NetworkPolicyManager::with_components(socks6_cfg, nic.clone(), LoopbackPolicy::Deny);
+    assert!(matches!(
+        socks6_policy.build_client(),
+        Err(MhsError::VpnKillSwitch(_))
+    ));
+
+    let http6_cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        proxy_mode: "Manual".to_string(),
+        use_http_proxy: true,
+        proxy_address: "2001:db8::1".to_string(),
+        proxy_port: 8080,
+        ..Default::default()
+    };
+    let http6_policy =
+        NetworkPolicyManager::with_components(http6_cfg, nic.clone(), LoopbackPolicy::Deny);
+    assert!(matches!(
+        http6_policy.build_client(),
+        Err(MhsError::VpnKillSwitch(_))
+    ));
+
+    // 3. ensure_pac_loaded with bound NIC succeeds when UP (including loopback PAC proxy route) and fails closed when DOWN or IPv6
+    let pac_ipv6_cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        proxy_mode: "PAC".to_string(),
+        pac_script_url: "http://[2001:db8::1]/proxy.pac".to_string(),
+        ..Default::default()
+    };
+    let pac_ipv6_policy = NetworkPolicyManager::with_components(
+        pac_ipv6_cfg,
+        nic.clone(),
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let pac_ipv6_client = pac_ipv6_policy.http_client().unwrap();
+    assert!(matches!(
+        pac_ipv6_client.ensure_pac_loaded().await.unwrap_err(),
+        MhsError::VpnKillSwitch(_)
+    ));
+
+    // Mock loopback upstream HTTP proxy + PAC server
+    let up_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_proxy_port = up_proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = up_proxy_listener.accept().await.unwrap();
+        let (m, _, _, _) = read_http_request(&mut sock).await;
+        assert_eq!(m, "GET");
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npac-via")
+            .await
+            .unwrap();
+    });
+
+    let pac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pac_port = pac_listener.local_addr().unwrap().port();
+    let pac_script_v4 = format!(
+        "function FindProxyForURL(url, host) {{ if (shExpMatch(host, \"*v6proxy*\")) {{ return \"PROXY [::1]:8080\"; }} return \"PROXY 127.0.0.1:{up_proxy_port}\"; }}"
+    );
+    tokio::spawn(async move {
+        let (mut sock, _) = pac_listener.accept().await.unwrap();
+        let (_, _, _, _) = read_http_request(&mut sock).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            pac_script_v4.len(),
+            pac_script_v4
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let pac_cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        proxy_mode: "PAC".to_string(),
+        pac_script_url: format!("http://127.0.0.1:{pac_port}/proxy.pac"),
+        ..Default::default()
+    };
+    let pac_policy = NetworkPolicyManager::with_components(
+        pac_cfg,
+        nic.clone(),
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let pac_client = pac_policy.http_client().unwrap();
+    pac_client.ensure_pac_loaded().await.unwrap();
+
+    // PAC resolving to PROXY [::1]:8080 must fail closed on IPv4-only bound NIC
+    assert!(matches!(
+        pac_client
+            .send(HttpRequestSpec::new(
+                Method::GET,
+                "http://v6proxy.example/test"
+            ))
+            .await
+            .unwrap_err(),
+        MhsError::VpnKillSwitch(_)
+    ));
+
+    // PAC resolving to PROXY 127.0.0.1:<port> succeeds cleanly when bound NIC is IPv4-only UP
+    let pac_resp = pac_client
+        .send(HttpRequestSpec::new(Method::GET, "http://ok.example/file"))
+        .await
+        .unwrap();
+    assert_eq!(pac_resp.text().await.unwrap(), "pac-via");
+
+    // 4. Bound DoH on IPv4-only NIC queries ONLY A (never AAAA) and fails closed on IPv6 DoH endpoints
+    let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh_listener.local_addr().unwrap().port();
+    let seen_v6_query = Arc::new(AtomicUsize::new(0));
+    let seen_v6_clone = seen_v6_query.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = doh_listener.accept().await.unwrap();
+        let (_, _, _, body) = read_http_request(&mut sock).await;
+        let q = Message::from_vec(&body).unwrap();
+        if q.queries()[0].query_type() == RecordType::AAAA {
+            seen_v6_clone.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut resp_msg = Message::new();
+        resp_msg.set_id(q.id());
+        resp_msg.set_message_type(MessageType::Response);
+        resp_msg.set_op_code(OpCode::Query);
+        resp_msg.set_response_code(ResponseCode::NoError);
+        resp_msg.add_queries(q.queries().iter().cloned());
+        resp_msg.add_answer(Record::from_rdata(
+            q.queries()[0].name().clone(),
+            60,
+            RData::A(A::new(93, 184, 216, 34)),
+        ));
+        let wire = resp_msg.to_vec().unwrap();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(&wire).await.unwrap();
+    });
+
+    let doh_cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        dns_mode: "Encrypted".to_string(),
+        dns_provider: "Custom".to_string(),
+        custom_doh_url: format!("http://127.0.0.1:{doh_port}/dns-query"),
+        dns_fallback_to_system: false,
+        ..Default::default()
+    };
+    let doh_res = HickorySsrfResolver::new_for_tests(doh_cfg, nic.clone(), LoopbackPolicy::Deny);
+    let ips = doh_res
+        .resolve_ips_for_host("bound-doh.example")
+        .await
+        .unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert_eq!(seen_v6_query.load(Ordering::Relaxed), 0);
+
+    // IPv6 DoH endpoint (both public and loopback ::1) must fail closed on IPv4-only bound NIC
+    for bad_doh in [
+        "https://[2001:db8::1]/dns-query",
+        "http://[::1]:443/dns-query",
+    ] {
+        let bad_doh_cfg = AppConfig {
+            bound_network_adapter: "ProtonVPN".to_string(),
+            dns_mode: "Encrypted".to_string(),
+            dns_provider: "Custom".to_string(),
+            custom_doh_url: bad_doh.to_string(),
+            dns_fallback_to_system: true,
+            ..Default::default()
+        };
+        let bad_res =
+            HickorySsrfResolver::new_for_tests(bad_doh_cfg, nic.clone(), LoopbackPolicy::Deny);
+        assert!(
+            matches!(
+                bad_res
+                    .resolve_ips_for_host("example.com")
+                    .await
+                    .unwrap_err(),
+                MhsError::VpnKillSwitch(_)
+            ),
+            "expected VpnKillSwitch for {bad_doh}"
+        );
+    }
+
+    // Switching bound NIC to down fails closed for client, PAC, and DoH
+    src.set_adapters(vec![make_adapter(
+        "ProtonVPN",
+        false,
+        vec![],
+        17,
+        vec![],
+        0,
+    )]);
+    nic.notify_adapter_changed();
+    assert!(matches!(
+        pac_policy.build_client(),
+        Err(MhsError::VpnKillSwitch(_))
+    ));
+    assert!(matches!(
+        doh_res
+            .resolve_ips_for_host("bound-doh2.example")
+            .await
+            .unwrap_err(),
+        MhsError::VpnKillSwitch(_)
+    ));
+
+    // Reconfiguring back to unbound ("") tears down internal NIC proxy cleanly
+    policy.update_config(AppConfig::default());
+    let _ = policy.http_client().unwrap();
+    assert_eq!(policy.internal_nic_proxy_addr(), None);
+
+    // 5. Real Windows NIC test (if host has an active UP IPv4 adapter): prove real IP_UNICAST_IF socket bind count increases via MhsHttpClient
+    let real_src = Win32AdapterSource::new();
+    if let Some(up_v4) = real_src
+        .list_adapters()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.is_up && !a.is_loopback && !a.ipv4_addrs.is_empty() && a.if_index_v4 > 0)
+    {
+        let nic_ip = up_v4.ipv4_addrs[0];
+        let nic_proxy_listener = TcpListener::bind((nic_ip, 0)).await.unwrap();
+        let nic_proxy_port = nic_proxy_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = nic_proxy_listener.accept().await.unwrap();
+            let (m, _, _, _) = read_http_request(&mut sock).await;
+            assert_eq!(m, "GET");
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nreal-if-ok!",
+            )
+            .await
+            .unwrap();
+        });
+
+        let real_cfg = AppConfig {
+            bound_network_adapter: up_v4.name.clone(),
+            proxy_mode: "Manual".to_string(),
+            use_http_proxy: true,
+            proxy_address: nic_ip.to_string(),
+            proxy_port: i32::from(nic_proxy_port),
+            ..Default::default()
+        };
+        let real_nic = Arc::new(NicBindingManager::new(up_v4.name));
+        let real_policy =
+            NetworkPolicyManager::with_components(real_cfg, real_nic, LoopbackPolicy::Deny);
+        let real_client = real_policy.http_client().unwrap();
+        let binds_before = bound_socket_bind_count();
+        let body = real_client
+            .send(HttpRequestSpec::new(Method::GET, "http://example.com/live"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "real-if-ok!");
+        assert!(
+            bound_socket_bind_count() > binds_before,
+            "expected MhsHttpClient bound dial to call bind_socket_to_nic (IP_UNICAST_IF)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subprocess_proxy_holds_semaphore_permit_for_connect_tunnel_lifetime() {
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let proxy = SubprocessLoopbackProxy::start_with_max_connections(policy, 1)
+        .await
+        .unwrap();
+    assert_eq!(proxy.available_permits(), 1);
+
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let good_auth = STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password()));
+
+    // Open Tunnel #1 and hold it open
+    let mut s1 = tokio::net::TcpStream::connect(proxy.listen_addr())
+        .await
+        .unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nProxy-Authorization: Basic {good_auth}\r\n\r\n"
+    );
+    s1.write_all(req.as_bytes()).await.unwrap();
+    let mut hdr = Vec::new();
+    let mut tmp = [0u8; 256];
+    loop {
+        let n = s1.read(&mut tmp).await.unwrap();
+        assert!(n > 0);
+        hdr.extend_from_slice(&tmp[..n]);
+        if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200"));
+
+    // Give the spawned tunnel task a tick to enter copy_bidirectional; permit must STILL be held!
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        proxy.available_permits(),
+        0,
+        "semaphore permit leaked prematurely after CONNECT upgrade"
+    );
+
+    // Concurrent client #2 must be rejected/dropped while Tunnel #1 holds the only permit
+    {
+        let mut s2 = tokio::net::TcpStream::connect(proxy.listen_addr())
+            .await
+            .unwrap();
+        let _ = s2.write_all(req.as_bytes()).await;
+        let mut buf2 = [0u8; 128];
+        let res = tokio::time::timeout(std::time::Duration::from_millis(250), s2.read(&mut buf2))
+            .await
+            .unwrap();
+        assert_eq!(
+            res.unwrap_or(0),
+            0,
+            "second concurrent tunnel should be dropped at cap"
+        );
+    }
+
+    // Tunnel #1 remains healthy
+    s1.write_all(b"alive").await.unwrap();
+    let mut echo = [0u8; 5];
+    s1.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"alive");
+
+    // Closing Tunnel #1 releases the permit so Connection #3 succeeds
+    drop(s1);
+    let mut restored = false;
+    for _ in 0..20 {
+        if proxy.available_permits() == 1 {
+            restored = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        restored,
+        "permit was not released after CONNECT tunnel closed"
+    );
+
+    let mut s3 = tokio::net::TcpStream::connect(proxy.listen_addr())
+        .await
+        .unwrap();
+    s3.write_all(req.as_bytes()).await.unwrap();
+    hdr.clear();
+    loop {
+        let n = s3.read(&mut tmp).await.unwrap();
+        assert!(n > 0);
+        hdr.extend_from_slice(&tmp[..n]);
+        if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200"));
+    proxy.stop();
+}
+
+#[tokio::test]
+async fn doh_custom_url_blocks_ssrf_ip_literals_and_internal_hosts() {
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    for bad_url in [
+        "https://169.254.169.254/dns-query",
+        "https://10.0.0.1/dns-query",
+        "https://127.0.0.1/dns-query",
+        "https://[::ffff:127.0.0.1]/dns-query",
+        "https://localhost/dns-query",
+        "https://metadata.google.internal/dns-query",
+    ] {
+        let cfg = AppConfig {
+            dns_mode: "Encrypted".to_string(),
+            dns_provider: "Custom".to_string(),
+            custom_doh_url: bad_url.to_string(),
+            dns_fallback_to_system: true,
+            ..Default::default()
+        };
+        let resolver = HickorySsrfResolver::new(cfg, nic.clone(), LoopbackPolicy::Deny);
+        let err = resolver
+            .resolve_ips_for_host("example.com")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for custom DoH {bad_url}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_url_redirect_to_loopback_blocked_even_under_allow_loopback_literal() {
+    let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secret_port = secret_listener.local_addr().unwrap().port();
+    let secret_hits = Arc::new(AtomicUsize::new(0));
+    let secret_hits_clone = secret_hits.clone();
+    let secret_accept = tokio::spawn(async move {
+        if let Ok(Ok((mut _s, _))) = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            secret_listener.accept(),
+        )
+        .await
+        {
+            secret_hits_clone.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // Mock HTTP proxy serves a public origin URL redirecting back to 127.0.0.1
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = proxy_listener.accept().await.unwrap();
+        let (_, _, _, _) = read_http_request(&mut sock).await;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cfg = AppConfig {
+        proxy_mode: "Manual".to_string(),
+        use_http_proxy: true,
+        proxy_address: "127.0.0.1".to_string(),
+        proxy_port: i32::from(proxy_port),
+        ..Default::default()
+    };
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy =
+        NetworkPolicyManager::with_components(cfg, nic, LoopbackPolicy::AllowLoopbackLiteral);
+    let client = policy.http_client().unwrap();
+
+    let err = client
+        .send(HttpRequestSpec::new(
+            Method::GET,
+            "http://public.example/start",
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MhsError::SsrfBlocked(_)),
+        "expected SsrfBlocked on public->loopback redirect, got {err:?}"
+    );
+    secret_accept.await.unwrap();
+    assert_eq!(secret_hits.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn hop0_url_userinfo_stripped_when_force_strip_or_cross_origin() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, _, headers, _) = read_http_request(&mut sock).await;
+            assert!(
+                !headers.to_ascii_lowercase().contains("authorization:"),
+                "URL userinfo leaked Authorization header on Hop 0: {headers}"
+            );
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+
+    let mut req1 = HttpRequestSpec::new(
+        Method::GET,
+        format!("http://alice:topsecret@127.0.0.1:{port}/hop0-force"),
+    );
+    req1.force_strip_credentials = true;
+    assert_eq!(client.send(req1).await.unwrap().status().as_u16(), 200);
+
+    let mut req2 = HttpRequestSpec::new(
+        Method::GET,
+        format!("http://bob:hunter2@127.0.0.1:{port}/hop0-cross"),
+    );
+    req2.origin_url = Some("https://other.example/".to_string());
+    assert_eq!(client.send(req2).await.unwrap().status().as_u16(), 200);
+
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_url_skips_local_dns_under_socks5_and_manual_proxy() {
+    // 1. SOCKS5 proxy probe must perform ZERO local DNS queries
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let socks_srv = tokio::spawn(async move {
+        let (mut sock, _) = socks_listener.accept().await.unwrap();
+        let mut g = [0u8; 2];
+        sock.read_exact(&mut g).await.unwrap();
+        let mut ms = vec![0u8; usize::from(g[1])];
+        sock.read_exact(&mut ms).await.unwrap();
+        sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+        let mut req = [0u8; 5];
+        sock.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x03]);
+        let mut dom = vec![0u8; usize::from(req[4])];
+        sock.read_exact(&mut dom).await.unwrap();
+        assert_eq!(dom, b"remote-probe.example");
+        let mut port_b = [0u8; 2];
+        sock.read_exact(&mut port_b).await.unwrap();
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+
+        let (m, _, _, _) = read_http_request(&mut sock).await;
+        assert_eq!(m, "GET");
+        sock.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4096\r\nContent-Length: 1\r\nConnection: close\r\n\r\nZ",
+        )
+        .await
+        .unwrap();
+    });
+
+    let spy_backend = Arc::new(MockDnsBackend::new(vec![(
+        "remote-probe.example",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let socks_cfg = AppConfig {
+        proxy_mode: "SOCKS5".to_string(),
+        use_socks_proxy: true,
+        socks_host: "127.0.0.1".to_string(),
+        socks_port: i32::from(socks_port),
+        ..Default::default()
+    };
+    let resolver = Arc::new(HickorySsrfResolver::with_backend(
+        socks_cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        spy_backend.clone(),
+    ));
+    let policy = NetworkPolicyManager::with_resolver(socks_cfg, nic.clone(), resolver);
+    let client = policy.http_client().unwrap();
+
+    let meta = client
+        .probe_url("http://remote-probe.example/archive.zip", None)
+        .await
+        .unwrap();
+    assert!(meta.success);
+    assert_eq!(meta.content_length, 4096);
+    assert_eq!(
+        spy_backend.query_count(),
+        0,
+        "SOCKS5 probe_url leaked local DNS query"
+    );
+    socks_srv.await.unwrap();
+
+    // 2. Manual HTTP proxy probe must also perform ZERO local DNS queries
+    let http_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_proxy_port = http_proxy_listener.local_addr().unwrap().port();
+    let http_srv = tokio::spawn(async move {
+        let (mut sock, _) = http_proxy_listener.accept().await.unwrap();
+        let (m, _, _, _) = read_http_request(&mut sock).await;
+        assert_eq!(m, "GET");
+        sock.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/8192\r\nContent-Length: 1\r\nConnection: close\r\n\r\nQ",
+        )
+        .await
+        .unwrap();
+    });
+
+    let manual_cfg = AppConfig {
+        proxy_mode: "Manual".to_string(),
+        use_http_proxy: true,
+        proxy_address: "127.0.0.1".to_string(),
+        proxy_port: i32::from(http_proxy_port),
+        ..Default::default()
+    };
+    let resolver2 = Arc::new(HickorySsrfResolver::with_backend(
+        manual_cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        spy_backend.clone(),
+    ));
+    let policy2 = NetworkPolicyManager::with_resolver(manual_cfg, nic, resolver2);
+    let client2 = policy2.http_client().unwrap();
+    let meta2 = client2
+        .probe_url("http://remote-probe2.example/archive.zip", None)
+        .await
+        .unwrap();
+    assert!(meta2.success);
+    assert_eq!(meta2.content_length, 8192);
+    assert_eq!(
+        spy_backend.query_count(),
+        0,
+        "Manual HTTP proxy probe_url leaked local DNS query"
+    );
+    http_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn nic_watcher_drop_safe_after_os_watcher_start() {
+    let nic = NicBindingManager::new("");
+    nic.start_os_watcher().unwrap();
+    let clone = nic.clone();
+    clone.notify_adapter_changed();
+    drop(clone);
+    drop(nic);
 }

@@ -28,7 +28,13 @@ use tokio::net::{TcpSocket, UdpSocket};
 use url::Url;
 
 use crate::geoip::lookup_geoip_code;
-use crate::nic_watcher::{IpFamily, NicBindingManager, ResolvedNicBinding, bind_socket_to_nic};
+use crate::nic_watcher::{
+    IpFamily, NicBindingManager, ResolvedNicBinding, bind_socket_to_nic, dial_tcp_bound,
+};
+use crate::relay::{
+    ERR_TAG_KILL_SWITCH, ERR_TAG_SSRF, HEADER_MHS_ERROR, LoopbackRelay, UpstreamConnection,
+    UpstreamDialer,
+};
 
 /// Maximum cached entries per DNS cache table (`512`, matching C# `MaxDohCacheEntries`).
 pub const MAX_DNS_CACHE_ENTRIES: usize = 512;
@@ -224,6 +230,72 @@ impl Default for HickoryDnsBackend {
     }
 }
 
+struct DohPinDialer {
+    allowed_host: String,
+    allowed_port: u16,
+    pinned_addrs: Vec<SocketAddr>,
+    binding: ResolvedNicBinding,
+    allow_local_test_doh: bool,
+}
+
+impl UpstreamDialer for DohPinDialer {
+    fn dial<'a>(
+        &'a self,
+        target_host: &'a str,
+        target_port: u16,
+        _full_url: &'a str,
+        _is_connect_tunnel: bool,
+    ) -> Pin<Box<dyn Future<Output = MhsResult<UpstreamConnection>> + Send + 'a>> {
+        let host_clean = target_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        Box::pin(async move {
+            if !host_clean.eq_ignore_ascii_case(&self.allowed_host)
+                || target_port != self.allowed_port
+            {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "DoH relay refused unexpected target {host_clean}:{target_port}"
+                )));
+            }
+
+            let mut compatible_remote = Vec::new();
+            let mut compatible_loopback = Vec::new();
+            for &sa in &self.pinned_addrs {
+                let fam = IpFamily::from_socket_addr(sa);
+                if !self.binding.supports_family(fam) {
+                    continue;
+                }
+                if sa.ip().is_loopback() && self.allow_local_test_doh {
+                    compatible_loopback.push(sa);
+                } else {
+                    compatible_remote.push(sa);
+                }
+            }
+
+            let stream = if !compatible_remote.is_empty() {
+                dial_tcp_bound(&compatible_remote, Some(&self.binding), DOH_TIMEOUT).await?
+            } else if !compatible_loopback.is_empty() {
+                // Local test DoH server ONLY after verifying bound adapter family compatibility.
+                dial_tcp_bound(&compatible_loopback, None, DOH_TIMEOUT).await?
+            } else {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "bound adapter '{}' lacks active IP family for DoH endpoint {}:{}",
+                    self.binding.adapter_name, self.allowed_host, self.allowed_port
+                )));
+            };
+
+            Ok(UpstreamConnection {
+                stream,
+                is_upstream_http_proxy: false,
+                upstream_proxy_auth: None,
+                tunnel_leftover: Vec::new(),
+            })
+        })
+    }
+}
+
 impl HickoryDnsBackend {
     /// Creates a production DNS backend requiring HTTPS non-internal Custom DoH endpoints.
     pub fn new() -> Self {
@@ -331,94 +403,187 @@ impl HickoryDnsBackend {
         binding: Option<&ResolvedNicBinding>,
     ) -> MhsResult<Vec<IpAddr>> {
         let endpoint = resolve_doh_endpoint(cfg, self.allow_local_test_doh)?;
-        let ep_host = endpoint.host_str().unwrap_or("");
-        if let Some(b) = binding
-            && let Ok(ep_ip) = ep_host.trim_matches(['[', ']']).parse::<IpAddr>()
-            && !b.supports_family(IpFamily::from_addr(ep_ip))
-        {
-            return Err(MhsError::VpnKillSwitch(format!(
-                "bound adapter '{}' cannot reach DoH server IP {ep_ip}",
-                b.adapter_name
-            )));
-        }
+        let ep_host = endpoint
+            .host_str()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        let ep_port = endpoint.port_or_known_default().unwrap_or(443);
+
+        let pinned_addrs: Vec<SocketAddr> = if let Ok(ep_ip) = ep_host.parse::<IpAddr>() {
+            if let Some(b) = binding
+                && !b.supports_family(IpFamily::from_addr(ep_ip))
+            {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "bound adapter '{}' cannot reach DoH server IP {ep_ip}",
+                    b.adapter_name
+                )));
+            }
+            vec![SocketAddr::new(ep_ip, ep_port)]
+        } else {
+            let allow_local = self.allow_local_test_doh && is_loopback_host_name(ep_host);
+            let bootstrap_ips = Self::resolve_system(ep_host, binding).await?;
+            let ssrf_ips: Vec<IpAddr> = bootstrap_ips
+                .into_iter()
+                .filter(|ip| {
+                    if allow_local {
+                        ip.is_loopback() && !is_non_loopback_internal(*ip)
+                    } else {
+                        !is_disallowed_internal_ip(*ip)
+                    }
+                })
+                .collect();
+            if ssrf_ips.is_empty() {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "no allowed IP for DoH host {ep_host}"
+                )));
+            }
+
+            let family_ips: Vec<IpAddr> = if let Some(b) = binding {
+                ssrf_ips
+                    .into_iter()
+                    .filter(|ip| b.supports_family(IpFamily::from_addr(*ip)))
+                    .collect()
+            } else {
+                ssrf_ips
+            };
+            if family_ips.is_empty() {
+                let adapter_name = binding.map_or("", |b| b.adapter_name.as_str());
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "bound adapter '{adapter_name}' lacks matching IP family for DoH host {ep_host}"
+                )));
+            }
+            family_ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, ep_port))
+                .collect()
+        };
 
         let mut builder = reqwest::Client::builder()
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(DOH_TIMEOUT)
             .connect_timeout(DOH_TIMEOUT)
             .user_agent("MHS-DoH-Resolver/2.0")
             .no_hickory_dns();
 
-        if let Some(b) = binding
-            && let Some(local_ip) = b.primary_ip()
-        {
-            builder = builder.local_address(local_ip);
-        }
-
-        // If the DoH endpoint itself is a hostname (e.g. dns.nextdns.io), bootstrap via system/NIC-bound resolver
-        // checking SSRF unless explicit test local DoH is enabled.
-        if ep_host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
-            let allow_local = self.allow_local_test_doh && is_loopback_host_name(ep_host);
-            if !allow_local && is_disallowed_hostname(ep_host) {
-                return Err(MhsError::SsrfBlocked(format!(
-                    "disallowed DoH host: {ep_host}"
-                )));
+        // When bound to a VPN NIC, route HTTPS DoH over our authenticated loopback relay using
+        // `dial_tcp_bound` (`IP_UNICAST_IF`/`IPV6_UNICAST_IF` + `bind`), avoiding `reqwest::local_address`
+        // `[::]:0` weak-host fallbacks. When unbound, dial direct with zero loopback hop overhead.
+        let relay_guard = if let Some(b) = binding {
+            let dialer = Arc::new(DohPinDialer {
+                allowed_host: ep_host.to_string(),
+                allowed_port: ep_port,
+                pinned_addrs: pinned_addrs.clone(),
+                binding: b.clone(),
+                allow_local_test_doh: self.allow_local_test_doh,
+            });
+            let relay = LoopbackRelay::start(dialer, 32).await?;
+            let proxy = reqwest::Proxy::all(relay.proxy_url().as_str())
+                .map_err(|e| MhsError::Internal(format!("DoH relay proxy error: {e}")))?;
+            builder = builder.proxy(proxy);
+            Some(relay)
+        } else {
+            builder = builder.no_proxy();
+            if ep_host.parse::<IpAddr>().is_err() {
+                let resolve_addrs: Vec<SocketAddr> = pinned_addrs
+                    .iter()
+                    .map(|sa| SocketAddr::new(sa.ip(), 0))
+                    .collect();
+                builder = builder.resolve_to_addrs(ep_host, &resolve_addrs);
             }
-            let bootstrap_ips = Self::resolve_system(ep_host, binding).await?;
-            let valid_ips: Vec<SocketAddr> = bootstrap_ips
-                .into_iter()
-                .filter(|ip| {
-                    if allow_local {
-                        ip.is_loopback()
-                    } else {
-                        !is_disallowed_internal_ip(*ip)
-                    }
-                })
-                .filter(|ip| {
-                    binding
-                        .map(|b| b.supports_family(IpFamily::from_addr(*ip)))
-                        .unwrap_or(true)
-                })
-                .map(|ip| SocketAddr::new(ip, 0))
-                .collect();
-            if valid_ips.is_empty() {
-                return Err(MhsError::SsrfBlocked(format!(
-                    "no allowed IP for DoH host {ep_host}"
-                )));
-            }
-            builder = builder.resolve_to_addrs(ep_host, &valid_ips);
-        }
+            None
+        };
 
         let client = builder
             .build()
             .map_err(|e| MhsError::Internal(format!("DoH client build error: {e}")))?;
 
+        let query_v4 = binding.is_none_or(|b| b.supports_family(IpFamily::V4));
         let query_v6 = binding.is_none_or(|b| b.supports_family(IpFamily::V6));
         let prefer_json_only = endpoint.path().ends_with("/resolve");
 
         let mut collected = Vec::new();
+        let mut last_security_err: Option<MhsError> = None;
+
         if !prefer_json_only {
-            if let Ok(mut v4) = query_doh_wire(&client, &endpoint, host, RecordType::A).await {
-                collected.append(&mut v4);
+            if query_v4 {
+                match query_doh_wire(&client, &endpoint, host, RecordType::A).await {
+                    Ok(mut v4) => collected.append(&mut v4),
+                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if let Some(relay) = relay_guard.as_ref()
+                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
+                        {
+                            return Err(rel_err);
+                        }
+                        last_security_err = Some(e);
+                    }
+                }
             }
-            if query_v6
-                && let Ok(mut v6) = query_doh_wire(&client, &endpoint, host, RecordType::AAAA).await
+            if query_v6 {
+                match query_doh_wire(&client, &endpoint, host, RecordType::AAAA).await {
+                    Ok(mut v6) => collected.append(&mut v6),
+                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if let Some(relay) = relay_guard.as_ref()
+                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
+                        {
+                            return Err(rel_err);
+                        }
+                        last_security_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+
+        if collected.is_empty() {
+            if query_v4 {
+                match query_doh_json(&client, &endpoint, host, "A").await {
+                    Ok(mut v4) => collected.append(&mut v4),
+                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if let Some(relay) = relay_guard.as_ref()
+                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
+                        {
+                            return Err(rel_err);
+                        }
+                        last_security_err.get_or_insert(e);
+                    }
+                }
+            }
+            if query_v6 {
+                match query_doh_json(&client, &endpoint, host, "AAAA").await {
+                    Ok(mut v6) => collected.append(&mut v6),
+                    Err(e @ (MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))) => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if let Some(relay) = relay_guard.as_ref()
+                            && let Some(rel_err) = relay.take_error_for_host(ep_host, ep_port)
+                        {
+                            return Err(rel_err);
+                        }
+                        last_security_err.get_or_insert(e);
+                    }
+                }
+            }
+        }
+
+        drop(relay_guard);
+        if collected.is_empty() {
+            if let Some(err) = last_security_err
+                && matches!(err, MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_))
             {
-                collected.append(&mut v6);
+                return Err(err);
             }
-        }
-
-        if collected.is_empty() {
-            if let Ok(mut v4) = query_doh_json(&client, &endpoint, host, "A").await {
-                collected.append(&mut v4);
-            }
-            if query_v6 && let Ok(mut v6) = query_doh_json(&client, &endpoint, host, "AAAA").await {
-                collected.append(&mut v6);
-            }
-        }
-
-        if collected.is_empty() {
             return Err(MhsError::NotFound(format!(
                 "DoH lookup returned no addresses for {host}"
             )));
@@ -528,7 +693,46 @@ fn resolve_doh_endpoint(cfg: &AppConfig, allow_local_test_doh: bool) -> MhsResul
             "DoH endpoint must use https:// scheme: {url_str}"
         )));
     }
+    let clean_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        let allow_local = allow_local_test_doh && ip.is_loopback() && !is_non_loopback_internal(ip);
+        if !allow_local && is_disallowed_internal_ip(ip) {
+            return Err(MhsError::SsrfBlocked(format!(
+                "DoH IP literal {ip} is blocked by SSRF policy"
+            )));
+        }
+    } else {
+        let allow_local = allow_local_test_doh && is_loopback_host_name(clean_host);
+        if !allow_local && is_disallowed_hostname(clean_host) {
+            return Err(MhsError::SsrfBlocked(format!(
+                "disallowed DoH host: {clean_host}"
+            )));
+        }
+    }
     Ok(parsed)
+}
+
+fn map_doh_http_error(resp: &reqwest::Response, fallback_msg: &str) -> MhsError {
+    if let Some(tag) = resp
+        .headers()
+        .get(HEADER_MHS_ERROR)
+        .and_then(|v| v.to_str().ok())
+    {
+        if tag.eq_ignore_ascii_case(ERR_TAG_KILL_SWITCH) {
+            return MhsError::VpnKillSwitch("DoH relay blocked request by VPN kill-switch".into());
+        }
+        if tag.eq_ignore_ascii_case(ERR_TAG_SSRF) {
+            return MhsError::SsrfBlocked("DoH relay blocked request by SSRF policy".into());
+        }
+    }
+    MhsError::HttpStatus {
+        status: resp.status().as_u16(),
+        message: fallback_msg.into(),
+    }
 }
 
 async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> MhsResult<Vec<u8>> {
@@ -588,10 +792,7 @@ async fn query_doh_wire(
         .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
 
     if !resp.status().is_success() {
-        return Err(MhsError::HttpStatus {
-            status: resp.status().as_u16(),
-            message: "DoH wire query rejected".into(),
-        });
+        return Err(map_doh_http_error(&resp, "DoH wire query rejected"));
     }
 
     let is_dns_msg = resp
@@ -641,10 +842,7 @@ async fn query_doh_json(
         .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
 
     if !resp.status().is_success() {
-        return Err(MhsError::HttpStatus {
-            status: resp.status().as_u16(),
-            message: "DoH JSON query rejected".into(),
-        });
+        return Err(map_doh_http_error(&resp, "DoH JSON query rejected"));
     }
 
     let bytes = read_bounded_bytes(resp, MAX_DOH_RESPONSE_BYTES).await?;

@@ -1,77 +1,38 @@
-use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::windows::io::AsRawSocket;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
-use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper::server::conn::http1 as server_http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use mhs_core::error::{MhsError, MhsResult};
 use mhs_core::models::AppConfig;
-use rand::RngCore;
-use rand::rngs::OsRng;
-use socket2::{Domain, Protocol, Socket, Type};
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 use crate::client::NetworkPolicyManager;
-use crate::nic_watcher::{ResolvedNicBinding, dial_tcp_bound};
-use crate::pac::{PacRoute, parse_pac_route, sanitize_host_token};
+use crate::dns::{HickorySsrfResolver, LoopbackPolicy};
+use crate::nic_watcher::{IpFamily, NicBindingManager, ResolvedNicBinding, dial_tcp_bound};
+use crate::pac::{PacEvaluator, PacRoute, parse_pac_route, sanitize_host_token};
+use crate::relay::{LoopbackRelay, UpstreamConnection, UpstreamDialer};
 
 /// Maximum concurrent connections accepted by [`SubprocessLoopbackProxy`] (`48`, matching C#).
 pub const MAX_CONCURRENT_SUBPROCESS_CONNECTIONS: usize = 48;
+/// Default concurrency cap for the internal NIC-bound relay when `bound_network_adapter` is set.
+pub(crate) const INTERNAL_NIC_PROXY_MAX_CONNECTIONS: usize = 512;
+
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const PAC_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-enum ProxyBody {
-    Empty,
-    Full(Option<Bytes>),
-    Incoming(Incoming),
-}
-
-impl Body for ProxyBody {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match &mut *self {
-            Self::Empty => Poll::Ready(None),
-            Self::Full(opt) => match opt.take() {
-                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
-                _ => Poll::Ready(None),
-            },
-            Self::Incoming(inc) => Pin::new(inc).poll_frame(cx),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Full(opt) => opt.as_ref().is_none_or(Bytes::is_empty),
-            Self::Incoming(inc) => inc.is_end_stream(),
-        }
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        match self {
-            Self::Empty => SizeHint::with_exact(0),
-            Self::Full(opt) => SizeHint::with_exact(opt.as_ref().map_or(0, Bytes::len) as u64),
-            Self::Incoming(inc) => inc.size_hint(),
-        }
-    }
+#[derive(Clone)]
+pub(crate) struct ProxyDeps {
+    pub config: Arc<RwLock<AppConfig>>,
+    pub nic_manager: Arc<NicBindingManager>,
+    pub resolver: Arc<HickorySsrfResolver>,
+    pub pac_evaluator: Arc<PacEvaluator>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,34 +52,40 @@ enum UpstreamRoute {
     },
 }
 
-struct UpstreamConnection {
-    stream: TcpStream,
-    is_upstream_http_proxy: bool,
-    upstream_proxy_auth: Option<Zeroizing<String>>,
-    tunnel_leftover: Vec<u8>,
+struct SubprocessDialer {
+    deps: ProxyDeps,
+    direct_only: bool,
 }
 
-struct ProxyState {
-    policy: Arc<NetworkPolicyManager>,
-    username: String,
-    password: Zeroizing<String>,
-    expected_auth_header: Zeroizing<String>,
-    semaphore: Arc<Semaphore>,
+impl UpstreamDialer for SubprocessDialer {
+    fn dial<'a>(
+        &'a self,
+        target_host: &'a str,
+        target_port: u16,
+        full_url: &'a str,
+        is_connect_tunnel: bool,
+    ) -> Pin<Box<dyn Future<Output = MhsResult<UpstreamConnection>> + Send + 'a>> {
+        Box::pin(connect_upstream_tcp(
+            target_host,
+            target_port,
+            full_url,
+            is_connect_tunnel,
+            &self.deps,
+            self.direct_only,
+        ))
+    }
 }
 
-/// Ephemeral authenticated loopback HTTP/`CONNECT` proxy for external child tools (`yt-dlp`, `gallery-dl`).
+/// Ephemeral authenticated loopback HTTP/`CONNECT` proxy for external child tools (`yt-dlp`, `gallery-dl`)
+/// and internal VPN NIC (`IP_UNICAST_IF`) socket binding.
 ///
 /// Binds `127.0.0.1:0` with `WSA_FLAG_NO_HANDLE_INHERIT`, uses constant-time Basic auth
-/// (`mhs_<16hex>:<32hex>`), caps concurrency at 48 connections, and enforces SSRF + VPN NIC binding.
+/// (`mhs_<16hex>:<32hex>`), caps concurrency via semaphore across full `CONNECT` tunnel lifetimes,
+/// and enforces SSRF + fail-closed VPN NIC binding (`IP_UNICAST_IF` / `IPV6_UNICAST_IF` + `bind`).
 pub struct SubprocessLoopbackProxy {
-    state: Arc<ProxyState>,
-    listen_addr: SocketAddr,
-    listener_raw_socket: isize,
-    shutdown_tx: watch::Sender<bool>,
-    accept_task: MutexHandle,
+    deps: ProxyDeps,
+    relay: LoopbackRelay,
 }
-
-struct MutexHandle(std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>);
 
 impl SubprocessLoopbackProxy {
     /// Returns `true` when external subprocesses require the local proxy (SOCKS5, PAC, non-System DNS, or bound NIC).
@@ -143,106 +110,76 @@ impl SubprocessLoopbackProxy {
         false
     }
 
-    /// Starts the ephemeral loopback proxy on `127.0.0.1:0` with `WSA_FLAG_NO_HANDLE_INHERIT`.
+    /// Starts the ephemeral loopback proxy on `127.0.0.1:0` with `WSA_FLAG_NO_HANDLE_INHERIT` and cap `48`.
     pub async fn start(policy: Arc<NetworkPolicyManager>) -> MhsResult<Self> {
-        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_no_inherit(true)?;
-        let raw_socket = sock.as_raw_socket() as isize;
-        let _ = mhs_win32::disable_handle_inheritance(raw_socket);
-        sock.set_nonblocking(true)?;
+        Self::start_with_max_connections(policy, MAX_CONCURRENT_SUBPROCESS_CONNECTIONS).await
+    }
 
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        sock.bind(&bind_addr.into())?;
-        sock.listen(128)?;
+    /// Starts the ephemeral loopback proxy with an explicit concurrent tunnel/connection cap.
+    pub async fn start_with_max_connections(
+        policy: Arc<NetworkPolicyManager>,
+        max_connections: usize,
+    ) -> MhsResult<Self> {
+        let rt = tokio::runtime::Handle::current();
+        Self::start_with_deps_and_handle(policy.proxy_deps(), max_connections, false, &rt)
+    }
 
-        let std_listener: std::net::TcpListener = sock.into();
-        let listen_addr = std_listener.local_addr()?;
-        let listener = TcpListener::from_std(std_listener)?;
-
-        let username = format!("mhs_{}", random_hex(8));
-        let password = Zeroizing::new(random_hex(16));
-        let raw_pair = Zeroizing::new(format!("{username}:{}", password.as_str()));
-        let expected_auth_header =
-            Zeroizing::new(format!("Basic {}", STANDARD.encode(raw_pair.as_bytes())));
-
-        let state = Arc::new(ProxyState {
-            policy,
-            username,
-            password,
-            expected_auth_header,
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBPROCESS_CONNECTIONS)),
+    pub(crate) fn start_with_deps_and_handle(
+        deps: ProxyDeps,
+        max_connections: usize,
+        direct_only: bool,
+        rt: &tokio::runtime::Handle,
+    ) -> MhsResult<Self> {
+        let dialer = Arc::new(SubprocessDialer {
+            deps: deps.clone(),
+            direct_only,
         });
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let loop_state = state.clone();
-        let accept_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            continue;
-                        };
-                        let Ok(permit) = loop_state.semaphore.clone().try_acquire_owned() else {
-                            drop(stream);
-                            continue;
-                        };
-                        let conn_state = loop_state.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, conn_state, permit).await;
-                        });
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            state,
-            listen_addr,
-            listener_raw_socket: raw_socket,
-            shutdown_tx,
-            accept_task: MutexHandle(std::sync::Mutex::new(Some(accept_handle))),
-        })
+        let relay = LoopbackRelay::start_with_handle(dialer, max_connections, rt)?;
+        Ok(Self { deps, relay })
     }
 
     /// Returns the bound loopback socket address (`127.0.0.1:<port>`).
     pub fn listen_addr(&self) -> SocketAddr {
-        self.listen_addr
+        self.relay.listen_addr()
     }
 
     /// Returns the raw Win32 socket handle of the listener for inheritance checks.
     pub fn listener_raw_socket(&self) -> isize {
-        self.listener_raw_socket
+        self.relay.listener_raw_socket()
     }
 
     /// Returns the ephemeral `mhs_<16hex>` username.
     pub fn username(&self) -> &str {
-        &self.state.username
+        self.relay.username()
     }
 
     /// Returns the ephemeral `<32hex>` password.
     pub fn password(&self) -> &str {
-        self.state.password.as_str()
+        self.relay.password()
+    }
+
+    /// Returns the number of currently available concurrency semaphore permits.
+    pub fn available_permits(&self) -> usize {
+        self.relay.available_permits()
+    }
+
+    pub(crate) fn take_error_for_host(&self, host: &str, port: u16) -> Option<MhsError> {
+        self.relay.take_error_for_host(host, port)
     }
 
     /// Returns the authenticated `http://mhs_<16hex>:<32hex>@127.0.0.1:<port>` proxy URL.
     pub fn proxy_url(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!(
-            "http://{}:{}@127.0.0.1:{}",
-            self.state.username,
-            self.state.password.as_str(),
-            self.listen_addr.port()
-        ))
+        self.relay.proxy_url()
     }
 
     /// Returns either the loopback relay URL (if needed) or direct Manual HTTP proxy URL.
     pub fn effective_subprocess_proxy_url(&self) -> Zeroizing<String> {
-        let cfg = self.state.policy.config_snapshot();
+        let cfg = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if Self::needs_local_relay(&cfg) {
             return self.proxy_url();
         }
@@ -271,273 +208,58 @@ impl SubprocessLoopbackProxy {
 
     /// Signals the accept loop to stop immediately.
     pub fn stop(&self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self
-            .accept_task
-            .0
-            .lock()
-            .expect("accept_task lock poisoned")
-            .take()
-        {
-            handle.abort();
-        }
+        self.relay.stop();
     }
 }
 
-impl Drop for SubprocessLoopbackProxy {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+pub(crate) async fn build_direct_nic_reqwest_client(
+    deps: &ProxyDeps,
+    binding: Option<&ResolvedNicBinding>,
+) -> MhsResult<(reqwest::Client, Option<LoopbackRelay>)> {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PAC_FETCH_TIMEOUT)
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .no_hickory_dns()
+        .dns_resolver(deps.resolver.clone());
 
-fn random_hex(byte_count: usize) -> String {
-    let mut buf = Zeroizing::new(vec![0u8; byte_count]);
-    OsRng.fill_bytes(&mut buf);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(byte_count * 2);
-    for &b in buf.iter() {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-fn verify_proxy_auth(headers: &HeaderMap, expected: &str) -> bool {
-    for val in headers.get_all(http::header::PROXY_AUTHORIZATION) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        let expected_token = expected.strip_prefix("Basic ").unwrap_or(expected);
-        if trimmed.len() == expected.len()
-            && trimmed
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case("Basic "))
-            && bool::from(trimmed.as_bytes()[6..].ct_eq(expected_token.as_bytes()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn response_with_status(status: StatusCode, msg: &str) -> Response<ProxyBody> {
-    let body = if msg.is_empty() {
-        ProxyBody::Empty
-    } else {
-        ProxyBody::Full(Some(Bytes::copy_from_slice(msg.as_bytes())))
-    };
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
-    resp
-}
-
-fn response_407() -> Response<ProxyBody> {
-    let mut resp = response_with_status(StatusCode::PROXY_AUTHENTICATION_REQUIRED, "");
-    resp.headers_mut().insert(
-        http::header::PROXY_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"MHS\""),
-    );
-    resp
-}
-
-async fn handle_connection(
-    stream: TcpStream,
-    state: Arc<ProxyState>,
-    _permit: OwnedSemaphorePermit,
-) {
-    let _ = stream.set_nodelay(true);
-    let io = TokioIo::new(stream);
-    let svc = service_fn(move |req: Request<Incoming>| {
-        let st = state.clone();
-        async move { Ok::<_, Infallible>(handle_proxy_request(req, st).await) }
-    });
-
-    let _ = server_http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .serve_connection(io, svc)
-        .with_upgrades()
-        .await;
-}
-
-async fn handle_proxy_request(
-    mut req: Request<Incoming>,
-    state: Arc<ProxyState>,
-) -> Response<ProxyBody> {
-    if !verify_proxy_auth(req.headers(), state.expected_auth_header.as_str()) {
-        return response_407();
-    }
-
-    if req.method() == Method::CONNECT {
-        let Some((target_host, target_port)) = parse_connect_authority(req.uri()) else {
-            return response_with_status(StatusCode::BAD_REQUEST, "invalid CONNECT authority");
-        };
-        let full_url = format!("https://{target_host}:{target_port}/");
-
-        let upstream =
-            match connect_upstream_tcp(&target_host, target_port, &full_url, true, &state.policy)
-                .await
-            {
-                Ok(up) => up,
-                Err(MhsError::SsrfBlocked(msg)) => {
-                    return response_with_status(
-                        StatusCode::FORBIDDEN,
-                        &format!("SSRF blocked: {msg}"),
-                    );
-                }
-                Err(e) => {
-                    return response_with_status(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("MHS Proxy Error: {e}"),
-                    );
-                }
-            };
-
-        let leftover = upstream.tunnel_leftover;
-        let on_upgrade = hyper::upgrade::on(&mut req);
-        tokio::spawn(async move {
-            if let Ok(upgraded) = on_upgrade.await {
-                let mut client_io = TokioIo::new(upgraded);
-                if !leftover.is_empty() && client_io.write_all(&leftover).await.is_err() {
-                    return;
-                }
-                let mut upstream_io = upstream.stream;
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
-            }
+    if binding.is_some() {
+        let dialer = Arc::new(SubprocessDialer {
+            deps: deps.clone(),
+            direct_only: true,
         });
-
-        return response_with_status(StatusCode::OK, "");
-    }
-
-    let uri = req.uri().clone();
-    let Some(scheme) = uri.scheme_str() else {
-        return response_with_status(StatusCode::BAD_REQUEST, "proxy URI missing scheme");
-    };
-    if !scheme.eq_ignore_ascii_case("http") {
-        return response_with_status(
-            StatusCode::BAD_REQUEST,
-            "plain HTTP forwarding requires http:// URI",
-        );
-    }
-    let Some(raw_host) = uri.host() else {
-        return response_with_status(StatusCode::BAD_REQUEST, "proxy URI missing host");
-    };
-    let Some(target_host) = sanitize_host_token(raw_host) else {
-        return response_with_status(StatusCode::BAD_REQUEST, "invalid target host");
-    };
-    let target_port = uri.port_u16().unwrap_or(80);
-    let full_url = uri.to_string();
-
-    let upstream = match connect_upstream_tcp(
-        &target_host,
-        target_port,
-        &full_url,
-        false,
-        &state.policy,
-    )
-    .await
-    {
-        Ok(up) => up,
-        Err(MhsError::SsrfBlocked(msg)) => {
-            return response_with_status(StatusCode::FORBIDDEN, &format!("SSRF blocked: {msg}"));
-        }
-        Err(e) => {
-            return response_with_status(StatusCode::BAD_GATEWAY, &format!("MHS Proxy Error: {e}"));
-        }
-    };
-
-    let (parts, body) = req.into_parts();
-    let forward_uri: Uri = if upstream.is_upstream_http_proxy {
-        parts.uri
+        let relay = LoopbackRelay::start(dialer, 32).await?;
+        let proxy = reqwest::Proxy::all(relay.proxy_url().as_str())
+            .map_err(|e| MhsError::Internal(format!("NIC direct proxy URL error: {e}")))?;
+        let client = builder
+            .proxy(proxy)
+            .build()
+            .map_err(|e| MhsError::Internal(format!("NIC direct client build error: {e}")))?;
+        Ok((client, Some(relay)))
     } else {
-        let pq = parts
-            .uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/");
-        match pq.parse::<Uri>() {
-            Ok(u) => u,
-            Err(_) => {
-                return response_with_status(StatusCode::BAD_REQUEST, "invalid target path");
-            }
-        }
-    };
-
-    let mut out_req = Request::builder()
-        .method(parts.method)
-        .uri(forward_uri)
-        .version(http::Version::HTTP_11)
-        .body(ProxyBody::Incoming(body))
-        .expect("valid hyper request");
-
-    for (name, val) in &parts.headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "proxy-authorization" || lower == "proxy-connection" {
-            continue;
-        }
-        out_req.headers_mut().append(name, val.clone());
-    }
-    if let Some(auth_val) = upstream.upstream_proxy_auth
-        && let Ok(hv) = HeaderValue::from_str(auth_val.as_str())
-    {
-        out_req
-            .headers_mut()
-            .insert(http::header::PROXY_AUTHORIZATION, hv);
-    }
-
-    let up_io = TokioIo::new(upstream.stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(up_io).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return response_with_status(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream HTTP handshake failed: {e}"),
-            );
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    match sender.send_request(out_req).await {
-        Ok(resp) => resp.map(ProxyBody::Incoming),
-        Err(e) => response_with_status(
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream HTTP request failed: {e}"),
-        ),
-    }
-}
-
-fn parse_connect_authority(uri: &Uri) -> Option<(String, u16)> {
-    let auth = uri.authority()?.as_str();
-    if let Some(rest) = auth.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = sanitize_host_token(&rest[..end])?;
-        let port_part = rest[end + 1..].trim();
-        let port = if let Some(p) = port_part.strip_prefix(':') {
-            p.parse::<u16>().ok().filter(|&v| v > 0)?
-        } else {
-            443
-        };
-        return Some((host, port));
-    }
-    if let Some((h, p)) = auth.rsplit_once(':') {
-        let host = sanitize_host_token(h)?;
-        let port = p.parse::<u16>().ok().filter(|&v| v > 0)?;
-        Some((host, port))
-    } else {
-        let host = sanitize_host_token(auth)?;
-        Some((host, 443))
+        let client = builder
+            .no_proxy()
+            .build()
+            .map_err(|e| MhsError::Internal(format!("direct client build error: {e}")))?;
+        Ok((client, None))
     }
 }
 
 async fn resolve_effective_route(
     full_url: &str,
     target_host: &str,
-    policy: &NetworkPolicyManager,
+    deps: &ProxyDeps,
+    binding: Option<&ResolvedNicBinding>,
+    direct_only: bool,
 ) -> MhsResult<UpstreamRoute> {
-    let cfg = policy.config_snapshot();
+    if direct_only {
+        return Ok(UpstreamRoute::Direct);
+    }
+    let cfg = deps
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mode = cfg.proxy_mode.trim();
     let user = cfg.proxy_user.trim().to_string();
     let pass = Zeroizing::new(cfg.proxy_password.expose().to_string());
@@ -581,16 +303,15 @@ async fn resolve_effective_route(
     }
 
     if mode.eq_ignore_ascii_case("PAC") && !cfg.pac_script_url.trim().is_empty() {
-        let pac_client = policy.build_client()?;
-        let script = policy
-            .pac_evaluator()
-            .load_pac_script(
-                cfg.pac_script_url.trim(),
-                &pac_client,
-                policy.nic_manager(),
-                policy.resolver(),
-            )
-            .await?;
+        let pac_url = cfg.pac_script_url.trim();
+        let script = if let Some(cached) = deps.pac_evaluator.cached_script(pac_url) {
+            cached
+        } else {
+            let (pac_client, _relay_guard) = build_direct_nic_reqwest_client(deps, binding).await?;
+            deps.pac_evaluator
+                .load_pac_script(pac_url, &pac_client, &deps.nic_manager, &deps.resolver)
+                .await?
+        };
         let token = crate::pac::evaluate_pac_find_proxy_for_url(&script, full_url, target_host);
         return match parse_pac_route(&token) {
             PacRoute::Direct => Ok(UpstreamRoute::Direct),
@@ -612,30 +333,69 @@ async fn resolve_effective_route(
     Ok(UpstreamRoute::Direct)
 }
 
+async fn dial_addrs_respecting_nic_and_loopback(
+    addrs: &[SocketAddr],
+    binding: Option<&ResolvedNicBinding>,
+    allow_loopback: bool,
+) -> MhsResult<TcpStream> {
+    if addrs.is_empty() {
+        return Err(MhsError::Io(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no target socket addresses available",
+        )));
+    }
+
+    let mut remote_addrs = Vec::new();
+    let mut loopback_addrs = Vec::new();
+    let mut family_incompatible = false;
+
+    for &sa in addrs {
+        let fam = IpFamily::from_socket_addr(sa);
+        if let Some(b) = binding
+            && !b.supports_family(fam)
+        {
+            family_incompatible = true;
+            continue;
+        }
+        if sa.ip().is_loopback() && allow_loopback {
+            loopback_addrs.push(sa);
+        } else {
+            remote_addrs.push(sa);
+        }
+    }
+
+    if !remote_addrs.is_empty() {
+        return dial_tcp_bound(&remote_addrs, binding, UPSTREAM_CONNECT_TIMEOUT).await;
+    }
+    if !loopback_addrs.is_empty() {
+        // Bind to loopback only AFTER `binding.supports_family` and caller policy allow loopback.
+        return dial_tcp_bound(&loopback_addrs, None, UPSTREAM_CONNECT_TIMEOUT).await;
+    }
+    if family_incompatible && let Some(b) = binding {
+        return Err(MhsError::VpnKillSwitch(format!(
+            "VPN kill-switch blocked connection: bound adapter '{}' lacks IP family for target",
+            b.adapter_name
+        )));
+    }
+    dial_tcp_bound(addrs, binding, UPSTREAM_CONNECT_TIMEOUT).await
+}
+
 async fn dial_proxy_endpoint(
     proxy_host: &str,
     proxy_port: u16,
     binding: Option<&ResolvedNicBinding>,
-    policy: &NetworkPolicyManager,
+    resolver: &HickorySsrfResolver,
 ) -> MhsResult<TcpStream> {
     let clean = proxy_host.trim().trim_matches(['[', ']']);
     let addrs: Vec<SocketAddr> = if let Ok(ip) = clean.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, proxy_port)]
     } else {
-        policy
-            .resolver()
-            .resolve_socket_addrs(clean, proxy_port)
-            .await?
+        resolver.resolve_socket_addrs(clean, proxy_port).await?
     };
 
-    // If user configured a local loopback proxy (e.g. 127.0.0.1:9050), dial loopback directly
-    // AFTER VPN NIC status was already validated above.
-    let eff_binding = if addrs.iter().all(|a| a.ip().is_loopback()) {
-        None
-    } else {
-        binding
-    };
-    dial_tcp_bound(&addrs, eff_binding, UPSTREAM_CONNECT_TIMEOUT).await
+    // Allow explicitly configured loopback proxies (e.g. 127.0.0.1:9050) ONLY after confirming
+    // active bound NIC status + IP family match; all non-loopback proxies enforce `IP_UNICAST_IF`.
+    dial_addrs_respecting_nic_and_loopback(&addrs, binding, true).await
 }
 
 async fn connect_upstream_tcp(
@@ -643,15 +403,17 @@ async fn connect_upstream_tcp(
     target_port: u16,
     full_url: &str,
     is_connect_tunnel: bool,
-    policy: &NetworkPolicyManager,
+    deps: &ProxyDeps,
+    direct_only: bool,
 ) -> MhsResult<UpstreamConnection> {
     // 1. Fail-closed VPN kill-switch validation before any DNS or socket call.
-    let binding = policy.nic_manager().resolve_active_binding()?;
+    let binding = deps.nic_manager.resolve_active_binding()?;
 
     // 2. Enforce SSRF host/IP policy on target BEFORE resolving or forwarding through any upstream proxy.
-    policy.resolver().validate_target_host(target_host)?;
+    deps.resolver.validate_target_host(target_host)?;
 
-    let route = resolve_effective_route(full_url, target_host, policy).await?;
+    let route =
+        resolve_effective_route(full_url, target_host, deps, binding.as_ref(), direct_only).await?;
     match route {
         UpstreamRoute::Socks5 {
             host,
@@ -659,9 +421,19 @@ async fn connect_upstream_tcp(
             user,
             pass,
         } => {
-            let mut stream = dial_proxy_endpoint(&host, port, binding.as_ref(), policy).await?;
-            socks5_connect_domain(&mut stream, target_host, target_port, &user, pass.as_str())
-                .await?;
+            let mut stream =
+                dial_proxy_endpoint(&host, port, binding.as_ref(), &deps.resolver).await?;
+            tokio::time::timeout(
+                UPSTREAM_HANDSHAKE_TIMEOUT,
+                socks5_connect_domain(&mut stream, target_host, target_port, &user, pass.as_str()),
+            )
+            .await
+            .map_err(|_| {
+                MhsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SOCKS5 upstream handshake timed out",
+                ))
+            })??;
             Ok(UpstreamConnection {
                 stream,
                 is_upstream_http_proxy: false,
@@ -675,7 +447,8 @@ async fn connect_upstream_tcp(
             user,
             pass,
         } => {
-            let mut stream = dial_proxy_endpoint(&host, port, binding.as_ref(), policy).await?;
+            let mut stream =
+                dial_proxy_endpoint(&host, port, binding.as_ref(), &deps.resolver).await?;
             let auth_hdr = (!user.is_empty()).then(|| {
                 let raw = Zeroizing::new(format!("{user}:{}", pass.as_str()));
                 Zeroizing::new(format!("Basic {}", STANDARD.encode(raw.as_bytes())))
@@ -691,7 +464,17 @@ async fn connect_upstream_tcp(
                 }
                 cmd.push_str("\r\n");
                 stream.write_all(cmd.as_bytes()).await?;
-                let tunnel_leftover = read_upstream_connect_200(&mut stream).await?;
+                let tunnel_leftover = tokio::time::timeout(
+                    UPSTREAM_HANDSHAKE_TIMEOUT,
+                    read_upstream_connect_200(&mut stream),
+                )
+                .await
+                .map_err(|_| {
+                    MhsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream HTTP proxy CONNECT timed out",
+                    ))
+                })??;
                 Ok(UpstreamConnection {
                     stream,
                     is_upstream_http_proxy: false,
@@ -708,11 +491,15 @@ async fn connect_upstream_tcp(
             }
         }
         UpstreamRoute::Direct => {
-            let addrs = policy
-                .resolver()
+            let addrs = deps
+                .resolver
                 .resolve_socket_addrs(target_host, target_port)
                 .await?;
-            let stream = dial_tcp_bound(&addrs, binding.as_ref(), UPSTREAM_CONNECT_TIMEOUT).await?;
+            let allow_loopback =
+                deps.resolver.loopback_policy() == LoopbackPolicy::AllowLoopbackLiteral;
+            let stream =
+                dial_addrs_respecting_nic_and_loopback(&addrs, binding.as_ref(), allow_loopback)
+                    .await?;
             Ok(UpstreamConnection {
                 stream,
                 is_upstream_http_proxy: false,

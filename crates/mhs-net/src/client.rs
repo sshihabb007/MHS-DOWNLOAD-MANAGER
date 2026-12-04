@@ -15,7 +15,6 @@ use mhs_core::path_safety::sanitize_file_name;
 use mhs_core::ssrf::{is_disallowed_hostname, is_disallowed_internal_ip, validate_external_uri};
 use regex::Regex;
 use reqwest::Method;
-use reqwest::dns::{Addrs, Name as ReqwestDnsName, Resolve, Resolving};
 use reqwest::header::{
     ACCEPT, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED,
@@ -24,8 +23,14 @@ use reqwest::header::{
 use url::Url;
 
 use crate::dns::{HickorySsrfResolver, LoopbackPolicy};
+use crate::geoip::lookup_geoip_code;
 use crate::nic_watcher::{IpFamily, NetworkEvent, NicBindingManager, ResolvedNicBinding};
 use crate::pac::{PacEvaluator, PacRoute, parse_pac_route, sanitize_host_token};
+use crate::relay::{ERR_TAG_KILL_SWITCH, ERR_TAG_SSRF, HEADER_MHS_ERROR};
+use crate::subprocess_proxy::{
+    INTERNAL_NIC_PROXY_MAX_CONNECTIONS, ProxyDeps, SubprocessLoopbackProxy,
+    build_direct_nic_reqwest_client,
+};
 
 /// Maximum HTTP redirect hops allowed per request (`10`, matching C# `MaxHttpRedirects`).
 pub const MAX_HTTP_REDIRECTS: usize = 10;
@@ -74,50 +79,9 @@ fn rfc2047_word_rx() -> &'static Regex {
 }
 
 #[derive(Clone)]
-struct PinnedFamilyResolver {
-    inner: Arc<HickorySsrfResolver>,
-    pin_family: Option<IpFamily>,
-}
-
-impl Resolve for PinnedFamilyResolver {
-    fn resolve(&self, name: ReqwestDnsName) -> Resolving {
-        let inner = self.inner.clone();
-        let pin = self.pin_family;
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let ips = inner
-                .resolve_ips_for_host(&host)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)?;
-            let filtered: Vec<SocketAddr> = match pin {
-                Some(fam) => {
-                    let matching: Vec<SocketAddr> = ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| IpFamily::from_addr(*ip) == fam)
-                        .map(|ip| SocketAddr::new(ip, 0))
-                        .collect();
-                    if matching.is_empty() {
-                        return Err(Box::new(MhsError::VpnKillSwitch(format!(
-                            "VPN kill-switch blocked {host}: no resolved IP matches bound {fam:?} family"
-                        )))
-                            as Box<dyn StdError + Send + Sync>);
-                    }
-                    matching
-                }
-                None => ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect(),
-            };
-            let addrs: Addrs = Box::new(filtered.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
-#[derive(Clone)]
 struct CachedClients {
     epoch: u64,
     primary_client: reqwest::Client,
-    secondary_v6_client: Option<reqwest::Client>,
 }
 
 /// Coordinates DNS mode, VPN NIC binding, proxy/PAC routing, and HTTP/2 client pool eviction (`SEC-09`).
@@ -129,7 +93,21 @@ pub struct NetworkPolicyManager {
     pool_epoch: AtomicU64,
     last_nic_epoch: AtomicU64,
     cached_clients: Mutex<Option<CachedClients>>,
+    internal_nic_proxy: Mutex<Option<Arc<SubprocessLoopbackProxy>>>,
     watcher_started: Mutex<bool>,
+}
+
+impl Drop for NetworkPolicyManager {
+    fn drop(&mut self) {
+        if let Some(proxy) = self
+            .internal_nic_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            proxy.stop();
+        }
+    }
 }
 
 impl NetworkPolicyManager {
@@ -168,14 +146,44 @@ impl NetworkPolicyManager {
             pool_epoch: AtomicU64::new(1),
             last_nic_epoch: AtomicU64::new(nic_epoch),
             cached_clients: Mutex::new(None),
+            internal_nic_proxy: Mutex::new(None),
             watcher_started: Mutex::new(false),
         });
         mgr.ensure_event_listener();
         mgr
     }
 
+    pub(crate) fn proxy_deps(&self) -> ProxyDeps {
+        ProxyDeps {
+            config: self.config.clone(),
+            nic_manager: self.nic_manager.clone(),
+            resolver: self.resolver.clone(),
+            pac_evaluator: self.pac_evaluator.clone(),
+        }
+    }
+
+    /// Returns the listening socket address of the internal NIC-bound loopback relay when active.
+    pub fn internal_nic_proxy_addr(&self) -> Option<SocketAddr> {
+        self.internal_nic_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.listen_addr())
+    }
+
+    fn take_internal_proxy_error(&self, host: &str, port: u16) -> Option<MhsError> {
+        self.internal_nic_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|p| p.take_error_for_host(host, port))
+    }
+
     fn ensure_event_listener(self: &Arc<Self>) {
-        let mut started = self.watcher_started.lock().expect("watcher lock poisoned");
+        let mut started = self
+            .watcher_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if *started {
             return;
         }
@@ -228,7 +236,18 @@ impl NetworkPolicyManager {
 
     fn evict_pools_and_caches(&self) {
         self.pool_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.cached_clients.lock().expect("client cache lock") = None;
+        *self
+            .cached_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(prev_proxy) = self
+            .internal_nic_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev_proxy.stop();
+        }
         self.resolver.flush_cache();
         self.pac_evaluator.clear_cache();
     }
@@ -242,7 +261,7 @@ impl NetworkPolicyManager {
     /// Updates the active configuration snapshot, syncing NIC binding, DNS resolver, and evicting pools.
     pub fn update_config(&self, cfg: AppConfig) {
         let adapter = cfg.bound_network_adapter.clone();
-        *self.config.write().expect("policy config lock poisoned") = cfg.clone();
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
         self.resolver.update_config(cfg);
         self.nic_manager.set_bound_adapter(adapter);
         self.evict_pools_and_caches();
@@ -252,7 +271,7 @@ impl NetworkPolicyManager {
     pub fn config_snapshot(&self) -> AppConfig {
         self.config
             .read()
-            .expect("policy config lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -281,13 +300,8 @@ impl NetworkPolicyManager {
         self.sync_nic_epoch();
     }
 
-    fn build_single_client(
-        &self,
-        cfg: &AppConfig,
-        local_ip: Option<IpAddr>,
-        pin_family: Option<IpFamily>,
-    ) -> MhsResult<reqwest::Client> {
-        let mut builder = reqwest::Client::builder()
+    fn base_client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -300,12 +314,11 @@ impl NetworkPolicyManager {
             .no_gzip()
             .no_deflate()
             .no_hickory_dns()
-            .dns_resolver(Arc::new(PinnedFamilyResolver {
-                inner: self.resolver.clone(),
-                pin_family,
-            }));
+            .dns_resolver(self.resolver.clone())
+    }
 
-        let mut uses_loopback_proxy = false;
+    fn build_direct_unbound_client(&self, cfg: &AppConfig) -> MhsResult<reqwest::Client> {
+        let mut builder = self.base_client_builder();
         let proxy_mode = cfg.proxy_mode.trim();
         let socks_host = if !cfg.socks_host.trim().is_empty() {
             cfg.socks_host.trim()
@@ -319,7 +332,6 @@ impl NetworkPolicyManager {
             let clean_host = sanitize_host_token(socks_host).ok_or_else(|| {
                 MhsError::InvalidUrl(format!("invalid SOCKS5 host: {socks_host:?}"))
             })?;
-            uses_loopback_proxy = is_loopback_literal(&clean_host);
             let port = if cfg.socks_port > 0 && cfg.socks_port <= 65535 {
                 cfg.socks_port as u16
             } else {
@@ -340,7 +352,6 @@ impl NetworkPolicyManager {
             let clean_host = sanitize_host_token(raw_host).ok_or_else(|| {
                 MhsError::InvalidUrl(format!("invalid HTTP proxy host: {raw_host:?}"))
             })?;
-            uses_loopback_proxy = is_loopback_literal(&clean_host);
             let port = if cfg.proxy_port > 0 && cfg.proxy_port <= 65535 {
                 cfg.proxy_port as u16
             } else {
@@ -393,15 +404,9 @@ impl NetworkPolicyManager {
             });
             builder = builder.proxy(custom_proxy);
         } else if proxy_mode.eq_ignore_ascii_case("System") {
-            // Leave reqwest's system proxy auto-detection enabled.
+            // Leave reqwest's system proxy auto-detection enabled when no VPN NIC binding is configured.
         } else {
             builder = builder.no_proxy();
-        }
-
-        if let Some(ip) = local_ip
-            && !uses_loopback_proxy
-        {
-            builder = builder.local_address(ip);
         }
 
         builder
@@ -409,13 +414,100 @@ impl NetworkPolicyManager {
             .map_err(|e| MhsError::Internal(format!("failed to build reqwest client: {e}")))
     }
 
+    fn get_or_start_internal_nic_proxy(&self) -> MhsResult<Arc<SubprocessLoopbackProxy>> {
+        let mut guard = self
+            .internal_nic_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *guard {
+            return Ok(existing.clone());
+        }
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+            MhsError::Internal(
+                "VPN-bound NetworkPolicyManager requires an active Tokio runtime".into(),
+            )
+        })?;
+        let proxy = Arc::new(SubprocessLoopbackProxy::start_with_deps_and_handle(
+            self.proxy_deps(),
+            INTERNAL_NIC_PROXY_MAX_CONNECTIONS,
+            false,
+            &rt,
+        )?);
+        *guard = Some(proxy.clone());
+        Ok(proxy)
+    }
+
+    fn build_bound_nic_client(&self) -> MhsResult<reqwest::Client> {
+        let nic_proxy = self.get_or_start_internal_nic_proxy()?;
+        // Route ALL outbound traffic for a bound VPN NIC through the internal loopback relay so every
+        // upstream TCP dial executes `dial_tcp_bound` (`IP_UNICAST_IF` / `IPV6_UNICAST_IF` + `bind`),
+        // eliminating `reqwest::local_address` `[::]:0` weak-host fallbacks completely.
+        let proxy = reqwest::Proxy::all(nic_proxy.proxy_url().as_str())
+            .map_err(|e| MhsError::Internal(format!("internal NIC proxy URL error: {e}")))?;
+        self.base_client_builder()
+            .proxy(proxy)
+            .build()
+            .map_err(|e| {
+                MhsError::Internal(format!("failed to build NIC-bound reqwest client: {e}"))
+            })
+    }
+
+    fn validate_static_proxy_family(
+        cfg: &AppConfig,
+        binding: &ResolvedNicBinding,
+    ) -> MhsResult<()> {
+        let mode = cfg.proxy_mode.trim();
+        let socks_host = if !cfg.socks_host.trim().is_empty() {
+            cfg.socks_host.trim()
+        } else {
+            cfg.proxy_address.trim()
+        };
+
+        if (mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy) && !socks_host.is_empty() {
+            let clean = sanitize_host_token(socks_host).ok_or_else(|| {
+                MhsError::InvalidUrl(format!("invalid SOCKS5 host: {socks_host:?}"))
+            })?;
+            if let Ok(ip) = clean.trim_matches(['[', ']']).parse::<IpAddr>()
+                && !binding.supports_family(IpFamily::from_addr(ip))
+            {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "VPN kill-switch blocked SOCKS5 proxy {ip}: bound adapter '{}' lacks matching IP family",
+                    binding.adapter_name
+                )));
+            }
+        } else if (mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
+            && !cfg.proxy_address.trim().is_empty()
+        {
+            let clean = sanitize_host_token(cfg.proxy_address.trim()).ok_or_else(|| {
+                MhsError::InvalidUrl(format!("invalid HTTP proxy host: {:?}", cfg.proxy_address))
+            })?;
+            if let Ok(ip) = clean.trim_matches(['[', ']']).parse::<IpAddr>()
+                && !binding.supports_family(IpFamily::from_addr(ip))
+            {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "VPN kill-switch blocked HTTP proxy {ip}: bound adapter '{}' lacks matching IP family",
+                    binding.adapter_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn get_or_build_clients(&self) -> MhsResult<(CachedClients, Option<ResolvedNicBinding>)> {
         self.sync_nic_epoch();
         let binding = self.nic_manager.resolve_active_binding()?;
         let cur_epoch = self.pool_epoch.load(Ordering::Acquire);
 
+        let cfg = self.config_snapshot();
+        if let Some(ref b) = binding {
+            Self::validate_static_proxy_family(&cfg, b)?;
+        }
+
         {
-            let guard = self.cached_clients.lock().expect("client cache lock");
+            let guard = self
+                .cached_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.as_ref()
                 && cached.epoch == cur_epoch
             {
@@ -423,42 +515,29 @@ impl NetworkPolicyManager {
             }
         }
 
-        let cfg = self.config_snapshot();
-        let (primary_client, secondary_v6_client) = match &binding {
-            None => (self.build_single_client(&cfg, None, None)?, None),
-            Some(b) => match (b.ipv4, b.ipv6) {
-                (Some(v4), Some(v6)) => (
-                    self.build_single_client(&cfg, Some(IpAddr::V4(v4)), Some(IpFamily::V4))?,
-                    Some(self.build_single_client(
-                        &cfg,
-                        Some(IpAddr::V6(v6)),
-                        Some(IpFamily::V6),
-                    )?),
-                ),
-                (Some(v4), None) => (
-                    self.build_single_client(&cfg, Some(IpAddr::V4(v4)), Some(IpFamily::V4))?,
-                    None,
-                ),
-                (None, Some(v6)) => (
-                    self.build_single_client(&cfg, Some(IpAddr::V6(v6)), Some(IpFamily::V6))?,
-                    None,
-                ),
-                (None, None) => {
-                    return Err(MhsError::VpnKillSwitch(format!(
-                        "bound adapter '{}' has no active IPv4 or IPv6 address",
-                        b.adapter_name
-                    )));
-                }
-            },
+        let primary_client = if binding.is_some() {
+            self.build_bound_nic_client()?
+        } else {
+            if let Some(prev) = self
+                .internal_nic_proxy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                prev.stop();
+            }
+            self.build_direct_unbound_client(&cfg)?
         };
 
         let cached = CachedClients {
             epoch: cur_epoch,
             primary_client,
-            secondary_v6_client,
         };
         if self.pool_epoch.load(Ordering::Acquire) == cur_epoch {
-            *self.cached_clients.lock().expect("client cache lock") = Some(cached.clone());
+            *self
+                .cached_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(cached.clone());
         }
         Ok((cached, binding))
     }
@@ -469,48 +548,118 @@ impl NetworkPolicyManager {
         Ok(bundle.primary_client)
     }
 
-    /// Selects the client matching `url` (both IP literals and dual-stack bound NIC hostnames).
-    pub(crate) async fn client_for_url(&self, url: &Url) -> MhsResult<reqwest::Client> {
-        let (bundle, binding) = self.get_or_build_clients()?;
-        let host = url.host_str().unwrap_or("");
-        let clean = host.trim_matches(['[', ']']);
+    async fn validate_hop_against_binding(
+        &self,
+        url: &Url,
+        binding: &ResolvedNicBinding,
+    ) -> MhsResult<()> {
+        let cfg = self.config_snapshot();
+        Self::validate_static_proxy_family(&cfg, binding)?;
 
-        if let Some(b) = binding {
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                let fam = IpFamily::from_addr(ip);
-                if !b.supports_family(fam) {
-                    return Err(MhsError::VpnKillSwitch(format!(
-                        "VPN kill-switch blocked {ip}: bound adapter '{}' lacks {fam:?} address",
-                        b.adapter_name
-                    )));
-                }
-                if fam == IpFamily::V6
-                    && let Some(v6_client) = bundle.secondary_v6_client
-                {
-                    return Ok(v6_client);
-                }
-            } else if let Some(v6_client) = bundle.secondary_v6_client {
-                let cfg = self.config_snapshot();
-                let mode = cfg.proxy_mode.trim();
-                let remote_dns_proxy = mode.eq_ignore_ascii_case("SOCKS5")
-                    || cfg.use_socks_proxy
-                    || mode.eq_ignore_ascii_case("Manual")
-                    || cfg.use_http_proxy;
-                if !remote_dns_proxy
-                    && let Ok(ips) = self.resolver.resolve_ips_for_host(clean).await
-                    && !ips.iter().any(IpAddr::is_ipv4)
-                    && ips.iter().any(IpAddr::is_ipv6)
-                {
-                    return Ok(v6_client);
+        let mode = cfg.proxy_mode.trim();
+        let mut is_proxied_via_remote_host = mode.eq_ignore_ascii_case("SOCKS5")
+            || cfg.use_socks_proxy
+            || mode.eq_ignore_ascii_case("Manual")
+            || cfg.use_http_proxy;
+
+        if !is_proxied_via_remote_host
+            && mode.eq_ignore_ascii_case("PAC")
+            && !cfg.pac_script_url.trim().is_empty()
+        {
+            let target_host = url.host_str().unwrap_or("");
+            let directive = self.pac_evaluator.evaluate_cached(
+                cfg.pac_script_url.trim(),
+                url.as_str(),
+                target_host,
+            );
+            match parse_pac_route(&directive) {
+                PacRoute::Direct => {}
+                PacRoute::HttpProxy { host, .. } | PacRoute::Socks5 { host, .. } => {
+                    is_proxied_via_remote_host = true;
+                    let clean_proxy = host.trim().trim_matches(['[', ']']);
+                    if let Ok(ip) = clean_proxy.parse::<IpAddr>() {
+                        let fam = IpFamily::from_addr(ip);
+                        if !binding.supports_family(fam) {
+                            return Err(MhsError::VpnKillSwitch(format!(
+                                "VPN kill-switch blocked PAC proxy {ip}: bound adapter '{}' lacks {fam:?} address",
+                                binding.adapter_name
+                            )));
+                        }
+                    } else if !clean_proxy.is_empty() {
+                        self.resolver.resolve_ips_for_host(clean_proxy).await?;
+                    }
                 }
             }
+        }
+
+        let host = url.host_str().unwrap_or("");
+        let clean = host.trim_matches(['[', ']']);
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            let fam = IpFamily::from_addr(ip);
+            if !binding.supports_family(fam) {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "VPN kill-switch blocked {ip}: bound adapter '{}' lacks {fam:?} address",
+                    binding.adapter_name
+                )));
+            }
+        } else if !is_proxied_via_remote_host && !clean.is_empty() {
+            // Enforce SSRF and bound IP family compatibility before issuing request to relay.
+            self.resolver.resolve_ips_for_host(clean).await?;
+        }
+        Ok(())
+    }
+
+    fn uses_remote_dns_proxy_for_url(&self, url: &Url) -> bool {
+        let cfg = self.config_snapshot();
+        let mode = cfg.proxy_mode.trim();
+        let socks_host = if !cfg.socks_host.trim().is_empty() {
+            cfg.socks_host.trim()
+        } else {
+            cfg.proxy_address.trim()
+        };
+        if (mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy) && !socks_host.is_empty() {
+            return true;
+        }
+        if (mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
+            && !cfg.proxy_address.trim().is_empty()
+        {
+            return true;
+        }
+        if mode.eq_ignore_ascii_case("PAC") && !cfg.pac_script_url.trim().is_empty() {
+            let host = url.host_str().unwrap_or("");
+            if self
+                .pac_evaluator
+                .cached_script(cfg.pac_script_url.trim())
+                .is_none()
+            {
+                return true;
+            }
+            let directive =
+                self.pac_evaluator
+                    .evaluate_cached(cfg.pac_script_url.trim(), url.as_str(), host);
+            return !matches!(parse_pac_route(&directive), PacRoute::Direct);
+        }
+        false
+    }
+
+    /// Selects the [`reqwest::Client`] enforcing current NIC binding and proxy policy for `url`.
+    pub(crate) async fn client_for_url(&self, url: &Url) -> MhsResult<reqwest::Client> {
+        let (bundle, binding) = self.get_or_build_clients()?;
+        if let Some(ref b) = binding {
+            self.validate_hop_against_binding(url, b).await?;
         }
         Ok(bundle.primary_client)
     }
 
     /// Constructs a [`MhsHttpClient`] bound to this policy manager.
     pub fn http_client(self: &Arc<Self>) -> MhsResult<MhsHttpClient> {
-        let _ = self.build_client()?;
+        let binding = self.nic_manager.resolve_active_binding()?;
+        if let Some(ref b) = binding {
+            Self::validate_static_proxy_family(&self.config_snapshot(), b)?;
+        }
+        if binding.is_none() || tokio::runtime::Handle::try_current().is_ok() {
+            let _ = self.build_client()?;
+        }
         Ok(MhsHttpClient {
             policy: self.clone(),
         })
@@ -629,10 +778,34 @@ impl MhsHttpClient {
             if self.policy.pac_evaluator.cached_script(pac_url).is_some() {
                 return Ok(());
             }
-            let direct_client =
-                self.policy
-                    .build_single_client(&AppConfig::default(), None, None)?;
-            self.policy
+            let binding = self.policy.nic_manager.resolve_active_binding()?;
+            if let Ok(parsed) = Url::parse(pac_url)
+                && (parsed.scheme().eq_ignore_ascii_case("http")
+                    || parsed.scheme().eq_ignore_ascii_case("https"))
+            {
+                let pac_host = parsed.host_str().unwrap_or("");
+                self.policy.resolver.validate_target_host(pac_host)?;
+                if let Some(ref b) = binding {
+                    let clean = pac_host.trim_matches(['[', ']']);
+                    if let Ok(ip) = clean.parse::<IpAddr>() {
+                        let fam = IpFamily::from_addr(ip);
+                        if !b.supports_family(fam) {
+                            return Err(MhsError::VpnKillSwitch(format!(
+                                "VPN kill-switch blocked PAC fetch from {ip}: bound adapter '{}' lacks {fam:?} address",
+                                b.adapter_name
+                            )));
+                        }
+                    } else if !clean.is_empty() {
+                        self.policy.resolver.resolve_ips_for_host(clean).await?;
+                    }
+                }
+            }
+
+            let deps = self.policy.proxy_deps();
+            let (direct_client, relay_guard) =
+                build_direct_nic_reqwest_client(&deps, binding.as_ref()).await?;
+            let load_res = self
+                .policy
                 .pac_evaluator
                 .load_pac_script(
                     pac_url,
@@ -640,7 +813,19 @@ impl MhsHttpClient {
                     &self.policy.nic_manager,
                     &self.policy.resolver,
                 )
-                .await?;
+                .await;
+            if let Err(err) = load_res {
+                if let Some(ref relay) = relay_guard
+                    && let Ok(parsed) = Url::parse(pac_url)
+                {
+                    let pac_host = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
+                    let pac_port = parsed.port_or_known_default().unwrap_or(80);
+                    if let Some(rel_err) = relay.take_error_for_host(pac_host, pac_port) {
+                        return Err(rel_err);
+                    }
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -676,6 +861,9 @@ impl MhsHttpClient {
         };
 
         let mut current_url = initial_uri.clone();
+        if strip_creds || strip_auth_only {
+            strip_userinfo(&mut current_url);
+        }
         let mut current_method = spec.method.clone();
         let mut current_post_body = if !strip_creds && !strip_auth_only {
             spec.post_body.clone()
@@ -780,7 +968,45 @@ impl MhsHttpClient {
                     .body(body.clone());
             }
 
-            let resp = req_builder.send().await.map_err(map_reqwest_error)?;
+            let cur_host = current_url
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .to_string();
+            let cur_port = current_url.port_or_known_default().unwrap_or(80);
+            let resp = match req_builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(proxy_err) =
+                        self.policy.take_internal_proxy_error(&cur_host, cur_port)
+                    {
+                        return Err(proxy_err);
+                    }
+                    return Err(map_reqwest_error(e));
+                }
+            };
+            if let Some(tag) = resp
+                .headers()
+                .get(HEADER_MHS_ERROR)
+                .and_then(|v| v.to_str().ok())
+            {
+                if tag.eq_ignore_ascii_case(ERR_TAG_KILL_SWITCH) {
+                    let body_msg = resp.text().await.unwrap_or_default();
+                    return Err(MhsError::VpnKillSwitch(if body_msg.is_empty() {
+                        "VPN kill-switch blocked request".into()
+                    } else {
+                        body_msg
+                    }));
+                }
+                if tag.eq_ignore_ascii_case(ERR_TAG_SSRF) {
+                    let body_msg = resp.text().await.unwrap_or_default();
+                    return Err(MhsError::SsrfBlocked(if body_msg.is_empty() {
+                        "SSRF policy blocked request".into()
+                    } else {
+                        body_msg
+                    }));
+                }
+            }
             let status = resp.status().as_u16();
 
             if spec.retry_own_ua_on_403_412
@@ -838,6 +1064,11 @@ impl MhsHttpClient {
                     current_post_body = None;
                     strip_userinfo(&mut next_uri);
                     if !initial_was_local_or_private {
+                        if is_disallowed_hostname(&next_host) {
+                            return Err(MhsError::SsrfBlocked(format!(
+                                "blocked redirect from public origin to internal/loopback host: {next_host}"
+                            )));
+                        }
                         self.policy.resolver.validate_target_host(&next_host)?;
                     } else if is_non_loopback_internal_host(&next_host) {
                         return Err(MhsError::SsrfBlocked(format!(
@@ -895,6 +1126,7 @@ impl MhsHttpClient {
         let host = parsed.host_str().unwrap_or("");
         self.policy.resolver.validate_target_host(host)?;
         let _ = self.policy.nic_manager.resolve_active_binding()?;
+        self.ensure_pac_loaded().await?;
 
         let mut meta = ProbeMetadata {
             final_url: parsed.to_string(),
@@ -902,7 +1134,13 @@ impl MhsHttpClient {
             ..ProbeMetadata::default()
         };
 
-        if let Ok((ip, cc)) = self.policy.resolver.resolve_with_geoip(host).await {
+        let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            meta.server_ip = ip.to_string();
+            meta.server_country_code = lookup_geoip_code(ip).to_string();
+        } else if !self.policy.uses_remote_dns_proxy_for_url(&parsed)
+            && let Ok((ip, cc)) = self.policy.resolver.resolve_with_geoip(host).await
+        {
             meta.server_ip = ip.to_string();
             meta.server_country_code = cc.to_string();
         }
