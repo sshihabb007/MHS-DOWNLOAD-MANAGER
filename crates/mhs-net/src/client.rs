@@ -1,0 +1,1530 @@
+use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use mhs_core::checksum::{ExpectedChecksum, extract_server_digest_spec};
+use mhs_core::error::{MhsError, MhsResult};
+use mhs_core::models::{AppConfig, DEFAULT_USER_AGENT};
+use mhs_core::path_safety::sanitize_file_name;
+use mhs_core::ssrf::{is_disallowed_hostname, is_disallowed_internal_ip, validate_external_uri};
+use regex::Regex;
+use reqwest::Method;
+use reqwest::dns::{Addrs, Name as ReqwestDnsName, Resolve, Resolving};
+use reqwest::header::{
+    ACCEPT, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED,
+    LOCATION, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT,
+};
+use url::Url;
+
+use crate::dns::{HickorySsrfResolver, LoopbackPolicy};
+use crate::nic_watcher::{IpFamily, NetworkEvent, NicBindingManager, ResolvedNicBinding};
+use crate::pac::{PacEvaluator, PacRoute, parse_pac_route, sanitize_host_token};
+
+/// Maximum HTTP redirect hops allowed per request (`10`, matching C# `MaxHttpRedirects`).
+pub const MAX_HTTP_REDIRECTS: usize = 10;
+/// Threshold (`512 KiB`) under which an HTML response for a binary target is treated as an error page.
+pub const MAX_HTML_INTERSTITIAL_BYTES: i64 = 512 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const OWN_FALLBACK_USER_AGENT: &str = concat!("MHS-Download-Manager/", env!("CARGO_PKG_VERSION"));
+
+fn content_range_total_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| Regex::new(r"/(\d+)").expect("valid Content-Range regex"))
+}
+
+fn cd_ext_param_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        Regex::new(r#"(?i)filename\*\s*=\s*(?:"([^"]+)"|([^;\r\n]+))"#)
+            .expect("valid Content-Disposition filename* regex")
+    })
+}
+
+fn cd_quoted_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        Regex::new(r#"(?i)filename\s*=\s*"((?:\\.|[^"])+)""#)
+            .expect("valid Content-Disposition quoted filename regex")
+    })
+}
+
+fn cd_unquoted_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        Regex::new(r"(?i)filename\s*=\s*([^;\r\n]+)")
+            .expect("valid Content-Disposition unquoted filename regex")
+    })
+}
+
+fn rfc2047_word_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        Regex::new(r"=\?([^?\r\n]+)\?([BbQq])\?([^?\r\n]+)\?=")
+            .expect("valid RFC 2047 encoded-word regex")
+    })
+}
+
+#[derive(Clone)]
+struct PinnedFamilyResolver {
+    inner: Arc<HickorySsrfResolver>,
+    pin_family: Option<IpFamily>,
+}
+
+impl Resolve for PinnedFamilyResolver {
+    fn resolve(&self, name: ReqwestDnsName) -> Resolving {
+        let inner = self.inner.clone();
+        let pin = self.pin_family;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = inner
+                .resolve_ips_for_host(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)?;
+            let filtered: Vec<SocketAddr> = match pin {
+                Some(fam) => {
+                    let matching: Vec<SocketAddr> = ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| IpFamily::from_addr(*ip) == fam)
+                        .map(|ip| SocketAddr::new(ip, 0))
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(Box::new(MhsError::VpnKillSwitch(format!(
+                            "VPN kill-switch blocked {host}: no resolved IP matches bound {fam:?} family"
+                        )))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                    matching
+                }
+                None => ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect(),
+            };
+            let addrs: Addrs = Box::new(filtered.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedClients {
+    epoch: u64,
+    primary_client: reqwest::Client,
+    secondary_v6_client: Option<reqwest::Client>,
+}
+
+/// Coordinates DNS mode, VPN NIC binding, proxy/PAC routing, and HTTP/2 client pool eviction (`SEC-09`).
+pub struct NetworkPolicyManager {
+    config: Arc<RwLock<AppConfig>>,
+    nic_manager: Arc<NicBindingManager>,
+    resolver: Arc<HickorySsrfResolver>,
+    pac_evaluator: Arc<PacEvaluator>,
+    pool_epoch: AtomicU64,
+    last_nic_epoch: AtomicU64,
+    cached_clients: Mutex<Option<CachedClients>>,
+    watcher_started: Mutex<bool>,
+}
+
+impl NetworkPolicyManager {
+    /// Creates a [`NetworkPolicyManager`] with production [`LoopbackPolicy::Deny`].
+    pub fn new(config: AppConfig) -> Arc<Self> {
+        let nic = Arc::new(NicBindingManager::new(config.bound_network_adapter.clone()));
+        Self::with_components(config, nic, LoopbackPolicy::Deny)
+    }
+
+    /// Creates a [`NetworkPolicyManager`] from an explicit [`NicBindingManager`] and [`LoopbackPolicy`].
+    pub fn with_components(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+    ) -> Arc<Self> {
+        let resolver = Arc::new(HickorySsrfResolver::new(
+            config.clone(),
+            nic_manager.clone(),
+            loopback_policy,
+        ));
+        Self::with_resolver(config, nic_manager, resolver)
+    }
+
+    /// Creates a [`NetworkPolicyManager`] with a pre-built [`HickorySsrfResolver`] (for tests or custom backends).
+    pub fn with_resolver(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        resolver: Arc<HickorySsrfResolver>,
+    ) -> Arc<Self> {
+        let nic_epoch = nic_manager.epoch();
+        let mgr = Arc::new(Self {
+            config: Arc::new(RwLock::new(config)),
+            nic_manager,
+            resolver,
+            pac_evaluator: Arc::new(PacEvaluator::new()),
+            pool_epoch: AtomicU64::new(1),
+            last_nic_epoch: AtomicU64::new(nic_epoch),
+            cached_clients: Mutex::new(None),
+            watcher_started: Mutex::new(false),
+        });
+        mgr.ensure_event_listener();
+        mgr
+    }
+
+    fn ensure_event_listener(self: &Arc<Self>) {
+        let mut started = self.watcher_started.lock().expect("watcher lock poisoned");
+        if *started {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        *started = true;
+        let mut rx = self.nic_manager.subscribe();
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(
+                        NetworkEvent::AdapterChanged { .. }
+                        | NetworkEvent::VpnKillSwitchTripped { .. },
+                    ) => {
+                        if let Some(this) = weak.upgrade() {
+                            this.sync_nic_epoch();
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(NetworkEvent::NetworkRestored { .. }) => {
+                        if let Some(this) = weak.upgrade() {
+                            this.on_network_restored();
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(this) = weak.upgrade() {
+                            this.sync_nic_epoch();
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn sync_nic_epoch(&self) {
+        let cur_nic = self.nic_manager.epoch();
+        let prev = self.last_nic_epoch.swap(cur_nic, Ordering::AcqRel);
+        if cur_nic != prev {
+            self.evict_pools_and_caches();
+        }
+    }
+
+    fn evict_pools_and_caches(&self) {
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.cached_clients.lock().expect("client cache lock") = None;
+        self.resolver.flush_cache();
+        self.pac_evaluator.clear_cache();
+    }
+
+    /// Returns the monotonic HTTP pool epoch (bumps on every NIC change or kill-switch event).
+    pub fn pool_epoch(&self) -> u64 {
+        self.sync_nic_epoch();
+        self.pool_epoch.load(Ordering::Acquire)
+    }
+
+    /// Updates the active configuration snapshot, syncing NIC binding, DNS resolver, and evicting pools.
+    pub fn update_config(&self, cfg: AppConfig) {
+        let adapter = cfg.bound_network_adapter.clone();
+        *self.config.write().expect("policy config lock poisoned") = cfg.clone();
+        self.resolver.update_config(cfg);
+        self.nic_manager.set_bound_adapter(adapter);
+        self.evict_pools_and_caches();
+    }
+
+    /// Returns a cloned snapshot of the current [`AppConfig`].
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.config
+            .read()
+            .expect("policy config lock poisoned")
+            .clone()
+    }
+
+    /// Returns the shared [`NicBindingManager`].
+    pub fn nic_manager(&self) -> &Arc<NicBindingManager> {
+        &self.nic_manager
+    }
+
+    /// Returns the shared [`HickorySsrfResolver`].
+    pub fn resolver(&self) -> &Arc<HickorySsrfResolver> {
+        &self.resolver
+    }
+
+    /// Returns the shared [`PacEvaluator`].
+    pub fn pac_evaluator(&self) -> &Arc<PacEvaluator> {
+        &self.pac_evaluator
+    }
+
+    /// Explicitly notifies the policy manager that the VPN kill-switch tripped.
+    pub fn on_vpn_kill_switch_tripped(&self, _reason: &str) {
+        self.evict_pools_and_caches();
+    }
+
+    /// Explicitly notifies the policy manager that network connectivity restored.
+    pub fn on_network_restored(&self) {
+        self.sync_nic_epoch();
+    }
+
+    fn build_single_client(
+        &self,
+        cfg: &AppConfig,
+        local_ip: Option<IpAddr>,
+        pin_family: Option<IpFamily>,
+    ) -> MhsResult<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(32)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .http2_adaptive_window(true)
+            .no_gzip()
+            .no_deflate()
+            .no_hickory_dns()
+            .dns_resolver(Arc::new(PinnedFamilyResolver {
+                inner: self.resolver.clone(),
+                pin_family,
+            }));
+
+        let mut uses_loopback_proxy = false;
+        let proxy_mode = cfg.proxy_mode.trim();
+        let socks_host = if !cfg.socks_host.trim().is_empty() {
+            cfg.socks_host.trim()
+        } else {
+            cfg.proxy_address.trim()
+        };
+
+        if (proxy_mode.eq_ignore_ascii_case("SOCKS5") || cfg.use_socks_proxy)
+            && !socks_host.is_empty()
+        {
+            let clean_host = sanitize_host_token(socks_host).ok_or_else(|| {
+                MhsError::InvalidUrl(format!("invalid SOCKS5 host: {socks_host:?}"))
+            })?;
+            uses_loopback_proxy = is_loopback_literal(&clean_host);
+            let port = if cfg.socks_port > 0 && cfg.socks_port <= 65535 {
+                cfg.socks_port as u16
+            } else {
+                1080
+            };
+            let proxy_url = format_host_port_url("socks5h", &clean_host, port);
+            let mut proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| MhsError::InvalidUrl(format!("invalid SOCKS5 proxy URL: {e}")))?
+                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
+            if !cfg.proxy_user.trim().is_empty() {
+                proxy = proxy.basic_auth(cfg.proxy_user.trim(), cfg.proxy_password.expose());
+            }
+            builder = builder.proxy(proxy);
+        } else if (proxy_mode.eq_ignore_ascii_case("Manual") || cfg.use_http_proxy)
+            && !cfg.proxy_address.trim().is_empty()
+        {
+            let raw_host = cfg.proxy_address.trim();
+            let clean_host = sanitize_host_token(raw_host).ok_or_else(|| {
+                MhsError::InvalidUrl(format!("invalid HTTP proxy host: {raw_host:?}"))
+            })?;
+            uses_loopback_proxy = is_loopback_literal(&clean_host);
+            let port = if cfg.proxy_port > 0 && cfg.proxy_port <= 65535 {
+                cfg.proxy_port as u16
+            } else {
+                8080
+            };
+            let proxy_url = format_host_port_url("http", &clean_host, port);
+            let mut proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| MhsError::InvalidUrl(format!("invalid HTTP proxy URL: {e}")))?
+                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
+            if !cfg.proxy_user.trim().is_empty() {
+                proxy = proxy.basic_auth(cfg.proxy_user.trim(), cfg.proxy_password.expose());
+            }
+            builder = builder.proxy(proxy);
+        } else if proxy_mode.eq_ignore_ascii_case("PAC") && !cfg.pac_script_url.trim().is_empty() {
+            let pac_source = cfg.pac_script_url.trim().to_string();
+            let pac_eval = self.pac_evaluator.clone();
+            let p_user = cfg.proxy_user.trim().to_string();
+            let p_pass = cfg.proxy_password.expose().to_string();
+            let custom_proxy = reqwest::Proxy::custom(move |url| {
+                let host = url.host_str().unwrap_or("");
+                if is_loopback_literal(host) {
+                    return None;
+                }
+                let directive = pac_eval.evaluate_cached(&pac_source, url.as_str(), host);
+                match parse_pac_route(&directive) {
+                    PacRoute::Direct => None,
+                    PacRoute::HttpProxy { host, port } => {
+                        let proxy_url = format_host_port_url("http", &host, port);
+                        if let Ok(mut parsed) = Url::parse(&proxy_url) {
+                            if !p_user.is_empty() {
+                                let _ = parsed.set_username(&p_user);
+                                let _ = parsed.set_password(Some(&p_pass));
+                            }
+                            return Some(parsed);
+                        }
+                        None
+                    }
+                    PacRoute::Socks5 { host, port } => {
+                        let proxy_url = format_host_port_url("socks5h", &host, port);
+                        if let Ok(mut parsed) = Url::parse(&proxy_url) {
+                            if !p_user.is_empty() {
+                                let _ = parsed.set_username(&p_user);
+                                let _ = parsed.set_password(Some(&p_pass));
+                            }
+                            return Some(parsed);
+                        }
+                        None
+                    }
+                }
+            });
+            builder = builder.proxy(custom_proxy);
+        } else if proxy_mode.eq_ignore_ascii_case("System") {
+            // Leave reqwest's system proxy auto-detection enabled.
+        } else {
+            builder = builder.no_proxy();
+        }
+
+        if let Some(ip) = local_ip
+            && !uses_loopback_proxy
+        {
+            builder = builder.local_address(ip);
+        }
+
+        builder
+            .build()
+            .map_err(|e| MhsError::Internal(format!("failed to build reqwest client: {e}")))
+    }
+
+    fn get_or_build_clients(&self) -> MhsResult<(CachedClients, Option<ResolvedNicBinding>)> {
+        self.sync_nic_epoch();
+        let binding = self.nic_manager.resolve_active_binding()?;
+        let cur_epoch = self.pool_epoch.load(Ordering::Acquire);
+
+        {
+            let guard = self.cached_clients.lock().expect("client cache lock");
+            if let Some(cached) = guard.as_ref()
+                && cached.epoch == cur_epoch
+            {
+                return Ok((cached.clone(), binding));
+            }
+        }
+
+        let cfg = self.config_snapshot();
+        let (primary_client, secondary_v6_client) = match &binding {
+            None => (self.build_single_client(&cfg, None, None)?, None),
+            Some(b) => match (b.ipv4, b.ipv6) {
+                (Some(v4), Some(v6)) => (
+                    self.build_single_client(&cfg, Some(IpAddr::V4(v4)), Some(IpFamily::V4))?,
+                    Some(self.build_single_client(
+                        &cfg,
+                        Some(IpAddr::V6(v6)),
+                        Some(IpFamily::V6),
+                    )?),
+                ),
+                (Some(v4), None) => (
+                    self.build_single_client(&cfg, Some(IpAddr::V4(v4)), Some(IpFamily::V4))?,
+                    None,
+                ),
+                (None, Some(v6)) => (
+                    self.build_single_client(&cfg, Some(IpAddr::V6(v6)), Some(IpFamily::V6))?,
+                    None,
+                ),
+                (None, None) => {
+                    return Err(MhsError::VpnKillSwitch(format!(
+                        "bound adapter '{}' has no active IPv4 or IPv6 address",
+                        b.adapter_name
+                    )));
+                }
+            },
+        };
+
+        let cached = CachedClients {
+            epoch: cur_epoch,
+            primary_client,
+            secondary_v6_client,
+        };
+        if self.pool_epoch.load(Ordering::Acquire) == cur_epoch {
+            *self.cached_clients.lock().expect("client cache lock") = Some(cached.clone());
+        }
+        Ok((cached, binding))
+    }
+
+    /// Builds or returns the pooled [`reqwest::Client`] enforcing current NIC binding and proxy policy.
+    pub fn build_client(&self) -> MhsResult<reqwest::Client> {
+        let (bundle, _) = self.get_or_build_clients()?;
+        Ok(bundle.primary_client)
+    }
+
+    /// Selects the client matching `url` (both IP literals and dual-stack bound NIC hostnames).
+    pub(crate) async fn client_for_url(&self, url: &Url) -> MhsResult<reqwest::Client> {
+        let (bundle, binding) = self.get_or_build_clients()?;
+        let host = url.host_str().unwrap_or("");
+        let clean = host.trim_matches(['[', ']']);
+
+        if let Some(b) = binding {
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                let fam = IpFamily::from_addr(ip);
+                if !b.supports_family(fam) {
+                    return Err(MhsError::VpnKillSwitch(format!(
+                        "VPN kill-switch blocked {ip}: bound adapter '{}' lacks {fam:?} address",
+                        b.adapter_name
+                    )));
+                }
+                if fam == IpFamily::V6
+                    && let Some(v6_client) = bundle.secondary_v6_client
+                {
+                    return Ok(v6_client);
+                }
+            } else if let Some(v6_client) = bundle.secondary_v6_client {
+                let cfg = self.config_snapshot();
+                let mode = cfg.proxy_mode.trim();
+                let remote_dns_proxy = mode.eq_ignore_ascii_case("SOCKS5")
+                    || cfg.use_socks_proxy
+                    || mode.eq_ignore_ascii_case("Manual")
+                    || cfg.use_http_proxy;
+                if !remote_dns_proxy
+                    && let Ok(ips) = self.resolver.resolve_ips_for_host(clean).await
+                    && !ips.iter().any(IpAddr::is_ipv4)
+                    && ips.iter().any(IpAddr::is_ipv6)
+                {
+                    return Ok(v6_client);
+                }
+            }
+        }
+        Ok(bundle.primary_client)
+    }
+
+    /// Constructs a [`MhsHttpClient`] bound to this policy manager.
+    pub fn http_client(self: &Arc<Self>) -> MhsResult<MhsHttpClient> {
+        let _ = self.build_client()?;
+        Ok(MhsHttpClient {
+            policy: self.clone(),
+        })
+    }
+}
+
+/// Request descriptor for [`MhsHttpClient::send`] supporting range headers, credentials, and safe redirects.
+#[derive(Debug, Clone)]
+pub struct HttpRequestSpec {
+    pub method: Method,
+    pub url: String,
+    pub headers: HeaderMap,
+    pub cookies: Option<String>,
+    pub omit_cookies: bool,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    pub auth_basic: Option<(String, String)>,
+    pub post_body: Option<Bytes>,
+    pub range: Option<(i64, Option<i64>)>,
+    pub if_range: Option<String>,
+    pub user_agent: Option<String>,
+    pub force_strip_credentials: bool,
+    pub origin_url: Option<String>,
+    pub retry_own_ua_on_403_412: bool,
+}
+
+impl HttpRequestSpec {
+    /// Creates a basic request specification for `method` and `url`.
+    pub fn new(method: Method, url: impl Into<String>) -> Self {
+        Self {
+            method,
+            url: url.into(),
+            headers: HeaderMap::new(),
+            cookies: None,
+            omit_cookies: false,
+            referer: None,
+            origin: None,
+            auth_basic: None,
+            post_body: None,
+            range: None,
+            if_range: None,
+            user_agent: None,
+            force_strip_credentials: false,
+            origin_url: None,
+            retry_own_ua_on_403_412: false,
+        }
+    }
+}
+
+/// Metadata extracted by [`MhsHttpClient::probe_url`] matching `ShihabProbeMetadata`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeMetadata {
+    pub success: bool,
+    pub final_url: String,
+    pub suggested_file_name: String,
+    pub content_type: String,
+    pub content_length: i64,
+    pub accepts_ranges: bool,
+    pub last_modified: String,
+    pub etag: String,
+    pub digest_spec: Option<ExpectedChecksum>,
+    pub server_ip: String,
+    pub server_country_code: String,
+    pub is_html_page: bool,
+    pub is_hls_playlist: bool,
+    pub status_code: u16,
+    pub error_message: Option<String>,
+}
+
+impl Default for ProbeMetadata {
+    fn default() -> Self {
+        Self {
+            success: false,
+            final_url: String::new(),
+            suggested_file_name: "download.bin".to_string(),
+            content_type: String::new(),
+            content_length: -1,
+            accepts_ranges: false,
+            last_modified: String::new(),
+            etag: String::new(),
+            digest_spec: None,
+            server_ip: String::new(),
+            server_country_code: "UN".to_string(),
+            is_html_page: false,
+            is_hls_playlist: false,
+            status_code: 0,
+            error_message: None,
+        }
+    }
+}
+
+/// High-level async HTTP/2 + SOCKS5 + PAC + VPN-NIC client enforcing SSRF and cross-origin redirect hygiene.
+#[derive(Clone)]
+pub struct MhsHttpClient {
+    policy: Arc<NetworkPolicyManager>,
+}
+
+impl MhsHttpClient {
+    /// Creates an [`MhsHttpClient`] attached to `policy`.
+    pub fn new(policy: Arc<NetworkPolicyManager>) -> Self {
+        Self { policy }
+    }
+
+    /// Returns the owning [`NetworkPolicyManager`].
+    pub fn policy(&self) -> &Arc<NetworkPolicyManager> {
+        &self.policy
+    }
+
+    /// Ensures PAC scripts (when `proxy_mode == "PAC"`) are preloaded before request dispatch.
+    pub async fn ensure_pac_loaded(&self) -> MhsResult<()> {
+        let cfg = self.policy.config_snapshot();
+        if cfg.proxy_mode.trim().eq_ignore_ascii_case("PAC")
+            && !cfg.pac_script_url.trim().is_empty()
+        {
+            let pac_url = cfg.pac_script_url.trim();
+            if self.policy.pac_evaluator.cached_script(pac_url).is_some() {
+                return Ok(());
+            }
+            let direct_client =
+                self.policy
+                    .build_single_client(&AppConfig::default(), None, None)?;
+            self.policy
+                .pac_evaluator
+                .load_pac_script(
+                    pac_url,
+                    &direct_client,
+                    &self.policy.nic_manager,
+                    &self.policy.resolver,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Executes `spec` following up to `MAX_HTTP_REDIRECTS` (10) SSRF-checked hops and stripping cross-origin secrets.
+    pub async fn send(&self, spec: HttpRequestSpec) -> MhsResult<reqwest::Response> {
+        let initial_uri = validate_http_only_url(&spec.url)?;
+        let initial_host = initial_uri.host_str().unwrap_or("");
+        self.policy.resolver.validate_target_host(initial_host)?;
+        let _ = self.policy.nic_manager.resolve_active_binding()?;
+        self.ensure_pac_loaded().await?;
+
+        let initial_was_local_or_private = is_disallowed_hostname(initial_host);
+        let origin_uri = spec
+            .origin_url
+            .as_deref()
+            .and_then(|u| Url::parse(u.trim()).ok());
+
+        let same_cluster_initial = origin_uri
+            .as_ref()
+            .is_none_or(|orig| is_trusted_same_cluster_cookie_redirect(orig, &initial_uri));
+        let mut strip_auth_only = !spec.force_strip_credentials
+            && same_cluster_initial
+            && origin_uri
+                .as_ref()
+                .is_some_and(|orig| !is_same_http_origin(orig, &initial_uri));
+        let mut strip_creds = spec.force_strip_credentials || !same_cluster_initial;
+
+        let mut active_cookies = if !strip_creds && !spec.omit_cookies {
+            spec.cookies.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut current_url = initial_uri.clone();
+        let mut current_method = spec.method.clone();
+        let mut current_post_body = if !strip_creds && !strip_auth_only {
+            spec.post_body.clone()
+        } else {
+            None
+        };
+
+        let mut tried_own_ua = false;
+        let mut active_ua_override: Option<String> = None;
+        let cfg_snapshot = self.policy.config_snapshot();
+
+        let mut hop = 0usize;
+        while hop <= MAX_HTTP_REDIRECTS {
+            // Re-check bound NIC before every hop so mid-redirect VPN drop fails closed.
+            let _ = self.policy.nic_manager.resolve_active_binding()?;
+            let client = self.policy.client_for_url(&current_url).await?;
+
+            let is_direct_gv = is_direct_mobile_googlevideo_url(current_url.as_str());
+            let mut req_builder = client.request(current_method.clone(), current_url.as_str());
+
+            let ua = active_ua_override
+                .as_deref()
+                .or(spec.user_agent.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if cfg_snapshot.default_user_agent.trim().is_empty() {
+                        DEFAULT_USER_AGENT
+                    } else {
+                        cfg_snapshot.default_user_agent.trim()
+                    }
+                });
+            req_builder = req_builder.header(USER_AGENT, ua);
+            req_builder = req_builder.header(ACCEPT, "*/*");
+            req_builder = req_builder.header("Want-Repr-Digest", "sha-256=9, md5=3");
+
+            // Copy caller-specified extra headers, scrubbing sensitive headers across origins.
+            for (name, value) in &spec.headers {
+                let lower = name.as_str().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "user-agent" | "host" | "range" | "if-range" | "want-repr-digest"
+                ) {
+                    continue;
+                }
+                if (strip_creds || strip_auth_only)
+                    && matches!(lower.as_str(), "authorization" | "referer" | "origin")
+                {
+                    continue;
+                }
+                if (strip_creds || spec.omit_cookies || is_direct_gv) && lower == "cookie" {
+                    continue;
+                }
+                req_builder = req_builder.header(name, value);
+            }
+
+            if !(strip_creds || strip_auth_only) && !is_direct_gv {
+                if let Some(ref referer) = spec.referer
+                    && !referer.trim().is_empty()
+                {
+                    req_builder = req_builder.header(REFERER, referer.trim());
+                }
+                if let Some(ref origin) = spec.origin
+                    && !origin.trim().is_empty()
+                {
+                    req_builder = req_builder.header(ORIGIN, origin.trim());
+                }
+                if let Some((ref user, ref pass)) = spec.auth_basic
+                    && !user.trim().is_empty()
+                {
+                    let encoded = STANDARD.encode(format!("{user}:{pass}"));
+                    req_builder = req_builder.header(AUTHORIZATION, format!("Basic {encoded}"));
+                }
+            }
+
+            if !strip_creds && !spec.omit_cookies && !is_direct_gv && !active_cookies.is_empty() {
+                req_builder = req_builder.header(COOKIE, active_cookies.as_str());
+            }
+
+            if let Some((start, end_opt)) = spec.range
+                && start >= 0
+            {
+                let range_val = match end_opt {
+                    Some(end) if end >= start => format!("bytes={start}-{end}"),
+                    _ => format!("bytes={start}-"),
+                };
+                req_builder = req_builder.header(RANGE, range_val);
+                if let Some(ref if_range) = spec.if_range
+                    && !if_range.trim().is_empty()
+                {
+                    req_builder = req_builder.header(IF_RANGE, if_range.trim());
+                }
+            }
+
+            if !strip_creds
+                && !strip_auth_only
+                && current_method == Method::POST
+                && spec.range.is_none_or(|(s, _)| s <= 0)
+                && let Some(ref body) = current_post_body
+            {
+                req_builder = req_builder
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.clone());
+            }
+
+            let resp = req_builder.send().await.map_err(map_reqwest_error)?;
+            let status = resp.status().as_u16();
+
+            if spec.retry_own_ua_on_403_412
+                && !tried_own_ua
+                && (status == 403 || status == 412)
+                && !is_real_googlevideo_domain(current_url.as_str())
+            {
+                tried_own_ua = true;
+                active_ua_override = Some(OWN_FALLBACK_USER_AGENT.to_string());
+                continue;
+            }
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if !strip_creds && !spec.omit_cookies {
+                    active_cookies = merge_cookie_headers(&active_cookies, resp.headers());
+                }
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MhsError::InvalidUrl("redirect response missing Location header".into())
+                    })?;
+
+                let mut next_uri = current_url.join(loc).map_err(|e| {
+                    MhsError::InvalidUrl(format!("invalid redirect Location {loc:?}: {e}"))
+                })?;
+                if !next_uri.scheme().eq_ignore_ascii_case("http")
+                    && !next_uri.scheme().eq_ignore_ascii_case("https")
+                {
+                    return Err(MhsError::SsrfBlocked(format!(
+                        "blocked non-HTTP(S) redirect scheme: {}",
+                        next_uri.scheme()
+                    )));
+                }
+                let next_host = next_uri.host_str().unwrap_or("").to_string();
+                if next_host.is_empty() {
+                    return Err(MhsError::InvalidUrl("redirect URL missing host".into()));
+                }
+
+                // Always block metadata / .internal endpoints on redirect regardless of origin.
+                if is_always_blocked_metadata_or_internal_host(&next_host) {
+                    return Err(MhsError::SsrfBlocked(format!(
+                        "blocked redirect to internal or cloud metadata host: {next_host}"
+                    )));
+                }
+
+                let same_cluster = is_trusted_same_cluster_cookie_redirect(&initial_uri, &next_uri);
+                if !same_cluster {
+                    strip_creds = true;
+                    strip_auth_only = true;
+                    active_cookies.clear();
+                    current_post_body = None;
+                    strip_userinfo(&mut next_uri);
+                    if !initial_was_local_or_private {
+                        self.policy.resolver.validate_target_host(&next_host)?;
+                    } else if is_non_loopback_internal_host(&next_host) {
+                        return Err(MhsError::SsrfBlocked(format!(
+                            "blocked redirect to non-loopback internal address: {next_host}"
+                        )));
+                    }
+                } else if !is_same_http_origin(&initial_uri, &next_uri) {
+                    strip_auth_only = true;
+                    current_post_body = None;
+                    strip_userinfo(&mut next_uri);
+                }
+
+                if strip_creds || strip_auth_only {
+                    strip_userinfo(&mut next_uri);
+                }
+
+                if matches!(status, 301..=303) && current_method == Method::POST {
+                    current_method = Method::GET;
+                    current_post_body = None;
+                }
+
+                current_url = next_uri;
+                hop += 1;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+
+        Err(MhsError::Io(std::io::Error::other(format!(
+            "too many HTTP redirects (> {MAX_HTTP_REDIRECTS})"
+        ))))
+    }
+
+    /// Probes `url` using `GET Range: bytes=0-0` (falling back to `HEAD`), populating [`ProbeMetadata`].
+    pub async fn probe_url(
+        &self,
+        url: &str,
+        extra_headers: Option<&HeaderMap>,
+    ) -> MhsResult<ProbeMetadata> {
+        let mut spec = HttpRequestSpec::new(Method::GET, url);
+        if let Some(hdrs) = extra_headers {
+            spec.headers = hdrs.clone();
+        }
+        spec.retry_own_ua_on_403_412 = true;
+        self.probe_url_with_spec(spec).await
+    }
+
+    /// Probes a URL with full [`HttpRequestSpec`] context (cookies, referer, Basic auth, UA).
+    pub async fn probe_url_with_spec(
+        &self,
+        base_spec: HttpRequestSpec,
+    ) -> MhsResult<ProbeMetadata> {
+        let parsed = validate_http_only_url(&base_spec.url)?;
+        let host = parsed.host_str().unwrap_or("");
+        self.policy.resolver.validate_target_host(host)?;
+        let _ = self.policy.nic_manager.resolve_active_binding()?;
+
+        let mut meta = ProbeMetadata {
+            final_url: parsed.to_string(),
+            suggested_file_name: extract_filename_from_url(parsed.as_str()),
+            ..ProbeMetadata::default()
+        };
+
+        if let Ok((ip, cc)) = self.policy.resolver.resolve_with_geoip(host).await {
+            meta.server_ip = ip.to_string();
+            meta.server_country_code = cc.to_string();
+        }
+
+        // Primary probe: GET Range: bytes=0-0
+        let mut range_spec = base_spec.clone();
+        range_spec.method = Method::GET;
+        range_spec.range = Some((0, Some(0)));
+        range_spec.retry_own_ua_on_403_412 = true;
+
+        match self.send(range_spec).await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if resp.status().is_success() {
+                    populate_probe_from_response(&mut meta, &resp);
+                    meta.success = true;
+                    return Ok(meta);
+                }
+                if !matches!(code, 405 | 416 | 501) {
+                    meta.status_code = code;
+                    meta.error_message = Some(format!("HTTP {code}"));
+                    return Ok(meta);
+                }
+            }
+            Err(
+                e @ (MhsError::SsrfBlocked(_)
+                | MhsError::VpnKillSwitch(_)
+                | MhsError::InvalidUrl(_)),
+            ) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+
+        // Fallback probe: HEAD
+        let mut head_spec = base_spec;
+        head_spec.method = Method::HEAD;
+        head_spec.range = None;
+        head_spec.retry_own_ua_on_403_412 = true;
+
+        match self.send(head_spec).await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                populate_probe_from_response(&mut meta, &resp);
+                if resp.status().is_success() {
+                    meta.success = true;
+                } else {
+                    meta.success = false;
+                    meta.error_message = Some(format!("HTTP {code}"));
+                }
+                Ok(meta)
+            }
+            Err(
+                e @ (MhsError::SsrfBlocked(_)
+                | MhsError::VpnKillSwitch(_)
+                | MhsError::InvalidUrl(_)),
+            ) => Err(e),
+            Err(e) => {
+                meta.success = false;
+                meta.error_message = Some(e.to_string());
+                Ok(meta)
+            }
+        }
+    }
+}
+
+fn populate_probe_from_response(meta: &mut ProbeMetadata, resp: &reqwest::Response) {
+    let final_url = resp.url().as_str();
+    meta.final_url = final_url.to_string();
+    meta.suggested_file_name = extract_filename_from_url(final_url);
+    meta.status_code = resp.status().as_u16();
+
+    let headers = resp.headers();
+    if let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        meta.content_type = ct.to_string();
+    }
+    if let Some(lm) = headers.get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
+        meta.last_modified = lm.to_string();
+    }
+    if let Some(etag) = headers.get(ETAG).and_then(|v| v.to_str().ok()) {
+        meta.etag = etag.to_string();
+    }
+
+    let hdr_pairs: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_string(), val.to_string()))
+        })
+        .collect();
+    meta.digest_spec = extract_server_digest_spec(meta.status_code, &hdr_pairs);
+
+    if let Some(cd) = headers
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(parsed_name) = parse_content_disposition_name(cd)
+    {
+        meta.suggested_file_name = sanitize_file_name(&parsed_name);
+    }
+
+    let content_range = headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let accept_ranges = headers
+        .get(ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if meta.status_code == 206 && !content_range.is_empty() {
+        meta.accepts_ranges = true;
+        if let Some(caps) = content_range_total_rx().captures(content_range)
+            && let Ok(total) = caps[1].parse::<i64>()
+        {
+            meta.content_length = total;
+        }
+    } else {
+        if accept_ranges.to_ascii_lowercase().contains("bytes") {
+            meta.accepts_ranges = true;
+        }
+        if let Some(cl_hdr) = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            meta.content_length = cl_hdr;
+        }
+    }
+
+    let ct_lower = meta.content_type.to_ascii_lowercase();
+    if ct_lower.contains("text/html") {
+        meta.is_html_page = true;
+    }
+    if ct_lower.contains("mpegurl") || meta.final_url.to_ascii_lowercase().contains(".m3u8") {
+        meta.is_hls_playlist = true;
+    }
+}
+
+fn validate_http_only_url(raw: &str) -> MhsResult<Url> {
+    let parsed = validate_external_uri(raw, false)?;
+    if !parsed.scheme().eq_ignore_ascii_case("http")
+        && !parsed.scheme().eq_ignore_ascii_case("https")
+    {
+        return Err(MhsError::InvalidUrl(format!(
+            "unsupported HTTP scheme: {}",
+            parsed.scheme()
+        )));
+    }
+    Ok(parsed)
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> MhsError {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(&err);
+    while let Some(src) = cur {
+        if let Some(mhs) = src.downcast_ref::<MhsError>() {
+            return match mhs {
+                MhsError::SsrfBlocked(m) => MhsError::SsrfBlocked(m.clone()),
+                MhsError::VpnKillSwitch(m) => MhsError::VpnKillSwitch(m.clone()),
+                MhsError::InvalidUrl(m) => MhsError::InvalidUrl(m.clone()),
+                MhsError::PathUnsafe(m) => MhsError::PathUnsafe(m.clone()),
+                other => MhsError::Internal(other.to_string()),
+            };
+        }
+        cur = src.source();
+    }
+    MhsError::Io(std::io::Error::other(err.to_string()))
+}
+
+fn format_host_port_url(scheme: &str, host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn strip_userinfo(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
+fn is_loopback_literal(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() && !is_disallowed_ipv4_mapped(ip))
+}
+
+fn is_disallowed_ipv4_mapped(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+fn is_always_blocked_metadata_or_internal_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty() || lower == "metadata.google.internal" || lower.ends_with(".internal") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_non_loopback_internal_ip(ip);
+    }
+    false
+}
+
+fn is_non_loopback_internal_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return false;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_non_loopback_internal_ip(ip);
+    }
+    is_disallowed_hostname(clean)
+}
+
+fn is_non_loopback_internal_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() && !is_disallowed_ipv4_mapped(ip) {
+        return false;
+    }
+    is_disallowed_internal_ip(ip)
+}
+
+fn is_real_googlevideo_domain(url_str: &str) -> bool {
+    let Ok(u) = Url::parse(url_str) else {
+        return false;
+    };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "googlevideo.com" || host.ends_with(".googlevideo.com")
+}
+
+fn is_direct_mobile_googlevideo_url(url_str: &str) -> bool {
+    if !is_real_googlevideo_domain(url_str) {
+        return false;
+    }
+    let Ok(u) = Url::parse(url_str) else {
+        return false;
+    };
+    let mut client_val = None;
+    let mut has_bui = false;
+    let mut dur_sec: Option<f64> = None;
+    for (k, v) in u.query_pairs() {
+        if k.eq_ignore_ascii_case("c") {
+            client_val = Some(v.into_owned());
+        } else if k.eq_ignore_ascii_case("bui") && !v.is_empty() {
+            has_bui = true;
+        } else if k.eq_ignore_ascii_case("dur")
+            && let Ok(d) = v.parse::<f64>()
+        {
+            dur_sec = Some(d);
+        }
+    }
+    match client_val.as_deref() {
+        Some(c) if c.eq_ignore_ascii_case("VISIONOS") => true,
+        Some(c) if c.eq_ignore_ascii_case("ANDROID") || c.eq_ignore_ascii_case("IOS") => {
+            !(has_bui && dur_sec.is_some_and(|d| d > 55.0))
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether two HTTP(S) URLs share the exact same scheme, host, and effective port.
+pub fn is_same_http_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(b.host_str().unwrap_or("").trim_end_matches('.'))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Returns `true` when `next_uri` shares `initial_uri`'s origin OR both are HTTPS under `archive.org` / `*.archive.org`.
+pub fn is_trusted_same_cluster_cookie_redirect(initial_uri: &Url, next_uri: &Url) -> bool {
+    if is_same_http_origin(initial_uri, next_uri) {
+        return true;
+    }
+    if !initial_uri.scheme().eq_ignore_ascii_case("https")
+        || !next_uri.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    let h1 = initial_uri
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let h2 = next_uri
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let h1_archive = h1 == "archive.org" || h1.ends_with(".archive.org");
+    let h2_archive = h2 == "archive.org" || h2.ends_with(".archive.org");
+    h1_archive && h2_archive
+}
+
+fn merge_cookie_headers(existing: &str, resp_headers: &HeaderMap) -> String {
+    let set_cookies: Vec<&str> = resp_headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if set_cookies.is_empty() {
+        return existing.to_string();
+    }
+
+    let mut jar: HashMap<String, (String, String)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    if !existing.trim().is_empty() {
+        for part in existing.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    let lower = key.to_ascii_lowercase();
+                    if !jar.contains_key(&lower) {
+                        order.push(lower.clone());
+                    }
+                    jar.insert(lower, (key.to_string(), v.trim().to_string()));
+                }
+            }
+        }
+    }
+
+    for raw in set_cookies {
+        let kv_part = raw.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = kv_part.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                let lower = key.to_ascii_lowercase();
+                if !jar.contains_key(&lower) {
+                    order.push(lower.clone());
+                }
+                jar.insert(lower, (key.to_string(), v.trim().to_string()));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for (idx, lower) in order.iter().enumerate() {
+        if let Some((orig_key, val)) = jar.get(lower) {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(orig_key);
+            out.push('=');
+            out.push_str(val);
+        }
+    }
+    out
+}
+
+/// Checks if a binary download received a small (`<= 512 KiB`) HTML error/login interstitial payload.
+pub fn is_unexpected_html_error_payload(
+    file_name: &str,
+    content_type: &str,
+    content_length: i64,
+    sniff: &[u8],
+) -> bool {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if ext.is_empty()
+        || matches!(
+            ext.as_str(),
+            ".html"
+                | ".htm"
+                | ".xhtml"
+                | ".mhtml"
+                | ".svg"
+                | ".xml"
+                | ".txt"
+                | ".php"
+                | ".asp"
+                | ".aspx"
+                | ".jsp"
+        )
+    {
+        return false;
+    }
+
+    let ct_lower = content_type.to_ascii_lowercase();
+    let ct_html = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml");
+
+    let mut start = 0usize;
+    while start < sniff.len()
+        && matches!(
+            sniff[start],
+            b' ' | b'\t' | b'\r' | b'\n' | 0xEF | 0xBB | 0xBF
+        )
+    {
+        start += 1;
+    }
+    let body_looks_html = if sniff.len().saturating_sub(start) > 5 {
+        let take = (sniff.len() - start).min(128);
+        let head = String::from_utf8_lossy(&sniff[start..start + take]).to_ascii_lowercase();
+        head.starts_with("<!doctype html")
+            || head.starts_with("<html")
+            || head.starts_with("<head")
+            || head.contains("<title>")
+    } else {
+        false
+    };
+
+    if !ct_html && !body_looks_html {
+        return false;
+    }
+    content_length <= 0 || content_length <= MAX_HTML_INTERSTITIAL_BYTES
+}
+
+/// Parses RFC 5987 (`filename*=charset'lang'value`), RFC 2047 (`=?charset?B|Q?...?=`),
+/// and `%XX`-encoded filenames from an HTTP `Content-Disposition` header value.
+pub fn parse_content_disposition_name(header: &str) -> Option<String> {
+    if header.trim().is_empty() {
+        return None;
+    }
+
+    if let Some(caps) = cd_ext_param_rx().captures(header) {
+        let raw_ext = caps
+            .get(1)
+            .map(|m| m.as_str().trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| caps.get(2).map(|m| m.as_str().trim().trim_matches('"')))
+            .unwrap_or("");
+        if let Some(q1) = raw_ext.find('\'')
+            && let Some(rel_q2) = raw_ext[q1 + 1..].find('\'')
+        {
+            let charset = raw_ext[..q1].trim();
+            let encoded = raw_ext[q1 + 1 + rel_q2 + 1..].trim();
+            let decoded = decode_percent_encoded_bytes(encoded, charset);
+            if !decoded.trim().is_empty() {
+                return Some(decoded.trim().to_string());
+            }
+        } else if !raw_ext.is_empty() {
+            let decoded = decode_percent_encoded_bytes(raw_ext, "utf-8");
+            if !decoded.trim().is_empty() {
+                return Some(decoded.trim().to_string());
+            }
+        }
+    }
+
+    if let Some(caps) = cd_quoted_rx().captures(header) {
+        let unescaped = caps[1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .trim()
+            .to_string();
+        let decoded = decode_content_disposition_token(&unescaped);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    if let Some(caps) = cd_unquoted_rx().captures(header) {
+        let unquoted = caps[1].trim().trim_matches('"');
+        let decoded = decode_content_disposition_token(unquoted);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    None
+}
+
+/// Extracts and sanitizes a fallback filename from a URL path (`download.bin` if missing).
+pub fn extract_filename_from_url(url_str: &str) -> String {
+    if let Ok(parsed) = Url::parse(url_str.trim())
+        && let Some(last) = parsed.path_segments().and_then(|mut s| s.next_back())
+    {
+        let decoded = decode_percent_encoded_bytes(last, "utf-8");
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() {
+            return sanitize_file_name(trimmed);
+        }
+    }
+    "download.bin".to_string()
+}
+
+fn decode_content_disposition_token(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut cur = raw.to_string();
+    if cur.contains("=?") {
+        cur = decode_rfc2047_encoded_words(&cur);
+    }
+    if cur.contains('%') {
+        let pct = decode_percent_encoded_bytes(&cur, "utf-8");
+        if !pct.trim().is_empty() {
+            cur = pct;
+        }
+    }
+    cur.trim().to_string()
+}
+
+fn decode_rfc2047_encoded_words(input: &str) -> String {
+    rfc2047_word_rx()
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            let charset = caps[1].trim();
+            let enc_kind = caps[2].to_ascii_uppercase();
+            let data = &caps[3];
+            if enc_kind == "B" {
+                match STANDARD.decode(data) {
+                    Ok(raw) => decode_bytes_with_charset(&raw, charset),
+                    Err(_) => caps[0].to_string(),
+                }
+            } else {
+                let bytes = decode_q_encoding_bytes(data);
+                decode_bytes_with_charset(&bytes, charset)
+            }
+        })
+        .into_owned()
+}
+
+fn decode_q_encoding_bytes(data: &str) -> Vec<u8> {
+    let raw = data.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'_' {
+            out.push(b' ');
+            i += 1;
+        } else if raw[i] == b'='
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_percent_encoded_bytes(input: &str, charset: &str) -> String {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    decode_bytes_with_charset(&out, charset)
+}
+
+fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> String {
+    let lower = charset.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "utf-8" || lower == "utf8" {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if lower == "iso-8859-1" || lower == "latin1" || lower == "latin-1" {
+        return bytes.iter().map(|&b| char::from(b)).collect();
+    }
+    if lower == "windows-1252" || lower == "cp1252" {
+        return bytes.iter().map(|&b| decode_cp1252_byte(b)).collect();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_cp1252_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        other => char::from(other),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Ensures `HeaderName`/`HeaderValue` helpers stay cleanly imported when needed externally.
+#[allow(dead_code)]
+fn _validate_header_pair(k: &str, v: &str) -> Option<(HeaderName, HeaderValue)> {
+    Some((
+        HeaderName::from_bytes(k.as_bytes()).ok()?,
+        HeaderValue::from_str(v).ok()?,
+    ))
+}

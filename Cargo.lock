@@ -1413,8 +1413,11 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "subtle",
+ "tempfile",
  "tokio",
  "url",
+ "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

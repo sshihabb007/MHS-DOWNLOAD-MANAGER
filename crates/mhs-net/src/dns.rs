@@ -1,0 +1,978 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
+use std::os::windows::io::AsRawSocket;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use hickory_resolver::Resolver;
+use hickory_resolver::config::{
+    LookupIpStrategy, NameServerConfig, NameServerConfigGroup, ResolveHosts, ResolverConfig,
+    ResolverOpts,
+};
+use hickory_resolver::name_server::GenericConnector;
+use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::runtime::iocompat::AsyncIoTokioAsStd;
+use hickory_resolver::proto::runtime::{RuntimeProvider, TokioHandle, TokioTime};
+use hickory_resolver::proto::xfer::Protocol as DnsProtocol;
+use hickory_resolver::system_conf::read_system_conf;
+use mhs_core::error::{MhsError, MhsResult};
+use mhs_core::models::AppConfig;
+use mhs_core::ssrf::{is_disallowed_hostname, is_disallowed_internal_ip, validate_external_uri};
+use reqwest::dns::{Addrs, Name as ReqwestDnsName, Resolve, Resolving};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::{TcpSocket, UdpSocket};
+use url::Url;
+
+use crate::geoip::lookup_geoip_code;
+use crate::nic_watcher::{IpFamily, NicBindingManager, ResolvedNicBinding, bind_socket_to_nic};
+
+/// Maximum cached entries per DNS cache table (`512`, matching C# `MaxDohCacheEntries`).
+pub const MAX_DNS_CACHE_ENTRIES: usize = 512;
+/// Plain UDP/TCP DNS cache TTL (`60 seconds`).
+pub const PLAIN_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Encrypted DoH and System DNS cache TTL (`5 minutes`).
+pub const DOH_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Maximum DoH HTTP response body bytes (`512 KiB`).
+pub const MAX_DOH_RESPONSE_BYTES: usize = 512 * 1024;
+const DOH_TIMEOUT: Duration = Duration::from_millis(4500);
+const PLAIN_DNS_TIMEOUT: Duration = Duration::from_millis(3500);
+
+/// Active DNS resolution mode configured via `AppConfig::dns_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DnsMode {
+    System,
+    Plain,
+    Encrypted,
+}
+
+impl DnsMode {
+    /// Parses `cfg.dns_mode` matching `v1.2.4` (`System`, `Plain`/`PlainDNS`, `Encrypted*`).
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        let mode = cfg.dns_mode.trim();
+        if mode
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Encrypted"))
+        {
+            Self::Encrypted
+        } else if (mode.eq_ignore_ascii_case("Plain") || mode.eq_ignore_ascii_case("PlainDNS"))
+            && !cfg.plain_dns_server.trim().is_empty()
+        {
+            Self::Plain
+        } else {
+            Self::System
+        }
+    }
+}
+
+/// Supported DoH upstream providers matching `v1.2.4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DohProvider {
+    Cloudflare,
+    Google,
+    Quad9,
+    AdGuard,
+    NextDns,
+    Custom,
+}
+
+impl DohProvider {
+    /// Parses `cfg.dns_provider` (defaults to `Cloudflare`).
+    pub fn from_str_name(raw: &str) -> Self {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("Google") {
+            Self::Google
+        } else if s.eq_ignore_ascii_case("Quad9") {
+            Self::Quad9
+        } else if s.eq_ignore_ascii_case("AdGuard") {
+            Self::AdGuard
+        } else if s.eq_ignore_ascii_case("NextDNS") {
+            Self::NextDns
+        } else if s.eq_ignore_ascii_case("Custom") {
+            Self::Custom
+        } else {
+            Self::Cloudflare
+        }
+    }
+}
+
+/// Controls whether literal loopback targets (`127.0.0.1`, `::1`, `localhost`) are permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopbackPolicy {
+    /// Production outbound default: blocks ALL internal/loopback/private/metadata targets.
+    Deny,
+    /// Local-bridge / test mode: permits ONLY explicit `localhost` / `*.localhost` / `127.0.0.1` / `::1`
+    /// while STILL blocking RFC1918/CGNAT/link-local/metadata IPs AND external-domain DNS rebinding to loopback.
+    AllowLoopbackLiteral,
+}
+
+/// Hickory `RuntimeProvider` binding all DNS TCP and UDP sockets to the configured VPN NIC when set.
+#[derive(Clone)]
+pub struct NicBoundRuntimeProvider {
+    handle: TokioHandle,
+    binding: Option<ResolvedNicBinding>,
+}
+
+impl NicBoundRuntimeProvider {
+    /// Creates a new [`NicBoundRuntimeProvider`] with optional VPN NIC binding.
+    pub fn new(binding: Option<ResolvedNicBinding>) -> Self {
+        Self {
+            handle: TokioHandle::default(),
+            binding,
+        }
+    }
+}
+
+impl RuntimeProvider for NicBoundRuntimeProvider {
+    type Handle = TokioHandle;
+    type Timer = TokioTime;
+    type Udp = UdpSocket;
+    type Tcp = AsyncIoTokioAsStd<tokio::net::TcpStream>;
+
+    fn create_handle(&self) -> Self::Handle {
+        self.handle.clone()
+    }
+
+    fn connect_tcp(
+        &self,
+        server_addr: SocketAddr,
+        bind_addr: Option<SocketAddr>,
+        wait_for: Option<Duration>,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
+        let binding = self.binding.clone();
+        Box::pin(async move {
+            let sock = Socket::new(
+                Domain::for_address(server_addr),
+                Type::STREAM,
+                Some(Protocol::TCP),
+            )?;
+            sock.set_no_inherit(true)?;
+            sock.set_nonblocking(true)?;
+            sock.set_nodelay(true)?;
+
+            if let Some(ref b) = binding {
+                bind_socket_to_nic(&sock, b, IpFamily::from_socket_addr(server_addr))
+                    .map_err(|e| io::Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
+            } else if let Some(b_addr) = bind_addr {
+                sock.bind(&b_addr.into())?;
+            }
+
+            let tokio_sock = TcpSocket::from_std_stream(sock.into());
+            let dur = wait_for.unwrap_or(PLAIN_DNS_TIMEOUT);
+            match tokio::time::timeout(dur, tokio_sock.connect(server_addr)).await {
+                Ok(Ok(stream)) => Ok(AsyncIoTokioAsStd(stream)),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("DNS TCP connect timed out to {server_addr}"),
+                )),
+            }
+        })
+    }
+
+    fn bind_udp(
+        &self,
+        local_addr: SocketAddr,
+        server_addr: SocketAddr,
+    ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
+        let binding = self.binding.clone();
+        Box::pin(async move {
+            let sock = Socket::new(
+                Domain::for_address(server_addr),
+                Type::DGRAM,
+                Some(Protocol::UDP),
+            )?;
+            sock.set_no_inherit(true)?;
+            let _ = mhs_win32::disable_handle_inheritance(sock.as_raw_socket() as isize);
+            sock.set_nonblocking(true)?;
+
+            if let Some(ref b) = binding {
+                bind_socket_to_nic(&sock, b, IpFamily::from_socket_addr(server_addr))
+                    .map_err(|e| io::Error::new(ErrorKind::PermissionDenied, e.to_string()))?;
+            } else {
+                sock.bind(&local_addr.into())?;
+            }
+
+            let std_udp: std::net::UdpSocket = sock.into();
+            UdpSocket::from_std(std_udp)
+        })
+    }
+}
+
+/// Async DNS lookup backend abstraction for production (`HickoryDnsBackend`) and deterministic tests.
+pub trait DnsLookupBackend: Send + Sync {
+    fn lookup_ips<'a>(
+        &'a self,
+        host: &'a str,
+        cfg: &'a AppConfig,
+        binding: Option<&'a ResolvedNicBinding>,
+    ) -> Pin<Box<dyn Future<Output = MhsResult<Vec<IpAddr>>> + Send + 'a>>;
+}
+
+/// Production DNS backend powered by `hickory-resolver` (System & PlainDNS) and `reqwest` DoH (RFC 8484 + JSON).
+#[derive(Debug, Clone)]
+pub struct HickoryDnsBackend {
+    allow_local_test_doh: bool,
+}
+
+impl Default for HickoryDnsBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HickoryDnsBackend {
+    /// Creates a production DNS backend requiring HTTPS non-internal Custom DoH endpoints.
+    pub fn new() -> Self {
+        Self {
+            allow_local_test_doh: false,
+        }
+    }
+
+    /// Creates a DNS backend permitting local `http://127.0.0.1` custom DoH endpoints for tests.
+    pub fn new_for_tests() -> Self {
+        Self {
+            allow_local_test_doh: true,
+        }
+    }
+
+    async fn resolve_system(
+        host: &str,
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<Vec<IpAddr>> {
+        if let Ok((cfg, mut opts)) = read_system_conf() {
+            opts.timeout = PLAIN_DNS_TIMEOUT;
+            opts.ip_strategy = ip_strategy_for_binding(binding);
+            let resolver = Resolver::builder_with_config(
+                cfg,
+                GenericConnector::new(NicBoundRuntimeProvider::new(binding.cloned())),
+            )
+            .with_options(opts)
+            .build();
+            if let Ok(lookup) = resolver.lookup_ip(host).await {
+                let ips: Vec<IpAddr> = lookup.iter().collect();
+                if !ips.is_empty() {
+                    return Ok(ips);
+                }
+            }
+        }
+
+        // Only fall back to OS getaddrinfo when no VPN NIC binding is active (getaddrinfo cannot bind a NIC).
+        if binding.is_none() {
+            let addrs = tokio::net::lookup_host((host, 0)).await?;
+            let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
+            if !ips.is_empty() {
+                return Ok(ips);
+            }
+        }
+
+        Err(MhsError::NotFound(format!(
+            "system DNS lookup returned no addresses for {host}"
+        )))
+    }
+
+    async fn resolve_plain(
+        host: &str,
+        server_spec: &str,
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<Vec<IpAddr>> {
+        let server_addr = parse_plain_dns_server(server_spec)?;
+        if let Some(b) = binding
+            && !b.supports_family(IpFamily::from_socket_addr(server_addr))
+        {
+            return Err(MhsError::VpnKillSwitch(format!(
+                "bound adapter '{}' lacks address family for PlainDNS server {server_addr}",
+                b.adapter_name
+            )));
+        }
+
+        let mut ns_group = NameServerConfigGroup::with_capacity(2);
+        let mut udp_ns = NameServerConfig::new(server_addr, DnsProtocol::Udp);
+        udp_ns.trust_negative_responses = true;
+        let mut tcp_ns = NameServerConfig::new(server_addr, DnsProtocol::Tcp);
+        tcp_ns.trust_negative_responses = true;
+        ns_group.push(udp_ns);
+        ns_group.push(tcp_ns);
+
+        let rc = ResolverConfig::from_parts(None, Vec::new(), ns_group);
+        let mut opts = ResolverOpts::default();
+        opts.timeout = PLAIN_DNS_TIMEOUT;
+        opts.attempts = 1;
+        opts.use_hosts_file = ResolveHosts::Never;
+        opts.ip_strategy = ip_strategy_for_binding(binding);
+
+        let resolver = Resolver::builder_with_config(
+            rc,
+            GenericConnector::new(NicBoundRuntimeProvider::new(binding.cloned())),
+        )
+        .with_options(opts)
+        .build();
+
+        let lookup = resolver
+            .lookup_ip(host)
+            .await
+            .map_err(|e| MhsError::Io(io::Error::other(format!("PlainDNS failed: {e}"))))?;
+        let ips: Vec<IpAddr> = lookup.iter().collect();
+        if ips.is_empty() {
+            return Err(MhsError::NotFound(format!(
+                "PlainDNS returned no records for {host}"
+            )));
+        }
+        Ok(ips)
+    }
+
+    async fn resolve_doh(
+        &self,
+        host: &str,
+        cfg: &AppConfig,
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<Vec<IpAddr>> {
+        let endpoint = resolve_doh_endpoint(cfg, self.allow_local_test_doh)?;
+        let ep_host = endpoint.host_str().unwrap_or("");
+        if let Some(b) = binding
+            && let Ok(ep_ip) = ep_host.trim_matches(['[', ']']).parse::<IpAddr>()
+            && !b.supports_family(IpFamily::from_addr(ep_ip))
+        {
+            return Err(MhsError::VpnKillSwitch(format!(
+                "bound adapter '{}' cannot reach DoH server IP {ep_ip}",
+                b.adapter_name
+            )));
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DOH_TIMEOUT)
+            .connect_timeout(DOH_TIMEOUT)
+            .user_agent("MHS-DoH-Resolver/2.0")
+            .no_hickory_dns();
+
+        if let Some(b) = binding
+            && let Some(local_ip) = b.primary_ip()
+        {
+            builder = builder.local_address(local_ip);
+        }
+
+        // If the DoH endpoint itself is a hostname (e.g. dns.nextdns.io), bootstrap via system/NIC-bound resolver
+        // checking SSRF unless explicit test local DoH is enabled.
+        if ep_host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
+            let allow_local = self.allow_local_test_doh && is_loopback_host_name(ep_host);
+            if !allow_local && is_disallowed_hostname(ep_host) {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "disallowed DoH host: {ep_host}"
+                )));
+            }
+            let bootstrap_ips = Self::resolve_system(ep_host, binding).await?;
+            let valid_ips: Vec<SocketAddr> = bootstrap_ips
+                .into_iter()
+                .filter(|ip| {
+                    if allow_local {
+                        ip.is_loopback()
+                    } else {
+                        !is_disallowed_internal_ip(*ip)
+                    }
+                })
+                .filter(|ip| {
+                    binding
+                        .map(|b| b.supports_family(IpFamily::from_addr(*ip)))
+                        .unwrap_or(true)
+                })
+                .map(|ip| SocketAddr::new(ip, 0))
+                .collect();
+            if valid_ips.is_empty() {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "no allowed IP for DoH host {ep_host}"
+                )));
+            }
+            builder = builder.resolve_to_addrs(ep_host, &valid_ips);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| MhsError::Internal(format!("DoH client build error: {e}")))?;
+
+        let query_v6 = binding.is_none_or(|b| b.supports_family(IpFamily::V6));
+        let prefer_json_only = endpoint.path().ends_with("/resolve");
+
+        let mut collected = Vec::new();
+        if !prefer_json_only {
+            if let Ok(mut v4) = query_doh_wire(&client, &endpoint, host, RecordType::A).await {
+                collected.append(&mut v4);
+            }
+            if query_v6
+                && let Ok(mut v6) = query_doh_wire(&client, &endpoint, host, RecordType::AAAA).await
+            {
+                collected.append(&mut v6);
+            }
+        }
+
+        if collected.is_empty() {
+            if let Ok(mut v4) = query_doh_json(&client, &endpoint, host, "A").await {
+                collected.append(&mut v4);
+            }
+            if query_v6 && let Ok(mut v6) = query_doh_json(&client, &endpoint, host, "AAAA").await {
+                collected.append(&mut v6);
+            }
+        }
+
+        if collected.is_empty() {
+            return Err(MhsError::NotFound(format!(
+                "DoH lookup returned no addresses for {host}"
+            )));
+        }
+        Ok(collected)
+    }
+}
+
+impl DnsLookupBackend for HickoryDnsBackend {
+    fn lookup_ips<'a>(
+        &'a self,
+        host: &'a str,
+        cfg: &'a AppConfig,
+        binding: Option<&'a ResolvedNicBinding>,
+    ) -> Pin<Box<dyn Future<Output = MhsResult<Vec<IpAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mode = DnsMode::from_config(cfg);
+            match mode {
+                DnsMode::Encrypted => {
+                    match self.resolve_doh(host, cfg, binding).await {
+                        Ok(ips) => Ok(ips),
+                        Err(e) if cfg.dns_fallback_to_system => {
+                            // Never downgrade VpnKillSwitch or SSRF rejections into system fallback.
+                            if matches!(e, MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_)) {
+                                return Err(e);
+                            }
+                            Self::resolve_system(host, binding).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                DnsMode::Plain => {
+                    match Self::resolve_plain(host, &cfg.plain_dns_server, binding).await {
+                        Ok(ips) => Ok(ips),
+                        Err(e) if cfg.dns_fallback_to_system => {
+                            if matches!(e, MhsError::VpnKillSwitch(_) | MhsError::SsrfBlocked(_)) {
+                                return Err(e);
+                            }
+                            Self::resolve_system(host, binding).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                DnsMode::System => Self::resolve_system(host, binding).await,
+            }
+        })
+    }
+}
+
+fn ip_strategy_for_binding(binding: Option<&ResolvedNicBinding>) -> LookupIpStrategy {
+    match binding {
+        Some(b) if b.supports_family(IpFamily::V4) && !b.supports_family(IpFamily::V6) => {
+            LookupIpStrategy::Ipv4Only
+        }
+        Some(b) if !b.supports_family(IpFamily::V4) && b.supports_family(IpFamily::V6) => {
+            LookupIpStrategy::Ipv6Only
+        }
+        _ => LookupIpStrategy::Ipv4AndIpv6,
+    }
+}
+
+fn parse_plain_dns_server(raw: &str) -> MhsResult<SocketAddr> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let clean_ip = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_ip.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    Err(MhsError::InvalidUrl(format!(
+        "invalid PlainDNS server address: {raw:?}"
+    )))
+}
+
+fn resolve_doh_endpoint(cfg: &AppConfig, allow_local_test_doh: bool) -> MhsResult<Url> {
+    let provider = DohProvider::from_str_name(&cfg.dns_provider);
+    let url_str = match provider {
+        DohProvider::Cloudflare => "https://1.1.1.1/dns-query".to_string(),
+        DohProvider::Google => "https://8.8.8.8/resolve".to_string(),
+        DohProvider::Quad9 => "https://9.9.9.9:5053/dns-query".to_string(),
+        DohProvider::AdGuard => "https://94.140.14.14/resolve".to_string(),
+        DohProvider::NextDns => {
+            let id = cfg.nextdns_config_id.trim();
+            if id.is_empty() {
+                "https://dns.nextdns.io/dns-query".to_string()
+            } else {
+                let encoded: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+                format!("https://dns.nextdns.io/{encoded}")
+            }
+        }
+        DohProvider::Custom => {
+            let custom = cfg.custom_doh_url.trim();
+            if custom.is_empty() {
+                "https://cloudflare-dns.com/dns-query".to_string()
+            } else {
+                custom.to_string()
+            }
+        }
+    };
+
+    let parsed = validate_external_uri(&url_str, false)?;
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let host = parsed.host_str().unwrap_or("");
+    if !is_https && !(allow_local_test_doh && is_loopback_host_name(host)) {
+        return Err(MhsError::InvalidUrl(format!(
+            "DoH endpoint must use https:// scheme: {url_str}"
+        )));
+    }
+    Ok(parsed)
+}
+
+async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> MhsResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "DoH response exceeds 512 KiB bound",
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?
+    {
+        if out.len() + chunk.len() > max_bytes {
+            return Err(MhsError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                "DoH response exceeds 512 KiB bound",
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn query_doh_wire(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    host: &str,
+    rtype: RecordType,
+) -> MhsResult<Vec<IpAddr>> {
+    let mut fqdn = Name::from_ascii(host.trim().trim_end_matches('.'))
+        .map_err(|e| MhsError::InvalidUrl(format!("invalid DNS name {host:?}: {e}")))?;
+    fqdn.set_fqdn(true);
+
+    let mut msg = Message::new();
+    msg.set_id(0);
+    msg.set_message_type(MessageType::Query);
+    msg.set_op_code(OpCode::Query);
+    msg.set_recursion_desired(true);
+    msg.add_query(Query::query(fqdn, rtype));
+
+    let wire_req = msg
+        .to_vec()
+        .map_err(|e| MhsError::Internal(format!("DNS query encode failed: {e}")))?;
+
+    let resp = client
+        .post(endpoint.as_str())
+        .header(reqwest::header::CONTENT_TYPE, "application/dns-message")
+        .header(reqwest::header::ACCEPT, "application/dns-message")
+        .body(wire_req)
+        .send()
+        .await
+        .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
+
+    if !resp.status().is_success() {
+        return Err(MhsError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: "DoH wire query rejected".into(),
+        });
+    }
+
+    let is_dns_msg = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/dns-message"));
+    let body = read_bounded_bytes(resp, MAX_DOH_RESPONSE_BYTES).await?;
+    if !is_dns_msg && body.starts_with(b"{") {
+        return Err(MhsError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "DoH endpoint returned JSON instead of RFC 8484 wire",
+        )));
+    }
+
+    let decoded = Message::from_vec(&body)
+        .map_err(|e| MhsError::Io(io::Error::new(ErrorKind::InvalidData, e.to_string())))?;
+    let mut ips = Vec::new();
+    for rec in decoded.answers() {
+        match rec.data() {
+            RData::A(a) => ips.push(IpAddr::V4(a.0)),
+            RData::AAAA(aaaa) => ips.push(IpAddr::V6(aaaa.0)),
+            _ => {}
+        }
+    }
+    Ok(ips)
+}
+
+async fn query_doh_json(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    host: &str,
+    rr_type: &str,
+) -> MhsResult<Vec<IpAddr>> {
+    let mut url = endpoint.clone();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("name", host.trim().trim_end_matches('.'));
+        qp.append_pair("type", rr_type);
+    }
+
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .send()
+        .await
+        .map_err(|e| MhsError::Io(io::Error::other(e.to_string())))?;
+
+    if !resp.status().is_success() {
+        return Err(MhsError::HttpStatus {
+            status: resp.status().as_u16(),
+            message: "DoH JSON query rejected".into(),
+        });
+    }
+
+    let bytes = read_bounded_bytes(resp, MAX_DOH_RESPONSE_BYTES).await?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mut ips = Vec::new();
+    if let Some(answers) = val.get("Answer").and_then(|a| a.as_array()) {
+        for ans in answers {
+            let rtype = ans.get("type").and_then(|t| t.as_u64());
+            if let Some(data) = ans.get("data").and_then(|d| d.as_str())
+                && let Ok(ip) = data.trim().parse::<IpAddr>()
+            {
+                match (rtype, ip) {
+                    (Some(1), IpAddr::V4(_)) | (Some(28), IpAddr::V6(_)) | (None, _) => {
+                        ips.push(ip)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(ips)
+}
+
+fn is_loopback_host_name(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let lower = clean.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || clean
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() && !is_non_loopback_internal(ip))
+}
+
+fn is_non_loopback_internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_internal_ip(IpAddr::V4(v4)) && !v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                // Reject ::ffff:127.0.0.1 even in AllowLoopbackLiteral mode to prevent IPv4-mapped bypasses.
+                let _ = mapped;
+                return true;
+            }
+            is_disallowed_internal_ip(IpAddr::V6(v6)) && !v6.is_loopback()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedDnsRecord {
+    ips: Vec<IpAddr>,
+    expires_at: Instant,
+}
+
+struct ResolverInner {
+    config: RwLock<AppConfig>,
+    nic_manager: Arc<NicBindingManager>,
+    loopback_policy: LoopbackPolicy,
+    backend: Arc<dyn DnsLookupBackend>,
+    cache: Mutex<HashMap<String, CachedDnsRecord>>,
+}
+
+/// DoH / PlainDNS / System DNS resolver enforcing SSRF and VPN NIC family isolation (`SEC-09`, Trap 6).
+#[derive(Clone)]
+pub struct HickorySsrfResolver {
+    inner: Arc<ResolverInner>,
+}
+
+impl HickorySsrfResolver {
+    /// Creates a production [`HickorySsrfResolver`].
+    pub fn new(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+    ) -> Self {
+        Self::with_backend(
+            config,
+            nic_manager,
+            loopback_policy,
+            Arc::new(HickoryDnsBackend::new()),
+        )
+    }
+
+    /// Creates a [`HickorySsrfResolver`] permitting local HTTP custom DoH mocks in tests.
+    pub fn new_for_tests(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+    ) -> Self {
+        Self::with_backend(
+            config,
+            nic_manager,
+            loopback_policy,
+            Arc::new(HickoryDnsBackend::new_for_tests()),
+        )
+    }
+
+    /// Creates a [`HickorySsrfResolver`] with an injected [`DnsLookupBackend`] (for deterministic tests).
+    pub fn with_backend(
+        config: AppConfig,
+        nic_manager: Arc<NicBindingManager>,
+        loopback_policy: LoopbackPolicy,
+        backend: Arc<dyn DnsLookupBackend>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ResolverInner {
+                config: RwLock::new(config),
+                nic_manager,
+                loopback_policy,
+                backend,
+                cache: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Updates the DNS configuration snapshot and flushes stale cached entries.
+    pub fn update_config(&self, cfg: AppConfig) {
+        *self.inner.config.write().expect("dns config lock poisoned") = cfg;
+        self.flush_cache();
+    }
+
+    /// Flushes all cached DNS entries immediately (called on `AdapterChanged` / `VpnKillSwitchTripped`).
+    pub fn flush_cache(&self) {
+        self.inner
+            .cache
+            .lock()
+            .expect("dns cache lock poisoned")
+            .clear();
+    }
+
+    /// Returns the configured [`LoopbackPolicy`].
+    pub fn loopback_policy(&self) -> LoopbackPolicy {
+        self.inner.loopback_policy
+    }
+
+    /// Validates a host string against SSRF rules before dialing or DNS lookup.
+    pub fn validate_target_host(&self, host: &str) -> MhsResult<()> {
+        let clean = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if clean.is_empty() {
+            return Err(MhsError::SsrfBlocked("empty target host".into()));
+        }
+        if clean.contains('%') {
+            return Err(MhsError::SsrfBlocked(format!(
+                "scoped IPv6 zone host rejected: {clean}"
+            )));
+        }
+        if self.inner.loopback_policy == LoopbackPolicy::AllowLoopbackLiteral
+            && is_loopback_host_name(clean)
+        {
+            return Ok(());
+        }
+        if is_disallowed_hostname(clean) {
+            return Err(MhsError::SsrfBlocked(format!(
+                "host '{clean}' is blocked by SSRF policy"
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_ip_allowed(&self, requested_host_is_loopback: bool, ip: IpAddr) -> bool {
+        if self.inner.loopback_policy == LoopbackPolicy::AllowLoopbackLiteral
+            && requested_host_is_loopback
+            && ip.is_loopback()
+            && !is_non_loopback_internal(ip)
+        {
+            return true;
+        }
+        !is_disallowed_internal_ip(ip)
+    }
+
+    /// Resolves `host` to validated, NIC-compatible `IpAddr`s (zero DNS-rebinding TOCTOU).
+    pub async fn resolve_ips_for_host(&self, host: &str) -> MhsResult<Vec<IpAddr>> {
+        let clean = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        self.validate_target_host(clean)?;
+
+        let binding = self.inner.nic_manager.resolve_active_binding()?;
+
+        // Handle literal IPs directly (including NIC family enforcement).
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            if !self.is_ip_allowed(is_loopback_host_name(clean), ip) {
+                return Err(MhsError::SsrfBlocked(format!(
+                    "IP address {ip} is blocked by SSRF policy"
+                )));
+            }
+            if let Some(ref b) = binding
+                && !b.supports_family(IpFamily::from_addr(ip))
+            {
+                return Err(MhsError::VpnKillSwitch(format!(
+                    "VPN kill-switch blocked {ip}: bound adapter '{}' lacks matching IP family",
+                    b.adapter_name
+                )));
+            }
+            return Ok(vec![ip]);
+        }
+
+        let lower = clean.to_ascii_lowercase();
+        let req_is_localhost = lower == "localhost" || lower.ends_with(".localhost");
+        let cfg = self
+            .inner
+            .config
+            .read()
+            .expect("dns config lock poisoned")
+            .clone();
+        let mode = DnsMode::from_config(&cfg);
+        let nic_epoch = self.inner.nic_manager.epoch();
+        let cache_key = format!(
+            "{lower}|{mode:?}|{}|{}|{}|{nic_epoch}",
+            cfg.dns_provider.trim(),
+            cfg.plain_dns_server.trim(),
+            cfg.custom_doh_url.trim()
+        );
+
+        let now = Instant::now();
+        {
+            let mut cache = self.inner.cache.lock().expect("dns cache lock poisoned");
+            if let Some(rec) = cache.get(&cache_key) {
+                if rec.expires_at > now {
+                    return Self::filter_for_binding(&rec.ips, binding.as_ref());
+                }
+                cache.remove(&cache_key);
+            }
+        }
+
+        let raw_ips = self
+            .inner
+            .backend
+            .lookup_ips(&lower, &cfg, binding.as_ref())
+            .await?;
+        if raw_ips.is_empty() {
+            return Err(MhsError::NotFound(format!(
+                "DNS returned no addresses for {lower}"
+            )));
+        }
+
+        let ssrf_safe: Vec<IpAddr> = raw_ips
+            .into_iter()
+            .filter(|ip| self.is_ip_allowed(req_is_localhost, *ip))
+            .collect();
+        if ssrf_safe.is_empty() {
+            return Err(MhsError::SsrfBlocked(format!(
+                "all resolved addresses for '{lower}' are blocked by SSRF policy"
+            )));
+        }
+
+        let ttl = match mode {
+            DnsMode::Plain => PLAIN_DNS_CACHE_TTL,
+            DnsMode::Encrypted | DnsMode::System => DOH_CACHE_TTL,
+        };
+        {
+            let mut cache = self.inner.cache.lock().expect("dns cache lock poisoned");
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                cache_key,
+                CachedDnsRecord {
+                    ips: ssrf_safe.clone(),
+                    expires_at: Instant::now() + ttl,
+                },
+            );
+        }
+
+        Self::filter_for_binding(&ssrf_safe, binding.as_ref())
+    }
+
+    fn filter_for_binding(
+        ips: &[IpAddr],
+        binding: Option<&ResolvedNicBinding>,
+    ) -> MhsResult<Vec<IpAddr>> {
+        let Some(b) = binding else {
+            return Ok(ips.to_vec());
+        };
+        let matching: Vec<IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| b.supports_family(IpFamily::from_addr(*ip)))
+            .collect();
+        if matching.is_empty() {
+            return Err(MhsError::VpnKillSwitch(format!(
+                "VPN kill-switch blocked transfer: resolved addresses have no IP family supported by bound adapter '{}'",
+                b.adapter_name
+            )));
+        }
+        Ok(matching)
+    }
+
+    /// Resolves `host` to `SocketAddr`s with `port` (used by `SubprocessLoopbackProxy`).
+    pub async fn resolve_socket_addrs(&self, host: &str, port: u16) -> MhsResult<Vec<SocketAddr>> {
+        let ips = self.resolve_ips_for_host(host).await?;
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+
+    /// Resolves `host` to its primary IP and coarse GeoIP country code (`"UN"` / `"LO"` / `"BD"` / ...).
+    pub async fn resolve_with_geoip(&self, host: &str) -> MhsResult<(IpAddr, &'static str)> {
+        let ips = self.resolve_ips_for_host(host).await?;
+        let primary = ips.iter().copied().find(IpAddr::is_ipv4).unwrap_or(ips[0]);
+        Ok((primary, lookup_geoip_code(primary)))
+    }
+}
+
+impl Resolve for HickorySsrfResolver {
+    fn resolve(&self, name: ReqwestDnsName) -> Resolving {
+        let resolver = self.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = resolver
+                .resolve_ips_for_host(&host)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}

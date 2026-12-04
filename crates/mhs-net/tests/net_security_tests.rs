@@ -1,0 +1,1387 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::io::AsRawSocket;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hickory_resolver::proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_resolver::proto::rr::rdata::{A, AAAA};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use mhs_core::checksum::ChecksumAlgo;
+use mhs_core::error::{MhsError, MhsResult};
+use mhs_core::models::AppConfig;
+use mhs_net::{
+    AdapterSource, DnsLookupBackend, HickorySsrfResolver, HttpRequestSpec, IpFamily,
+    LoopbackPolicy, NetworkAdapterInfo, NetworkEvent, NetworkPolicyManager, NicBindingManager,
+    PacEvaluator, PacRoute, ResolvedNicBinding, SubprocessLoopbackProxy, Win32AdapterSource,
+    bind_socket_to_nic, evaluate_pac_find_proxy_for_url, format_country_badge_text,
+    is_trusted_same_cluster_cookie_redirect, is_unexpected_html_error_payload, lookup_geoip_code,
+    parse_content_disposition_name, parse_pac_route,
+};
+use reqwest::Method;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, getsockopt};
+
+struct MockDnsBackend {
+    records: RwLock<HashMap<String, Vec<IpAddr>>>,
+    queries: AtomicUsize,
+}
+
+impl MockDnsBackend {
+    fn new(entries: Vec<(&str, Vec<IpAddr>)>) -> Self {
+        let mut map = HashMap::new();
+        for (host, ips) in entries {
+            map.insert(host.to_ascii_lowercase(), ips);
+        }
+        Self {
+            records: RwLock::new(map),
+            queries: AtomicUsize::new(0),
+        }
+    }
+
+    fn query_count(&self) -> usize {
+        self.queries.load(Ordering::SeqCst)
+    }
+}
+
+impl DnsLookupBackend for MockDnsBackend {
+    fn lookup_ips<'a>(
+        &'a self,
+        host: &'a str,
+        _cfg: &'a AppConfig,
+        _binding: Option<&'a ResolvedNicBinding>,
+    ) -> Pin<Box<dyn Future<Output = MhsResult<Vec<IpAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let guard = self.records.read().unwrap();
+            guard
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| MhsError::NotFound(format!("no mock DNS record for {key}")))
+        })
+    }
+}
+
+struct MockAdapterSource {
+    adapters: RwLock<Vec<NetworkAdapterInfo>>,
+}
+
+impl MockAdapterSource {
+    fn new(adapters: Vec<NetworkAdapterInfo>) -> Self {
+        Self {
+            adapters: RwLock::new(adapters),
+        }
+    }
+
+    fn set_adapters(&self, adapters: Vec<NetworkAdapterInfo>) {
+        *self.adapters.write().unwrap() = adapters;
+    }
+}
+
+impl AdapterSource for MockAdapterSource {
+    fn list_adapters(&self) -> MhsResult<Vec<NetworkAdapterInfo>> {
+        Ok(self.adapters.read().unwrap().clone())
+    }
+}
+
+fn make_adapter(
+    name: &str,
+    is_up: bool,
+    ipv4: Vec<Ipv4Addr>,
+    if_v4: u32,
+    ipv6: Vec<Ipv6Addr>,
+    if_v6: u32,
+) -> NetworkAdapterInfo {
+    NetworkAdapterInfo {
+        adapter_id: format!("{{{name}-ID}}"),
+        name: name.to_string(),
+        description: format!("{name} Virtual Adapter"),
+        if_index_v4: if_v4,
+        if_index_v6: if_v6,
+        is_up,
+        is_loopback: false,
+        ipv4_addrs: ipv4,
+        ipv6_addrs: ipv6,
+    }
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> (String, String, String, Vec<u8>) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP request");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+    }
+    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head_str.split("\r\n");
+    let first = lines.next().unwrap_or("").to_string();
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+
+    let mut content_len = 0usize;
+    let mut headers_lower = String::new();
+    for line in lines {
+        headers_lower.push_str(line);
+        headers_lower.push('\n');
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("Content-Length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    (method, target, headers_lower, body)
+}
+
+#[tokio::test]
+async fn ssrf_blocks_private_and_metadata_ips_post_dns() {
+    let cases = [
+        (
+            "meta-v4.example",
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        ),
+        ("rfc1918-10.example", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+        (
+            "rfc1918-192.example",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        ),
+        ("cgnat.example", IpAddr::V4(Ipv4Addr::new(100, 64, 1, 1))),
+        ("rebind-lo.example", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+        (
+            "mapped-lo.example",
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        ),
+        (
+            "aws-v6.example",
+            IpAddr::V6("fd00:ec2::254".parse().unwrap()),
+        ),
+    ];
+
+    for (host, ip) in cases {
+        let backend = Arc::new(MockDnsBackend::new(vec![(host, vec![ip])]));
+        let nic = Arc::new(NicBindingManager::with_source(
+            "",
+            Arc::new(MockAdapterSource::new(vec![])),
+        ));
+        let resolver = HickorySsrfResolver::with_backend(
+            AppConfig::default(),
+            nic,
+            LoopbackPolicy::Deny,
+            backend,
+        );
+        let err = resolver.resolve_ips_for_host(host).await.unwrap_err();
+        assert!(
+            matches!(err, MhsError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {host} -> {ip}, got {err:?}"
+        );
+    }
+
+    // Even with AllowLoopbackLiteral, an external domain rebinding to 127.0.0.1 or 169.254.169.254 is blocked!
+    let rebind_backend = Arc::new(MockDnsBackend::new(vec![(
+        "evil-rebind.example",
+        vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let allow_lo = HickorySsrfResolver::with_backend(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+        rebind_backend,
+    );
+    let rebind_err = allow_lo
+        .resolve_ips_for_host("evil-rebind.example")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rebind_err, MhsError::SsrfBlocked(_)),
+        "expected SsrfBlocked on external domain rebinding to 127.0.0.1, got {rebind_err:?}"
+    );
+    let literal_lo = allow_lo.resolve_ips_for_host("127.0.0.1").await.unwrap();
+    assert_eq!(literal_lo, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_credentials_and_blocks_internal_redirect() {
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+
+    let srv_b = tokio::spawn(async move {
+        let (mut sock, _) = listener_b.accept().await.unwrap();
+        let (method, target, headers, body) = read_http_request(&mut sock).await;
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        (method, target, headers, body)
+    });
+
+    let srv_a = tokio::spawn(async move {
+        let (mut sock, _) = listener_a.accept().await.unwrap();
+        let _req = read_http_request(&mut sock).await;
+        let resp = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port_b}/final\r\nSet-Cookie: hop=leaked; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+
+    let mut req = HttpRequestSpec::new(Method::POST, format!("http://127.0.0.1:{port_a}/start"));
+    req.auth_basic = Some(("alice".to_string(), "supersecret".to_string()));
+    req.cookies = Some("session=topsecret".to_string());
+    req.referer = Some(format!("http://127.0.0.1:{port_a}/page"));
+    req.origin = Some(format!("http://127.0.0.1:{port_a}"));
+    req.post_body = Some(bytes::Bytes::from_static(b"secret=payload"));
+
+    let resp = client.send(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    srv_a.await.unwrap();
+    let (method_b, target_b, headers_b, body_b) = srv_b.await.unwrap();
+
+    assert_eq!(method_b, "POST");
+    assert_eq!(target_b, "/final");
+    let lower_b = headers_b.to_ascii_lowercase();
+    assert!(
+        !lower_b.contains("authorization:"),
+        "Authorization leaked cross-origin: {headers_b}"
+    );
+    assert!(
+        !lower_b.contains("cookie:"),
+        "Cookie leaked cross-origin: {headers_b}"
+    );
+    assert!(
+        !lower_b.contains("referer:"),
+        "Referer leaked cross-origin: {headers_b}"
+    );
+    assert!(
+        !lower_b.contains("origin:"),
+        "Origin leaked cross-origin: {headers_b}"
+    );
+    assert!(
+        body_b.is_empty(),
+        "POST body leaked cross-origin: {body_b:?}"
+    );
+
+    // Redirect to metadata / internal host must be blocked
+    let listener_evil = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_evil = listener_evil.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener_evil.accept().await.unwrap();
+        let _ = read_http_request(&mut sock).await;
+        sock.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+    let err = client
+        .send(HttpRequestSpec::new(
+            Method::GET,
+            format!("http://127.0.0.1:{port_evil}/redir"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MhsError::SsrfBlocked(_)),
+        "expected SsrfBlocked on metadata redirect, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn same_origin_and_archive_org_cookie_cluster_rules() {
+    let a = url::Url::parse("https://archive.org/download/item/file.zip").unwrap();
+    let b = url::Url::parse("https://ia800123.us.archive.org/10/items/file.zip").unwrap();
+    let c_http = url::Url::parse("http://ia800123.us.archive.org/10/items/file.zip").unwrap();
+    let d_evil = url::Url::parse("https://archive.org.attacker.example/file.zip").unwrap();
+
+    assert!(is_trusted_same_cluster_cookie_redirect(&a, &b));
+    assert!(is_trusted_same_cluster_cookie_redirect(&b, &a));
+    assert!(!is_trusted_same_cluster_cookie_redirect(&a, &c_http));
+    assert!(!is_trusted_same_cluster_cookie_redirect(&a, &d_evil));
+
+    // Live same-origin redirect preserves and merges Set-Cookie across hops
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let (_, t1, h1, _) = read_http_request(&mut s1).await;
+        assert_eq!(t1, "/hop1");
+        assert!(h1.to_ascii_lowercase().contains("cookie: c1=one"));
+        s1.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nSet-Cookie: c2=two; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let (_, t2, h2, _) = read_http_request(&mut s2).await;
+        assert_eq!(t2, "/hop2");
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        h2
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+    let mut req = HttpRequestSpec::new(Method::GET, format!("http://127.0.0.1:{port}/hop1"));
+    req.cookies = Some("c1=one".to_string());
+    let resp = client.send(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let hop2_headers = srv.await.unwrap().to_ascii_lowercase();
+    assert!(
+        hop2_headers.contains("c1=one"),
+        "missing c1: {hop2_headers}"
+    );
+    assert!(
+        hop2_headers.contains("c2=two"),
+        "missing c2: {hop2_headers}"
+    );
+}
+
+#[tokio::test]
+async fn down_missing_and_ipv6_on_ipv4_only_bound_nic_fail_closed() {
+    // 1. Missing real adapter fails closed
+    let real_nic = Arc::new(NicBindingManager::new("NonexistentVpnAdapter_XYZ_9999"));
+    let err_missing = real_nic.resolve_active_binding().unwrap_err();
+    assert!(
+        matches!(err_missing, MhsError::VpnKillSwitch(_)),
+        "expected VpnKillSwitch for missing NIC, got {err_missing:?}"
+    );
+
+    // 2. Down adapter fails closed
+    let src = Arc::new(MockAdapterSource::new(vec![make_adapter(
+        "ProtonVPN",
+        false,
+        vec![Ipv4Addr::new(10, 8, 0, 2)],
+        17,
+        vec![],
+        0,
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source("ProtonVPN", src.clone()));
+    let err_down = nic.resolve_active_binding().unwrap_err();
+    assert!(matches!(err_down, MhsError::VpnKillSwitch(_)));
+
+    // 3. Up IPv4-only adapter rejects IPv6 socket bind & IPv6 literal & IPv6-only DNS
+    src.set_adapters(vec![make_adapter(
+        "ProtonVPN",
+        true,
+        vec![Ipv4Addr::new(10, 8, 0, 2)],
+        17,
+        vec![],
+        0,
+    )]);
+    let binding = nic.resolve_active_binding().unwrap().unwrap();
+    let sock6 = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    let err_bind6 = bind_socket_to_nic(&sock6, &binding, IpFamily::V6).unwrap_err();
+    assert!(matches!(err_bind6, MhsError::VpnKillSwitch(_)));
+
+    let cfg = AppConfig {
+        bound_network_adapter: "ProtonVPN".to_string(),
+        ..Default::default()
+    };
+    let backend = Arc::new(MockDnsBackend::new(vec![
+        (
+            "v6only.example",
+            vec![IpAddr::V6("2001:4860:4860::8888".parse().unwrap())],
+        ),
+        (
+            "dualstack.example",
+            vec![
+                IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            ],
+        ),
+    ]));
+    let resolver = Arc::new(HickorySsrfResolver::with_backend(
+        cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        backend,
+    ));
+
+    let err_dns6 = resolver
+        .resolve_ips_for_host("v6only.example")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_dns6, MhsError::VpnKillSwitch(_)),
+        "expected VpnKillSwitch for IPv6-only DNS on IPv4-only NIC, got {err_dns6:?}"
+    );
+
+    // Dual-stack DNS must filter out IPv6 on IPv4-only bound NIC!
+    let filtered = resolver
+        .resolve_ips_for_host("dualstack.example")
+        .await
+        .unwrap();
+    assert_eq!(filtered, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+
+    // MhsHttpClient must reject IPv6 literal target when bound NIC has no IPv6
+    let policy = NetworkPolicyManager::with_resolver(cfg, nic, resolver);
+    let client = policy.http_client().unwrap();
+    let err_lit6 = client
+        .send(HttpRequestSpec::new(
+            Method::GET,
+            "http://[2001:4860:4860::8888]/test",
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_lit6, MhsError::VpnKillSwitch(_)),
+        "expected VpnKillSwitch for IPv6 literal on IPv4-only NIC, got {err_lit6:?}"
+    );
+}
+
+#[test]
+fn real_windows_adapter_sets_ip_unicast_if_network_byte_order() {
+    let src = Win32AdapterSource::new();
+    let adapters = src.list_adapters().unwrap();
+    if let Some(up_v4) = adapters
+        .iter()
+        .find(|a| a.is_up && !a.is_loopback && !a.ipv4_addrs.is_empty() && a.if_index_v4 > 0)
+    {
+        let binding = ResolvedNicBinding {
+            adapter_name: up_v4.name.clone(),
+            adapter_id: up_v4.adapter_id.clone(),
+            ipv4: Some(up_v4.ipv4_addrs[0]),
+            ipv6: up_v4.ipv6_addrs.first().copied(),
+            if_index_v4: up_v4.if_index_v4,
+            if_index_v6: up_v4.if_index_v6,
+        };
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        bind_socket_to_nic(&sock, &binding, IpFamily::V4).unwrap();
+
+        let local = sock.local_addr().unwrap().as_socket_ipv4().unwrap();
+        assert_eq!(*local.ip(), up_v4.ipv4_addrs[0]);
+
+        // WinSock setsockopt(IP_UNICAST_IF) accepts the interface index in network byte order
+        // (htonl(if_index)) while getsockopt(IP_UNICAST_IF) returns the resolved index in host byte order.
+        let mut opt_val: u32 = 0;
+        let mut opt_len: i32 = std::mem::size_of::<u32>() as i32;
+        // SAFETY: Querying `IP_UNICAST_IF` into a valid `u32` buffer on a live Winsock handle.
+        let rc = unsafe {
+            getsockopt(
+                sock.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&mut opt_val as *mut u32).cast::<u8>(),
+                &mut opt_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(opt_val, up_v4.if_index_v4);
+
+        // Cross-check: passing host-byte-order directly without `.to_be()` does NOT resolve to `if_index_v4`.
+        if up_v4.if_index_v4 != up_v4.if_index_v4.to_be() {
+            let sock_wrong = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let raw_host = up_v4.if_index_v4;
+            // SAFETY: Probing invalid host-byte-order `IP_UNICAST_IF` argument in unit test.
+            let rc_wrong = unsafe {
+                windows_sys::Win32::Networking::WinSock::setsockopt(
+                    sock_wrong.as_raw_socket() as usize,
+                    IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    (&raw_host as *const u32).cast::<u8>(),
+                    std::mem::size_of::<u32>() as i32,
+                )
+            };
+            if rc_wrong == 0 {
+                let mut got_wrong: u32 = 0;
+                let mut got_len: i32 = std::mem::size_of::<u32>() as i32;
+                // SAFETY: Reading back option on `sock_wrong`.
+                let rc_get = unsafe {
+                    getsockopt(
+                        sock_wrong.as_raw_socket() as usize,
+                        IPPROTO_IP,
+                        IP_UNICAST_IF,
+                        (&mut got_wrong as *mut u32).cast::<u8>(),
+                        &mut got_len,
+                    )
+                };
+                if rc_get == 0 {
+                    assert_ne!(got_wrong, up_v4.if_index_v4);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn adapter_changed_bumps_pool_epoch_rebuilds_client_and_flushes_dns_cache() {
+    let src = Arc::new(MockAdapterSource::new(vec![make_adapter(
+        "VPN0",
+        true,
+        vec![Ipv4Addr::new(10, 9, 0, 2)],
+        9,
+        vec![],
+        0,
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source("VPN0", src.clone()));
+    let mut rx = nic.subscribe();
+
+    let backend = Arc::new(MockDnsBackend::new(vec![(
+        "cache-test.example",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    )]));
+    let cfg = AppConfig {
+        bound_network_adapter: "VPN0".to_string(),
+        dns_mode: "PlainDNS".to_string(),
+        plain_dns_server: "1.1.1.1".to_string(),
+        ..Default::default()
+    };
+
+    let resolver = Arc::new(HickorySsrfResolver::with_backend(
+        cfg.clone(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+        backend.clone(),
+    ));
+    let policy = NetworkPolicyManager::with_resolver(cfg, nic.clone(), resolver.clone());
+
+    let _ = resolver
+        .resolve_ips_for_host("cache-test.example")
+        .await
+        .unwrap();
+    let _ = resolver
+        .resolve_ips_for_host("cache-test.example")
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.query_count(),
+        1,
+        "expected second DNS lookup to hit cache"
+    );
+
+    let epoch_before = policy.pool_epoch();
+    let _client_before = policy.build_client().unwrap();
+
+    // Flip adapter down -> notifies AdapterChanged & VpnKillSwitchTripped
+    src.set_adapters(vec![make_adapter("VPN0", false, vec![], 9, vec![], 0)]);
+    nic.notify_adapter_changed();
+
+    let ev1 = rx.recv().await.unwrap();
+    assert!(matches!(ev1, NetworkEvent::AdapterChanged { .. }));
+    let ev2 = rx.recv().await.unwrap();
+    assert!(matches!(ev2, NetworkEvent::VpnKillSwitchTripped { .. }));
+
+    let epoch_after = policy.pool_epoch();
+    assert!(epoch_after > epoch_before, "pool epoch did not advance");
+    assert!(matches!(
+        policy.build_client(),
+        Err(MhsError::VpnKillSwitch(_))
+    ));
+
+    // Restore adapter -> epoch bumps again and DNS cache was flushed
+    src.set_adapters(vec![make_adapter(
+        "VPN0",
+        true,
+        vec![Ipv4Addr::new(10, 9, 0, 3)],
+        9,
+        vec![],
+        0,
+    )]);
+    nic.notify_adapter_changed();
+    assert!(policy.pool_epoch() > epoch_after);
+    let _client_rebuilt = policy.build_client().unwrap();
+
+    let _ = resolver
+        .resolve_ips_for_host("cache-test.example")
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.query_count(),
+        2,
+        "DNS cache was not flushed after AdapterChanged"
+    );
+}
+
+#[tokio::test]
+async fn doh_and_plain_dns_honor_no_system_fallback() {
+    // 1. Local RFC 8484 DoH mock server
+    let doh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = doh_listener.accept().await.unwrap();
+        let (method, _target, headers, body) = read_http_request(&mut sock).await;
+        assert_eq!(method, "POST");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("application/dns-message")
+        );
+        let q = Message::from_vec(&body).unwrap();
+        let mut resp_msg = Message::new();
+        resp_msg.set_id(q.id());
+        resp_msg.set_message_type(MessageType::Response);
+        resp_msg.set_op_code(OpCode::Query);
+        resp_msg.set_response_code(ResponseCode::NoError);
+        resp_msg.add_queries(q.queries().iter().cloned());
+        let qname = q.queries()[0].name().clone();
+        let qtype = q.queries()[0].query_type();
+        if qtype == RecordType::A {
+            resp_msg.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::A(A::new(93, 184, 216, 34)),
+            ));
+        } else if qtype == RecordType::AAAA {
+            resp_msg.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::AAAA(AAAA::new(
+                    0x2606, 0x2800, 0x0220, 1, 0x0248, 0x1893, 0x25c8, 0x1946,
+                )),
+            ));
+        }
+        let wire = resp_msg.to_vec().unwrap();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            wire.len()
+        );
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(&wire).await.unwrap();
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let cfg = AppConfig {
+        dns_mode: "Encrypted".to_string(),
+        dns_provider: "Custom".to_string(),
+        custom_doh_url: format!("http://127.0.0.1:{doh_port}/dns-query"),
+        dns_fallback_to_system: false,
+        ..Default::default()
+    };
+
+    let resolver = HickorySsrfResolver::new_for_tests(cfg, nic, LoopbackPolicy::Deny);
+    let ips = resolver.resolve_ips_for_host("example.com").await.unwrap();
+    assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+
+    // 2. Unreachable PlainDNS with dns_fallback_to_system == false must NOT fall back to system DNS for localhost/example.com
+    let plain_cfg = AppConfig {
+        dns_mode: "PlainDNS".to_string(),
+        plain_dns_server: "127.0.0.1:1".to_string(),
+        dns_fallback_to_system: false,
+        ..Default::default()
+    };
+    let nic2 = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let plain_res = HickorySsrfResolver::new_for_tests(plain_cfg, nic2, LoopbackPolicy::Deny);
+    assert!(plain_res.resolve_ips_for_host("example.com").await.is_err());
+
+    // 3. Working local UDP PlainDNS mock server
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        for _ in 0..2 {
+            let Ok((len, peer)) = udp.recv_from(&mut buf).await else {
+                break;
+            };
+            let req_msg = Message::from_vec(&buf[..len]).unwrap();
+            let mut resp_msg = Message::new();
+            resp_msg.set_id(req_msg.id());
+            resp_msg.set_message_type(MessageType::Response);
+            resp_msg.set_op_code(OpCode::Query);
+            resp_msg.set_response_code(ResponseCode::NoError);
+            resp_msg.add_queries(req_msg.queries().iter().cloned());
+            let qname = req_msg.queries()[0].name().clone();
+            if req_msg.queries()[0].query_type() == RecordType::A {
+                resp_msg.add_answer(Record::from_rdata(qname, 60, RData::A(A::new(1, 1, 1, 1))));
+            }
+            let wire = resp_msg.to_vec().unwrap();
+            let _ = udp.send_to(&wire, peer).await;
+        }
+    });
+    let ok_plain = AppConfig {
+        dns_mode: "Plain".to_string(),
+        plain_dns_server: format!("127.0.0.1:{udp_port}"),
+        dns_fallback_to_system: false,
+        ..Default::default()
+    };
+    let nic3 = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let ok_res = HickorySsrfResolver::new_for_tests(ok_plain, nic3, LoopbackPolicy::Deny);
+    let plain_ips = ok_res
+        .resolve_ips_for_host("cloudflare-test.example")
+        .await
+        .unwrap();
+    assert!(plain_ips.contains(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    let _ = Name::root();
+}
+
+#[tokio::test]
+async fn pac_evaluator_matches_subset_and_rejects_unc_and_reparse() {
+    let pac = r#"
+    function FindProxyForURL(url, host) {
+        if (isPlainHostName(host)) { return "DIRECT"; }
+        if (dnsDomainIs(host, ".corp.internal")) { return "PROXY 10.20.30.40:8080; DIRECT"; }
+        if (shExpMatch(url, "https://video.example/*")) { return "SOCKS5 127.0.0.1:9050"; }
+        if (shExpMatch(host, "*.cdn.example")) { return "PROXY cdn-gw.example:3128"; }
+        return "DIRECT";
+    }
+    "#;
+
+    assert_eq!(
+        evaluate_pac_find_proxy_for_url(pac, "http://intranet/home", "intranet"),
+        "DIRECT"
+    );
+    assert_eq!(
+        evaluate_pac_find_proxy_for_url(pac, "http://git.corp.internal/repo", "git.corp.internal"),
+        "PROXY 10.20.30.40:8080"
+    );
+    assert_eq!(
+        evaluate_pac_find_proxy_for_url(pac, "https://video.example/watch?v=1", "video.example"),
+        "SOCKS5 127.0.0.1:9050"
+    );
+    assert_eq!(
+        parse_pac_route("SOCKS5 127.0.0.1:9050"),
+        PacRoute::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: 9050
+        }
+    );
+    assert_eq!(
+        evaluate_pac_find_proxy_for_url(
+            pac,
+            "https://edge1.cdn.example/a.bin",
+            "edge1.cdn.example"
+        ),
+        "PROXY cdn-gw.example:3128"
+    );
+    assert_eq!(
+        parse_pac_route("PROXY cdn-gw.example:3128"),
+        PacRoute::HttpProxy {
+            host: "cdn-gw.example".to_string(),
+            port: 3128
+        }
+    );
+    assert_eq!(
+        evaluate_pac_find_proxy_for_url(pac, "https://other.example/", "other.example"),
+        "DIRECT"
+    );
+
+    // Local PAC security checks: reject UNC, non-.pac/.dat, >512 KiB, and NTFS junction reparse point
+    let eval = PacEvaluator::new();
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let resolver = Arc::new(HickorySsrfResolver::new(
+        AppConfig::default(),
+        nic.clone(),
+        LoopbackPolicy::Deny,
+    ));
+    let client = reqwest::Client::new();
+
+    assert!(matches!(
+        eval.load_pac_script(r"\\evil-server\share\proxy.pac", &client, &nic, &resolver)
+            .await
+            .unwrap_err(),
+        MhsError::PathUnsafe(_)
+    ));
+    assert!(matches!(
+        eval.load_pac_script(
+            "file://evil-server/share/proxy.pac",
+            &client,
+            &nic,
+            &resolver
+        )
+        .await
+        .unwrap_err(),
+        MhsError::PathUnsafe(_)
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pac_file = tmp.path().join("valid.pac");
+    std::fs::write(&pac_file, pac).unwrap();
+    let loaded = eval
+        .load_pac_script(pac_file.to_str().unwrap(), &client, &nic, &resolver)
+        .await
+        .unwrap();
+    assert!(loaded.contains("FindProxyForURL"));
+
+    let bad_ext = tmp.path().join("bad.txt");
+    std::fs::write(&bad_ext, pac).unwrap();
+    assert!(matches!(
+        eval.load_pac_script(bad_ext.to_str().unwrap(), &client, &nic, &resolver)
+            .await
+            .unwrap_err(),
+        MhsError::PathUnsafe(_)
+    ));
+
+    // Create a junction directory via `cmd /C mklink /J` or PowerShell? No: create junction via Win32 or check?
+    // Actually `std::os::windows::fs::symlink_dir` might require Developer Mode, while `cmd /C mklink /J` works WITHOUT admin or dev mode!
+    let target_dir = tmp.path().join("target_dir");
+    std::fs::create_dir(&target_dir).unwrap();
+    std::fs::write(target_dir.join("junc.pac"), pac).unwrap();
+    let junction_dir = tmp.path().join("junction_dir");
+    let status = std::process::Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junction_dir.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    if status.success() {
+        let junc_pac = junction_dir.join("junc.pac");
+        assert!(matches!(
+            eval.load_pac_script(junc_pac.to_str().unwrap(), &client, &nic, &resolver)
+                .await
+                .unwrap_err(),
+            MhsError::PathUnsafe(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subprocess_proxy_enforces_407_auth_connect_tunnel_and_non_inheritable_socket() {
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let proxy = SubprocessLoopbackProxy::start(policy).await.unwrap();
+
+    // Non-inheritable socket invariant (Trap 4)
+    assert!(!mhs_win32::is_handle_inheritable(proxy.listener_raw_socket()).unwrap());
+    assert!(proxy.username().starts_with("mhs_"));
+    assert_eq!(proxy.username().len(), 20);
+    assert_eq!(proxy.password().len(), 32);
+
+    let proxy_addr = proxy.listen_addr();
+
+    // 1. Missing Proxy-Authorization -> 407
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 512];
+        let n = s.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(text.starts_with("HTTP/1.1 407"), "expected 407, got {text}");
+    }
+
+    // 2. Wrong Proxy-Authorization -> 407
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let bad_auth = STANDARD.encode("mhs_0000000000000000:wrongpassword");
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {bad_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 512];
+        let n = s.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(text.starts_with("HTTP/1.1 407"), "expected 407, got {text}");
+    }
+
+    // 3. Valid auth + CONNECT tunnel to local echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = echo_listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&buf[..n]).await.unwrap();
+    });
+
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let good_auth = STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password()));
+        let req = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nProxy-Authorization: Basic {good_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+
+        let mut hdr_buf = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = s.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            hdr_buf.extend_from_slice(&tmp[..n]);
+            if hdr_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let hdr_text = String::from_utf8_lossy(&hdr_buf);
+        assert!(
+            hdr_text.starts_with("HTTP/1.1 200"),
+            "expected 200 on CONNECT, got {hdr_text}"
+        );
+
+        s.write_all(b"ping-tunnel").await.unwrap();
+        let mut echo_resp = [0u8; 11];
+        s.read_exact(&mut echo_resp).await.unwrap();
+        assert_eq!(&echo_resp, b"ping-tunnel");
+    }
+
+    // 4. SSRF-blocked target via CONNECT must fail (never 200)
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let good_auth = STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password()));
+        let req = format!(
+            "CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\nProxy-Authorization: Basic {good_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 512];
+        let n = s.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            !text.starts_with("HTTP/1.1 200"),
+            "SSRF target allowed by proxy CONNECT: {text}"
+        );
+    }
+
+    // 5. Plain HTTP forwarding via reqwest::Proxy
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = http_listener.accept().await.unwrap();
+        let (method, target, headers, _) = read_http_request(&mut sock).await;
+        assert_eq!(method, "GET");
+        assert_eq!(target, "/hello?x=1");
+        assert!(
+            !headers
+                .to_ascii_lowercase()
+                .contains("proxy-authorization:")
+        );
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld")
+            .await
+            .unwrap();
+    });
+
+    let proxied_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy.proxy_url().as_str()).unwrap())
+        .build()
+        .unwrap();
+    let body = proxied_client
+        .get(format!("http://127.0.0.1:{http_port}/hello?x=1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "world");
+
+    proxy.stop();
+}
+
+#[tokio::test]
+async fn content_disposition_probe_url_html_guard_and_geoip() {
+    assert_eq!(
+        parse_content_disposition_name(
+            "attachment; filename*=UTF-8''%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE%20file.zip"
+        )
+        .as_deref(),
+        Some("বাংলা file.zip")
+    );
+    assert_eq!(
+        parse_content_disposition_name("attachment; filename=\"=?UTF-8?B?UmVwb3J0IDIwMjYucGRm?=\"")
+            .as_deref(),
+        Some("Report 2026.pdf")
+    );
+    assert_eq!(
+        parse_content_disposition_name("attachment; filename==?UTF-8?Q?hello_world.txt?=")
+            .as_deref(),
+        Some("hello world.txt")
+    );
+    assert_eq!(
+        parse_content_disposition_name("attachment; filename=my%20archive%20(1).tar.gz").as_deref(),
+        Some("my archive (1).tar.gz")
+    );
+
+    // HTML-instead-of-file guard
+    assert!(is_unexpected_html_error_payload(
+        "installer.exe",
+        "text/html; charset=utf-8",
+        1024,
+        b"<!DOCTYPE html><html><title>Login</title></html>"
+    ));
+    assert!(!is_unexpected_html_error_payload(
+        "page.html",
+        "text/html",
+        1024,
+        b"<html></html>"
+    ));
+    assert!(!is_unexpected_html_error_payload(
+        "installer.exe",
+        "application/octet-stream",
+        1024,
+        b"MZ\x90\x00\x03\x00"
+    ));
+
+    // GeoIP parity
+    assert_eq!(lookup_geoip_code("127.0.0.1".parse().unwrap()), "LO");
+    assert_eq!(lookup_geoip_code("10.1.2.3".parse().unwrap()), "LO");
+    assert_eq!(lookup_geoip_code("103.105.0.1".parse().unwrap()), "BD");
+    assert_eq!(lookup_geoip_code("103.10.0.1".parse().unwrap()), "SG");
+    assert_eq!(lookup_geoip_code("8.8.8.8".parse().unwrap()), "US");
+    assert_eq!(lookup_geoip_code("5.1.1.1".parse().unwrap()), "DE");
+    assert_eq!(lookup_geoip_code("126.1.1.1".parse().unwrap()), "JP");
+    assert_eq!(lookup_geoip_code("2a00:1450::1".parse().unwrap()), "DE");
+    assert_eq!(
+        format_country_badge_text("bd", Some("103.105.0.1")),
+        "[BD] 103.105.0.1"
+    );
+
+    // probe_url: 206 Partial Content + Content-Disposition + Repr-Digest + 403 own-UA fallback + 405 HEAD fallback
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        // Conn 1: return 403 to default UA, forcing own-UA retry
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let (m1, _, h1, _) = read_http_request(&mut s1).await;
+        assert_eq!(m1, "GET");
+        assert!(h1.to_ascii_lowercase().contains("mozilla/5.0"));
+        s1.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        // Conn 2: own-UA retry succeeds with 206 (x-goog-hash allowed on 206; Repr-Digest ignored on 206)
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let (m2, _, h2, _) = read_http_request(&mut s2).await;
+        assert_eq!(m2, "GET");
+        assert!(h2.to_ascii_lowercase().contains("mhs-download-manager/"));
+        s2.write_all(
+            b"HTTP/1.1 206 Partial Content\r\n\
+            Content-Range: bytes 0-0/1048576\r\n\
+            Content-Length: 1\r\n\
+            Content-Type: application/zip\r\n\
+            Content-Disposition: attachment; filename*=UTF-8''sample%20pack.zip\r\n\
+            ETag: \"d41d8cd98f00b204e9800998ecf8427e\"\r\n\
+            Repr-Digest: sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\r\n\
+            Connection: close\r\n\r\nX",
+        )
+        .await
+        .unwrap();
+
+        // Conn 3 & 4: 405 on GET Range -> HEAD fallback returning 200 OK with Repr-Digest
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (m3, _, _, _) = read_http_request(&mut s3).await;
+        assert_eq!(m3, "GET");
+        s3.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let (m4, _, _, _) = read_http_request(&mut s4).await;
+        assert_eq!(m4, "HEAD");
+        s4.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nRepr-Digest: sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    });
+
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(
+        AppConfig::default(),
+        nic,
+        LoopbackPolicy::AllowLoopbackLiteral,
+    );
+    let client = policy.http_client().unwrap();
+
+    let meta1 = client
+        .probe_url(&format!("http://127.0.0.1:{port}/dl"), None)
+        .await
+        .unwrap();
+    assert!(meta1.success);
+    assert_eq!(meta1.content_length, 1_048_576);
+    assert!(meta1.accepts_ranges);
+    assert_eq!(meta1.suggested_file_name, "sample pack.zip");
+    // Repr-Digest and ETag are intentionally ignored on HTTP 206 partial responses per C# parity.
+    assert_eq!(meta1.digest_spec, None);
+    assert_eq!(meta1.server_country_code, "LO");
+
+    let meta2 = client
+        .probe_url(&format!("http://127.0.0.1:{port}/head_only.bin"), None)
+        .await
+        .unwrap();
+    assert!(meta2.success);
+    assert_eq!(meta2.content_length, 2048);
+    assert!(meta2.accepts_ranges);
+    assert_eq!(meta2.suggested_file_name, "head_only.bin");
+    assert_eq!(
+        meta2.digest_spec.as_ref().map(|d| d.algo),
+        Some(ChecksumAlgo::Sha256)
+    );
+
+    // HTML-instead-of-binary interstitial guard (<= 512 KiB rejected; > 512 KiB or .html allowed)
+    assert!(mhs_net::is_unexpected_html_error_payload(
+        "installer.exe",
+        "text/html; charset=utf-8",
+        1024,
+        b"<!DOCTYPE html><html><body>Login</body></html>"
+    ));
+    assert!(!mhs_net::is_unexpected_html_error_payload(
+        "docs.html",
+        "text/html",
+        1024,
+        b"<!DOCTYPE html><html></html>"
+    ));
+    assert!(!mhs_net::is_unexpected_html_error_payload(
+        "big.iso",
+        "text/html",
+        1_048_576,
+        b"<!DOCTYPE html>"
+    ));
+}
+
+#[tokio::test]
+async fn network_restored_debounces_and_doh_json_resolve_works() {
+    // 1. Debounced NetworkEvent::NetworkRestored fires once after settle window
+    let src = Arc::new(MockAdapterSource::new(vec![make_adapter(
+        "eth0",
+        false,
+        vec![],
+        3,
+        vec![],
+        0,
+    )]));
+    let nic = Arc::new(NicBindingManager::with_source_and_debounce(
+        "eth0",
+        src.clone(),
+        std::time::Duration::from_millis(60),
+    ));
+    let mut rx = nic.subscribe();
+
+    src.set_adapters(vec![make_adapter(
+        "eth0",
+        true,
+        vec![Ipv4Addr::new(10, 0, 5, 2)],
+        3,
+        vec![],
+        0,
+    )]);
+    nic.notify_adapter_changed();
+    nic.notify_adapter_changed();
+
+    let mut saw_restored = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv()).await
+            && matches!(ev, NetworkEvent::NetworkRestored { .. })
+        {
+            saw_restored = true;
+            break;
+        }
+    }
+    assert!(saw_restored, "expected debounced NetworkRestored event");
+
+    // 2. DoH application/dns-json (/resolve) path
+    let json_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let json_port = json_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = json_listener.accept().await.unwrap();
+        let (method, target, _, _) = read_http_request(&mut sock).await;
+        assert_eq!(method, "GET");
+        assert!(target.starts_with("/resolve?"));
+        let body = r#"{"Status":0,"Answer":[{"name":"json.example.","type":1,"TTL":120,"data":"93.184.216.34"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cfg = AppConfig {
+        dns_mode: "Encrypted (DoH)".to_string(),
+        dns_provider: "Custom".to_string(),
+        custom_doh_url: format!("http://127.0.0.1:{json_port}/resolve"),
+        dns_fallback_to_system: false,
+        ..Default::default()
+    };
+
+    let resolver = HickorySsrfResolver::new_for_tests(
+        cfg,
+        Arc::new(NicBindingManager::with_source(
+            "",
+            Arc::new(MockAdapterSource::new(vec![])),
+        )),
+        LoopbackPolicy::Deny,
+    );
+    let ips = resolver.resolve_ips_for_host("json.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+}
+
+#[tokio::test]
+async fn subprocess_proxy_routes_socks5h_with_auth_and_enforces_host_ssrf() {
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+
+    let socks_task = tokio::spawn(async move {
+        let (mut sock, _) = socks_listener.accept().await.unwrap();
+        // Greeting: version=5, nmethods=2, methods=[0x00, 0x02]
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 0x05);
+        let mut methods = vec![0u8; usize::from(hdr[1])];
+        sock.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&0x02));
+        sock.write_all(&[0x05, 0x02]).await.unwrap();
+
+        // RFC 1929 user/pass subnegotiation
+        let mut ver = [0u8; 1];
+        sock.read_exact(&mut ver).await.unwrap();
+        assert_eq!(ver[0], 0x01);
+        let mut ulen = [0u8; 1];
+        sock.read_exact(&mut ulen).await.unwrap();
+        let mut ubuf = vec![0u8; usize::from(ulen[0])];
+        sock.read_exact(&mut ubuf).await.unwrap();
+        let mut plen = [0u8; 1];
+        sock.read_exact(&mut plen).await.unwrap();
+        let mut pbuf = vec![0u8; usize::from(plen[0])];
+        sock.read_exact(&mut pbuf).await.unwrap();
+        assert_eq!(ubuf, b"proxyuser");
+        assert_eq!(pbuf, b"proxypass");
+        sock.write_all(&[0x01, 0x00]).await.unwrap();
+
+        // CONNECT request must arrive with ATYP=0x03 (remote DNS domain)
+        let mut req = [0u8; 5];
+        sock.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x03]);
+        let mut domain = vec![0u8; usize::from(req[4])];
+        sock.read_exact(&mut domain).await.unwrap();
+        assert_eq!(domain, b"remote.example.com");
+        let mut port_bytes = [0u8; 2];
+        sock.read_exact(&mut port_bytes).await.unwrap();
+        assert_eq!(u16::from_be_bytes(port_bytes), 443);
+
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let mut data = [0u8; 9];
+        sock.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"socks5-ok");
+        sock.write_all(b"socks5-reply").await.unwrap();
+    });
+
+    let cfg = AppConfig {
+        proxy_mode: "SOCKS5".to_string(),
+        use_socks_proxy: true,
+        socks_host: "127.0.0.1".to_string(),
+        socks_port: i32::from(socks_port),
+        proxy_user: "proxyuser".to_string(),
+        proxy_password: mhs_core::secret::SecretString::new_plain("proxypass".to_string()),
+        ..Default::default()
+    };
+
+    assert!(SubprocessLoopbackProxy::needs_local_relay(&cfg));
+    let nic = Arc::new(NicBindingManager::with_source(
+        "",
+        Arc::new(MockAdapterSource::new(vec![])),
+    ));
+    let policy = NetworkPolicyManager::with_components(cfg, nic, LoopbackPolicy::Deny);
+    let proxy = SubprocessLoopbackProxy::start(policy).await.unwrap();
+    let good_auth = STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password()));
+
+    // Loopback target must still be blocked under LoopbackPolicy::Deny even with upstream SOCKS5
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy.listen_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nProxy-Authorization: Basic {good_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 256];
+        let n = s.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
+    }
+
+    // Valid remote hostname routes through upstream SOCKS5 using ATYP=0x03 remote DNS
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy.listen_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "CONNECT remote.example.com:443 HTTP/1.1\r\nHost: remote.example.com:443\r\nProxy-Authorization: Basic {good_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut hdr = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = s.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            hdr.extend_from_slice(&tmp[..n]);
+            if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200"));
+        s.write_all(b"socks5-ok").await.unwrap();
+        let mut reply = [0u8; 12];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"socks5-reply");
+    }
+
+    socks_task.await.unwrap();
+    proxy.stop();
+}
