@@ -23,3 +23,7 @@ chrono.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 criterion.workspace = true
+
+[[bench]]
+name = "save_bench"
+harness = false
