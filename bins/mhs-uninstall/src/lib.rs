@@ -496,15 +496,42 @@ fn push_u32_decimal_bytes(out: &mut Vec<u8>, mut val: u32) {
     }
 }
 
+/// Result summary returned by [`cleanup_install_directory`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CleanupOutcome {
+    pub skipped_self: bool,
+    pub scheduled_reboot: bool,
+    pub failures: usize,
+}
+
 /// Safely cleans payload files & subdirectories inside `install_dir` without following NTFS junctions.
 ///
-/// When `self_exe_skip` lies inside `install_dir`, that executable is left untouched and `Ok(true)`
-/// is returned so the caller can schedule deferred removal (`schedule_delete_on_reboot`).
+/// When `self_exe_skip` lies inside `install_dir`, that executable is left untouched and scheduled
+/// strictly before `install_dir` via `mhs_win32::schedule_delete_on_reboot`.
 #[inline(never)]
 pub fn cleanup_install_directory(
     install_dir: &Path,
     self_exe_skip: Option<&Path>,
-) -> Result<bool, &'static str> {
+) -> Result<CleanupOutcome, &'static str> {
+    cleanup_install_directory_with_scheduler(install_dir, self_exe_skip, |p| {
+        schedule_delete_on_reboot(p).is_ok()
+    })
+}
+
+/// Recursive no-follow cleanup of `install_dir` accepting a reboot-scheduling closure for deterministic testing.
+///
+/// Never traverses `FILE_ATTRIBUTE_REPARSE_POINT`; deletes files and empty subdirectories immediately;
+/// schedules locked leaf files strictly before their parent directories; and schedules `self_exe_skip`
+/// strictly before `install_dir` whenever skipped.
+#[inline(never)]
+pub fn cleanup_install_directory_with_scheduler<F>(
+    install_dir: &Path,
+    self_exe_skip: Option<&Path>,
+    mut schedule_reboot: F,
+) -> Result<CleanupOutcome, &'static str>
+where
+    F: FnMut(&Path) -> bool,
+{
     if !is_safe_install_dir(install_dir) {
         return Err("refused unsafe install directory");
     }
@@ -516,48 +543,170 @@ pub fn cleanup_install_directory(
         // SAFETY: Reads error set by `GetFileAttributesW`.
         let err = unsafe { GetLastError() };
         if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            return Ok(false);
+            return Ok(CleanupOutcome::default());
         }
         return Err("GetFileAttributesW failed");
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err("refused non-directory or reparse install directory");
     }
 
     let entries = std::fs::read_dir(install_dir).map_err(|_| "read_dir failed")?;
     let self_norm = self_exe_skip.map(normalize_wide_no_trailing);
 
-    let mut skipped_self = false;
-    let mut had_err = false;
+    let mut outcome = CleanupOutcome::default();
+    let mut deferred_self: Option<PathBuf> = None;
+    let mut all_children_deleted = true;
 
     for entry_res in entries {
         let Ok(entry) = entry_res else {
-            had_err = true;
+            outcome.failures += 1;
+            all_children_deleted = false;
             continue;
         };
         let child = entry.path();
-        if self_norm
-            .as_ref()
-            .is_some_and(|sn| wide_eq_ci(&normalize_wide_no_trailing(&child), sn))
-        {
-            skipped_self = true;
-            continue;
-        }
-        if safe_delete_dir_no_follow(&child).is_err() {
-            let _ = schedule_delete_on_reboot(&child);
-            had_err = true;
+        if !delete_or_schedule_no_follow(
+            &child,
+            self_norm.as_deref(),
+            &mut outcome,
+            &mut deferred_self,
+            &mut schedule_reboot,
+        ) {
+            all_children_deleted = false;
         }
     }
 
-    if !skipped_self && !had_err {
-        // SAFETY: `dir_wide` has been emptied and verified non-reparse.
-        if unsafe { RemoveDirectoryW(dir_wide.as_ptr()) } == 0 {
-            let _ = schedule_delete_on_reboot(install_dir);
-            return Err("RemoveDirectoryW failed");
+    if let Some(ref self_path) = deferred_self {
+        if schedule_reboot(self_path) {
+            outcome.scheduled_reboot = true;
+        }
+        if schedule_reboot(install_dir) {
+            outcome.scheduled_reboot = true;
+        }
+        return Ok(outcome);
+    }
+
+    // SAFETY: `dir_wide` has been checked non-reparse and all removable children were processed.
+    if !all_children_deleted || unsafe { RemoveDirectoryW(dir_wide.as_ptr()) } == 0 {
+        if all_children_deleted {
+            outcome.failures += 1;
+        }
+        if schedule_reboot(install_dir) {
+            outcome.scheduled_reboot = true;
         }
     }
 
-    if had_err {
-        return Err("one or more payload entries could not be deleted");
+    Ok(outcome)
+}
+
+fn delete_or_schedule_no_follow<F>(
+    path: &Path,
+    self_norm: Option<&[u16]>,
+    outcome: &mut CleanupOutcome,
+    deferred_self: &mut Option<PathBuf>,
+    schedule_reboot: &mut F,
+) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
+    if self_norm.is_some_and(|sn| wide_eq_ci(&normalize_wide_no_trailing(path), sn)) {
+        outcome.skipped_self = true;
+        *deferred_self = Some(path.to_path_buf());
+        return false;
     }
-    Ok(skipped_self)
+
+    let Ok(w) = to_wide_null(path.as_os_str()) else {
+        outcome.failures += 1;
+        return false;
+    };
+    // SAFETY: `w` is NUL-terminated UTF-16.
+    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        // SAFETY: Reads error set by `GetFileAttributesW`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return true;
+        }
+        outcome.failures += 1;
+        return false;
+    }
+
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        // Never traverse junctions/symlinks: remove the link entry itself.
+        let removed = if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            // SAFETY: `w` is a directory junction/symlink removed without traversing target.
+            unsafe { RemoveDirectoryW(w.as_ptr()) != 0 }
+        } else {
+            // SAFETY: `w` is a file symlink removed without traversing target.
+            unsafe { DeleteFileW(w.as_ptr()) != 0 }
+        };
+        if removed {
+            return true;
+        }
+        outcome.failures += 1;
+        if schedule_reboot(path) {
+            outcome.scheduled_reboot = true;
+        }
+        return false;
+    }
+
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+            // SAFETY: Clears read-only bit before deleting regular file.
+            let _ = unsafe { SetFileAttributesW(w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+        }
+        // SAFETY: `w` refers to a verified regular non-reparse file.
+        if unsafe { DeleteFileW(w.as_ptr()) } != 0 {
+            return true;
+        }
+        outcome.failures += 1;
+        if schedule_reboot(path) {
+            outcome.scheduled_reboot = true;
+        }
+        return false;
+    }
+
+    let mut all_children_deleted = true;
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    outcome.failures += 1;
+                    all_children_deleted = false;
+                    continue;
+                };
+                if !delete_or_schedule_no_follow(
+                    &entry.path(),
+                    self_norm,
+                    outcome,
+                    deferred_self,
+                    schedule_reboot,
+                ) {
+                    all_children_deleted = false;
+                }
+            }
+        }
+        Err(_) => {
+            outcome.failures += 1;
+            if schedule_reboot(path) {
+                outcome.scheduled_reboot = true;
+            }
+            return false;
+        }
+    }
+
+    // Bottom-up: parent directory is only removed or scheduled after all children.
+    if all_children_deleted {
+        // SAFETY: `w` is an emptied real directory.
+        if unsafe { RemoveDirectoryW(w.as_ptr()) } != 0 {
+            return true;
+        }
+        outcome.failures += 1;
+    }
+    if schedule_reboot(path) {
+        outcome.scheduled_reboot = true;
+    }
+    false
 }
 
 /// Safely removes `data_dir` (`%LOCALAPPDATA%\ShihabMehediIDM`) without following junctions.
@@ -781,7 +930,7 @@ fn execute_uninstall(install_dir: &Path, data_dir: Option<&Path>, opts: &Uninsta
     }
 
     let self_exe = current_module_path();
-    let self_skipped = cleanup_install_directory(install_dir, self_exe.as_deref()).unwrap_or(false);
+    let cleanup_res = cleanup_install_directory(install_dir, self_exe.as_deref());
 
     if opts.remove_data
         && let Some(dd) = data_dir
@@ -789,8 +938,12 @@ fn execute_uninstall(install_dir: &Path, data_dir: Option<&Path>, opts: &Uninsta
         let _ = cleanup_user_data_directory(dd);
     }
 
-    if self_skipped
+    if let Err(_) = cleanup_res
         && let Some(ref exe) = self_exe
+        && wide_is_equal_or_under_ci(
+            &normalize_wide_no_trailing(exe),
+            &normalize_wide_no_trailing(install_dir),
+        )
         && schedule_delete_on_reboot(exe).is_ok()
     {
         let _ = schedule_delete_on_reboot(install_dir);

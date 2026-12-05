@@ -7,7 +7,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mhs_uninstall::{
-    UninstallOptions, cleanup_install_directory, cleanup_user_data_directory, is_safe_install_dir,
+    CleanupOutcome, UninstallOptions, cleanup_install_directory,
+    cleanup_install_directory_with_scheduler, cleanup_user_data_directory, is_safe_install_dir,
     parse_args, send_graceful_exit_request,
 };
 
@@ -154,7 +155,15 @@ fn isolated_cleanup_removes_payload_without_following_junction() {
     create_junction(&root_junc, &external_secret);
     create_junction(&ext_junc, &external_secret);
 
-    cleanup_install_directory(&install_dir, None).expect("cleanup_install_directory");
+    let outcome = cleanup_install_directory(&install_dir, None).expect("cleanup_install_directory");
+    assert_eq!(
+        outcome,
+        CleanupOutcome {
+            skipped_self: false,
+            scheduled_reboot: false,
+            failures: 0,
+        }
+    );
 
     assert!(
         !install_dir.exists(),
@@ -174,12 +183,13 @@ fn isolated_cleanup_removes_payload_without_following_junction() {
     std::fs::write(self_dir.join("mdm.exe"), b"MZ-MDM").unwrap();
     std::fs::write(self_dir.join("extension").join("manifest.json"), b"{}").unwrap();
 
-    let deferred = cleanup_install_directory(&self_dir, Some(&self_exe))
+    let self_outcome = cleanup_install_directory(&self_dir, Some(&self_exe))
         .expect("cleanup_install_directory skipping self");
     assert!(
-        deferred,
-        "expected deferred cleanup flag when running inside install_dir"
+        self_outcome.skipped_self,
+        "expected skipped_self == true when running inside install_dir"
     );
+    assert_eq!(self_outcome.failures, 0);
     assert!(
         self_exe.exists(),
         "running Uninstall.exe itself must be skipped during in-place delete"
@@ -200,6 +210,115 @@ fn isolated_cleanup_removes_payload_without_following_junction() {
         sentinel_file.exists()
             && std::fs::read(&sentinel_file).unwrap() == b"must-survive-uninstall"
     );
+}
+
+#[test]
+fn locked_leaf_and_skipped_self_schedule_bottom_up_reboot_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let external_secret = tmp.path().join("external_locked_test_secret");
+    std::fs::create_dir_all(&external_secret).unwrap();
+    let sentinel = external_secret.join("keep.txt");
+    std::fs::write(&sentinel, b"untouched").unwrap();
+
+    let install_dir = tmp.path().join("MHS_Locked_Install");
+    let sub_dir = install_dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let self_exe = install_dir.join("Uninstall.exe");
+    let deletable = install_dir.join("mdm.exe");
+    let sub_deletable = sub_dir.join("ok.txt");
+    let locked_leaf = sub_dir.join("locked.bin");
+    let junc = sub_dir.join("junc");
+
+    std::fs::write(&self_exe, b"MZ-SELF").unwrap();
+    std::fs::write(&deletable, b"MZ-MDM").unwrap();
+    std::fs::write(&sub_deletable, b"bye").unwrap();
+    create_junction(&junc, &external_secret);
+
+    // Hold an exclusive-sharing handle on `sub\locked.bin` so `DeleteFileW` fails with sharing violation.
+    let lock_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(&locked_leaf)
+        .expect("lock sub\\locked.bin");
+
+    let mut scheduled: Vec<PathBuf> = Vec::new();
+    let outcome = cleanup_install_directory_with_scheduler(&install_dir, Some(&self_exe), |p| {
+        scheduled.push(p.to_path_buf());
+        true
+    })
+    .expect("cleanup_install_directory_with_scheduler");
+
+    drop(lock_handle);
+
+    assert!(outcome.skipped_self, "self Uninstall.exe must be skipped");
+    assert!(
+        outcome.scheduled_reboot,
+        "expected scheduled reboot entries"
+    );
+    assert_eq!(
+        outcome.failures, 1,
+        "only locked.bin should fail immediate delete"
+    );
+
+    assert!(
+        !deletable.exists(),
+        "unlocked sibling mdm.exe must be removed"
+    );
+    assert!(
+        !sub_deletable.exists(),
+        "unlocked sub/ok.txt must be removed"
+    );
+    assert!(!junc.exists(), "junction entry itself must be unlinked");
+    assert!(
+        sentinel.exists() && std::fs::read(&sentinel).unwrap() == b"untouched",
+        "junction target outside install_dir MUST NOT be touched"
+    );
+    assert!(
+        self_exe.exists(),
+        "skipped Uninstall.exe remains until reboot"
+    );
+    assert!(locked_leaf.exists(), "locked leaf remains until reboot");
+
+    let pos = |target: &Path| -> usize {
+        scheduled
+            .iter()
+            .position(|p| p == target)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected {} in scheduled list: {scheduled:?}",
+                    target.display()
+                )
+            })
+    };
+    let locked_idx = pos(&locked_leaf);
+    let sub_idx = pos(&sub_dir);
+    let self_idx = pos(&self_exe);
+    let root_idx = pos(&install_dir);
+
+    assert!(
+        locked_idx < sub_idx,
+        "locked leaf ({locked_idx}) must be scheduled strictly BEFORE parent sub ({sub_idx}): {scheduled:?}"
+    );
+    assert!(
+        self_idx < root_idx,
+        "self_exe ({self_idx}) must be scheduled strictly BEFORE install_dir ({root_idx}): {scheduled:?}"
+    );
+    assert!(
+        sub_idx < root_idx,
+        "child sub ({sub_idx}) must be scheduled strictly BEFORE install_dir ({root_idx}): {scheduled:?}"
+    );
+
+    // Non-directory file passed as install_dir must be rejected before read_dir
+    let file_not_dir = tmp.path().join("not_a_dir.txt");
+    std::fs::write(&file_not_dir, b"keep-me").unwrap();
+    assert!(cleanup_install_directory(&file_not_dir, None).is_err());
+    assert!(file_not_dir.exists());
 }
 
 #[test]
