@@ -11,3 +11,6 @@ path = "src/main.rs"
 [dependencies]
 mhs-win32 = { workspace = true, default-features = false, features = ["minimal-installer"] }
 windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

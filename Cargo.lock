@@ -1548,6 +1548,7 @@ name = "mhs-uninstall"
 version = "2.0.0"
 dependencies = [
  "mhs-win32",
+ "tempfile",
  "windows-sys 0.59.0",
 ]
 
