@@ -55,7 +55,8 @@ use windows_sys::Win32::UI::Shell::{
     SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_SHOWNORMAL,
+    IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW,
+    SW_SHOWNORMAL,
 };
 use windows_sys::core::GUID;
 use zip::{HasZipMetadata, ZipArchive};
@@ -71,6 +72,8 @@ const PAYLOAD_RESOURCE_NAME: &str = "MHS_INSTALL_PAYLOAD";
 const LANG_EN_US: u16 = 1033;
 const RT_RCDATA_ID: usize = 10;
 const STILL_ACTIVE_CODE: u32 = 259;
+/// Standard Windows Installer exit code returned when interactive confirmation is declined (`ERROR_INSTALL_USEREXIT`).
+pub const ERROR_INSTALL_USEREXIT: i32 = 1602;
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 4096;
@@ -130,6 +133,7 @@ pub struct SetupOptions {
     pub startup: bool,
     pub browser_host: bool,
     pub torrent_assoc: bool,
+    pub interactive_startup_toggled: bool,
 }
 
 impl Default for SetupOptions {
@@ -150,6 +154,7 @@ impl Default for SetupOptions {
             startup: true,
             browser_host: true,
             torrent_assoc: true,
+            interactive_startup_toggled: false,
         }
     }
 }
@@ -861,7 +866,7 @@ where
                 "Special Unix device/FIFO/socket rejected: {raw_name}"
             ));
         }
-        if unix_type == 0 && (ext_attrs & 0x0400) != 0 {
+        if (ext_attrs & 0x0400) != 0 {
             return Err(format!(
                 "Windows reparse-point ZIP entry rejected: {raw_name}"
             ));
@@ -1009,6 +1014,12 @@ where
 }
 
 fn replace_file_atomically(staged: &Path, dest: &Path) -> Result<(), String> {
+    if has_reparse_point_in_path(staged) || has_reparse_point_in_path(dest) {
+        return Err(format!(
+            "Refused reparse point during atomic replace for {}",
+            dest.display()
+        ));
+    }
     if mhs_win32::move_file_atomic(staged, dest).is_ok() {
         return Ok(());
     }
@@ -1016,23 +1027,39 @@ fn replace_file_atomically(staged: &Path, dest: &Path) -> Result<(), String> {
     let mut old_name = dest.as_os_str().to_os_string();
     old_name.push(".old");
     let backup_old = PathBuf::from(old_name);
-    if backup_old.exists() && !has_reparse_point_in_path(&backup_old) {
-        let _ = fs::remove_file(&backup_old);
+    if has_reparse_point_in_path(&backup_old) {
+        return Err(format!(
+            "Refused reparse point at backup path {}",
+            backup_old.display()
+        ));
     }
-    if dest.exists() && !has_reparse_point_in_path(dest) {
+    if backup_old.exists() && !delete_regular_file_no_follow(&backup_old) {
+        return Err(format!(
+            "Failed removing stale backup file {}",
+            backup_old.display()
+        ));
+    }
+    if dest.exists() {
+        if has_reparse_point_in_path(dest) {
+            return Err(format!("Refused reparse point at {}", dest.display()));
+        }
         let _ = fs::rename(dest, &backup_old);
     }
 
     if let Err(err) = mhs_win32::move_file_atomic(staged, dest) {
         // Restore old file if replacement failed before commit.
-        if !dest.exists() && backup_old.exists() {
+        if !dest.exists()
+            && backup_old.exists()
+            && !has_reparse_point_in_path(&backup_old)
+            && !has_reparse_point_in_path(dest)
+        {
             let _ = fs::rename(&backup_old, dest);
         }
         return Err(format!("Failed replacing {}: {err}", dest.display()));
     }
 
     if backup_old.exists() && !has_reparse_point_in_path(&backup_old) {
-        let _ = fs::remove_file(&backup_old);
+        let _ = delete_regular_file_no_follow(&backup_old);
     }
     Ok(())
 }
@@ -1076,6 +1103,22 @@ where
     R: Read + Seek,
     F: FnMut(u32, &str),
 {
+    install_from_payload_zip_reader_with_data_dir(reader, install_dir, opts, None, progress_cb)
+}
+
+/// Installs from a ZIP reader using an explicit `data_dir_override` (falling back to `%LOCALAPPDATA%\ShihabMehediIDM` when `None`).
+#[inline(never)]
+pub fn install_from_payload_zip_reader_with_data_dir<R, F>(
+    reader: R,
+    install_dir: &Path,
+    opts: &SetupOptions,
+    data_dir_override: Option<&Path>,
+    progress_cb: &mut F,
+) -> Result<InstallOutcome, String>
+where
+    R: Read + Seek,
+    F: FnMut(u32, &str),
+{
     let clean_dir = strip_verbatim_prefix(install_dir);
     if !is_safe_install_dir(&clean_dir) {
         return Err(format!(
@@ -1097,12 +1140,15 @@ where
     let installed_exe = clean_dir.join("mdm.exe");
     let uninstaller_exe = clean_dir.join("Uninstall.exe");
     let ext_dir = clean_dir.join("extension");
+    let prior_installed = installed_exe.is_file();
 
     if let Some(wait_pid) = opts.wait_pid {
         wait_for_owned_pid_exit(wait_pid, &installed_exe, progress_cb);
     }
 
-    let data_dir = get_app_data_dir();
+    let data_dir = data_dir_override
+        .map(strip_verbatim_prefix)
+        .or_else(get_app_data_dir);
     let bridge_port = resolve_configured_bridge_port(data_dir.as_deref());
     stop_running_mdm(&clean_dir, data_dir.as_deref(), bridge_port, progress_cb);
 
@@ -1155,6 +1201,7 @@ where
             data_dir.as_deref(),
             &legacy_dirs,
             extracted_bytes,
+            prior_installed,
             opts,
             progress_cb,
         );
@@ -1175,8 +1222,10 @@ where
     })
 }
 
+/// Applies Desktop/Start Menu shortcuts, Windows startup `Run`, associations, Native Messaging,
+/// Installed Apps entry, and legacy AppData cleanup.
 #[allow(clippy::too_many_arguments)]
-fn apply_system_integrations<F>(
+pub fn apply_system_integrations<F>(
     install_dir: &Path,
     installed_exe: &Path,
     uninstaller_exe: &Path,
@@ -1184,6 +1233,7 @@ fn apply_system_integrations<F>(
     data_dir: Option<&Path>,
     legacy_dirs: &[PathBuf],
     extracted_bytes: u64,
+    prior_installed: bool,
     opts: &SetupOptions,
     progress_cb: &mut F,
 ) -> bool
@@ -1348,17 +1398,10 @@ where
     if (opts.startup && !opts.update_mode) || (opts.update_mode && had_startup) {
         progress_cb(91, "Configuring Windows startup entry...");
         let _ = set_run_startup_entry(installed_exe);
-        if !opts.update_mode
-            && let Some(dd) = data_dir
-        {
-            sync_installer_startup_config_flag(dd, true);
-        }
     } else if !opts.update_mode {
         let _ = remove_run_startup_entry();
-        if let Some(dd) = data_dir {
-            sync_installer_startup_config_flag(dd, false);
-        }
     }
+    sync_startup_config_if_allowed(data_dir, opts, prior_installed);
 
     // 5. Magnet & .torrent associations
     if opts.torrent_assoc {
@@ -1493,8 +1536,8 @@ pub fn write_native_host_manifests(
         for orig in collect_json_string_array(existing_path, "allowed_origins") {
             if let Some(normalized) = normalize_chrome_origin_if_valid(&orig) {
                 push_unique_ci(&mut origins, &mut seen_origins, &normalized);
-            } else if !orig.trim().is_empty() && !orig.contains(['\r', '\n', '\0']) {
-                push_unique_ci(&mut origins, &mut seen_origins, orig.trim());
+            } else if let Some(clean) = normalize_manifest_entry(&orig) {
+                push_unique_ci(&mut origins, &mut seen_origins, &clean);
             }
         }
     }
@@ -1524,15 +1567,13 @@ pub fn write_native_host_manifests(
     .flatten()
     {
         for ext in collect_json_string_array(existing_ff, "allowed_extensions") {
-            let clean = ext.trim();
-            if !clean.is_empty() && !clean.contains(['\r', '\n', '\0']) {
-                push_unique_ci(&mut gecko_exts, &mut seen_gecko, clean);
+            if let Some(clean) = normalize_manifest_entry(&ext) {
+                push_unique_ci(&mut gecko_exts, &mut seen_gecko, &clean);
             }
         }
         for orig in collect_json_string_array(existing_ff, "allowed_origins") {
-            let clean = orig.trim();
-            if !clean.is_empty() && !clean.contains(['\r', '\n', '\0']) {
-                push_unique_ci(&mut gecko_extra_origins, &mut seen_gecko_origins, clean);
+            if let Some(clean) = normalize_manifest_entry(&orig) {
+                push_unique_ci(&mut gecko_extra_origins, &mut seen_gecko_origins, &clean);
             }
         }
     }
@@ -1560,11 +1601,22 @@ fn write_file_atomic_in_dir(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut stage_os = dest.as_os_str().to_os_string();
     stage_os.push(format!(".shihab_stage_{}.tmp", std::process::id()));
     let staged = PathBuf::from(stage_os);
+    if has_reparse_point_in_path(&staged) {
+        return Err(format!(
+            "Refused reparse point at staging path: {}",
+            staged.display()
+        ));
+    }
+    if staged.exists() && !delete_regular_file_no_follow(&staged) {
+        return Err(format!(
+            "Failed clearing stale staging file: {}",
+            staged.display()
+        ));
+    }
     {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&staged)
             .map_err(|e| format!("Failed writing {}: {e}", staged.display()))?;
         f.write_all(bytes)
@@ -1574,9 +1626,23 @@ fn write_file_atomic_in_dir(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let res = replace_file_atomically(&staged, dest);
     if staged.exists() {
-        let _ = fs::remove_file(&staged);
+        let _ = delete_regular_file_no_follow(&staged);
     }
     res
+}
+
+fn normalize_manifest_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| ((c as u32) < 0x20 && c != '\t') || c == '\x7F')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn push_unique_ci(out: &mut Vec<String>, seen: &mut HashSet<String>, val: &str) {
@@ -1611,22 +1677,41 @@ fn format_json_string_lines(items: &[String]) -> String {
         .join(",\r\n")
 }
 
-fn escape_json_literal(value: &str) -> String {
+/// Escapes a string literal in strict compliance with RFC 8259 Section 7.
+pub fn escape_json_literal(value: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(value.len() + 8);
     for ch in value.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\r' | '\n' | '\0' => {}
-            _ => out.push(ch),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7F' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
         }
     }
     out
 }
 
+fn parse_hex4_u16(chars: &[char], idx: usize) -> Option<u16> {
+    let slice = chars.get(idx..idx + 4)?;
+    let mut val = 0u16;
+    for &c in slice {
+        let digit = u16::try_from(c.to_digit(16)?).ok()?;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
 /// Extracts string items from a named JSON string-array field (e.g. `"allowed_origins"`)
 /// without requiring `serde_json` so `Setup.exe` remains dependency-minimal.
-fn collect_json_string_array(path: &Path, key: &str) -> Vec<String> {
+pub fn collect_json_string_array(path: &Path, key: &str) -> Vec<String> {
     let Some(bytes) = read_pinned_bounded_bytes(path, 262_144) else {
         return Vec::new();
     };
@@ -1648,25 +1733,65 @@ fn collect_json_string_array(path: &Path, key: &str) -> Vec<String> {
             continue;
         };
 
-        let mut chars = arr_body.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let chars: Vec<char> = arr_body.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            i += 1;
             if ch == ']' {
                 break;
             }
             if ch == '"' {
                 let mut item = String::new();
-                while let Some(c) = chars.next() {
+                let mut valid = true;
+                while i < chars.len() {
+                    let c = chars[i];
+                    i += 1;
                     if c == '\\' {
-                        if let Some(esc) = chars.next() {
-                            match esc {
-                                '"' => item.push('"'),
-                                '\\' => item.push('\\'),
-                                '/' => item.push('/'),
-                                'n' => item.push('\n'),
-                                'r' => item.push('\r'),
-                                't' => item.push('\t'),
-                                other => item.push(other),
+                        if i >= chars.len() {
+                            valid = false;
+                            break;
+                        }
+                        let esc = chars[i];
+                        i += 1;
+                        match esc {
+                            '"' => item.push('"'),
+                            '\\' => item.push('\\'),
+                            '/' => item.push('/'),
+                            'b' => item.push('\x08'),
+                            'f' => item.push('\x0C'),
+                            'n' => item.push('\n'),
+                            'r' => item.push('\r'),
+                            't' => item.push('\t'),
+                            'u' => {
+                                if let Some(code1) = parse_hex4_u16(&chars, i) {
+                                    i += 4;
+                                    if (0xD800..=0xDBFF).contains(&code1) {
+                                        if chars.get(i) == Some(&'\\')
+                                            && chars.get(i + 1) == Some(&'u')
+                                            && let Some(code2) = parse_hex4_u16(&chars, i + 2)
+                                            && (0xDC00..=0xDFFF).contains(&code2)
+                                        {
+                                            i += 6;
+                                            let combined = 0x10000
+                                                + (((code1 as u32 - 0xD800) << 10)
+                                                    | (code2 as u32 - 0xDC00));
+                                            if let Some(decoded) = char::from_u32(combined) {
+                                                item.push(decoded);
+                                            }
+                                        } else {
+                                            valid = false;
+                                        }
+                                    } else if (0xDC00..=0xDFFF).contains(&code1) {
+                                        valid = false;
+                                    } else if let Some(decoded) = char::from_u32(code1 as u32) {
+                                        item.push(decoded);
+                                    }
+                                } else {
+                                    valid = false;
+                                }
                             }
+                            other => item.push(other),
                         }
                     } else if c == '"' {
                         break;
@@ -1674,7 +1799,7 @@ fn collect_json_string_array(path: &Path, key: &str) -> Vec<String> {
                         item.push(c);
                     }
                 }
-                if !item.is_empty() {
+                if valid && !item.is_empty() {
                     results.push(item);
                 }
             }
@@ -1738,15 +1863,7 @@ fn cleanup_migrated_legacy_install_dir(legacy_dir: &Path) {
         let _ = delete_regular_file_no_follow(&legacy_dir.join(name));
     }
     clean_stale_install_temp_and_old_files(legacy_dir);
-    if let Ok(mut rd) = fs::read_dir(legacy_dir)
-        && rd.next().is_none()
-        && let Ok(w) = to_wide_null(legacy_dir.as_os_str())
-    {
-        // SAFETY: `legacy_dir` is empty and non-reparse.
-        unsafe {
-            let _ = RemoveDirectoryW(w.as_ptr());
-        }
-    }
+    let _ = remove_empty_dir_no_follow(legacy_dir);
 }
 
 fn backup_existing_registry_state(data_dir: &Path) {
@@ -1773,7 +1890,28 @@ fn backup_existing_registry_state(data_dir: &Path) {
     let _ = fs::write(&backup_file, content);
 }
 
-fn sync_installer_startup_config_flag(data_dir: &Path, enabled: bool) {
+/// Updates `ShihabLaunchOnStartup` inside existing `shihab_config.json` ONLY during an
+/// interactive fresh install when user explicitly toggled startup (never during upgrades or silent installs).
+pub fn sync_startup_config_if_allowed(
+    data_dir: Option<&Path>,
+    opts: &SetupOptions,
+    prior_installed: bool,
+) {
+    let Some(dd) = data_dir else {
+        return;
+    };
+    if opts.update_mode || opts.silent {
+        return;
+    }
+    let cfg_path = dd.join("shihab_config.json");
+    if cfg_path.is_file() && (prior_installed || !opts.interactive_startup_toggled) {
+        return;
+    }
+    sync_installer_startup_config_flag(dd, opts.startup);
+}
+
+/// Rewrites `"ShihabLaunchOnStartup"` inside `data_dir\shihab_config.json` if present and <= 512 KiB.
+pub fn sync_installer_startup_config_flag(data_dir: &Path, enabled: bool) {
     let cfg_path = data_dir.join("shihab_config.json");
     if !cfg_path.is_file() || has_reparse_point_in_path(&cfg_path) {
         return;
@@ -2205,31 +2343,313 @@ fn run_uninstall_dispatch(opts: &SetupOptions) -> i32 {
             fwd.push("--shihab-elevated-worker");
         }
         let cmdline = build_windows_command_line(&fwd);
-        let code = run_child_and_wait(&uninstaller_exe, &cmdline, false);
-        if code == 0
-            && current_module_path().is_none_or(|self_exe| {
-                !wide_is_equal_or_under_ci(
-                    &normalize_wide_no_trailing(&self_exe),
-                    &normalize_wide_no_trailing(&install_dir),
-                )
-            })
-            && !has_reparse_point_in_path(&install_dir)
-        {
-            let _ = safe_delete_dir_no_follow(&install_dir);
-        }
-        return code;
+        return match run_child_and_wait(&uninstaller_exe, &cmdline, false) {
+            Ok(0) => {
+                if !install_dir.join("mdm.exe").exists()
+                    && current_module_path().is_none_or(|self_exe| {
+                        !wide_is_equal_or_under_ci(
+                            &normalize_wide_no_trailing(&self_exe),
+                            &normalize_wide_no_trailing(&install_dir),
+                        )
+                    })
+                    && !has_reparse_point_in_path(&install_dir)
+                {
+                    let _ = delete_regular_file_no_follow(&uninstaller_exe);
+                    let _ = remove_empty_dir_no_follow(&install_dir);
+                }
+                0
+            }
+            Ok(code) => code,
+            Err(err) => {
+                if !opts.silent && !opts.elevated_worker {
+                    show_message_box(
+                        "MHS Uninstaller",
+                        &format!("Failed to start Uninstall.exe (Win32 error {err})."),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+                i32::try_from(err).unwrap_or(1).max(1)
+            }
+        };
     }
 
-    // Fallback when Uninstall.exe is missing: clean registry/shortcuts and directory safely.
+    run_uninstall_fallback(&install_dir, opts)
+}
+
+fn collect_registered_install_locations(no_registry: bool) -> Vec<PathBuf> {
+    if no_registry {
+        return Vec::new();
+    }
+    let mut locs = Vec::new();
+    for (hive, view) in [
+        (RegHive::LocalMachine, RegView::Wow64_64),
+        (RegHive::LocalMachine, RegView::Wow64_32),
+        (RegHive::CurrentUser, RegView::Default),
+    ] {
+        if let Ok(Some(loc)) = read_uninstall_install_location(hive, view) {
+            locs.push(strip_verbatim_prefix(&loc));
+        }
+    }
+    locs
+}
+
+/// Checks whether `install_dir` is a verified MHS installation directory before fallback uninstall.
+pub fn is_owned_uninstall_dir_with_locations(
+    install_dir: &Path,
+    registered_locations: &[PathBuf],
+) -> bool {
+    if !is_safe_install_dir(install_dir) || has_reparse_point_in_path(install_dir) {
+        return false;
+    }
+    let mdm_exe = install_dir.join("mdm.exe");
+    if mdm_exe.is_file() && !has_reparse_point_in_path(&mdm_exe) {
+        return true;
+    }
+    registered_locations
+        .iter()
+        .any(|reg_loc| paths_eq_ci(install_dir, reg_loc))
+}
+
+/// Verifies directory ownership and deletes ONLY known MHS payload entries in `install_dir`
+/// (never blindly removing unrelated user files), returning `Ok(true)` if `install_dir` is now gone.
+pub fn validate_and_cleanup_uninstall_fallback_dir(
+    install_dir: &Path,
+    registered_locations: &[PathBuf],
+    self_exe_skip: Option<&Path>,
+) -> Result<bool, String> {
+    let clean_dir = strip_verbatim_prefix(install_dir);
+    if !is_owned_uninstall_dir_with_locations(&clean_dir, registered_locations) {
+        return Err(format!(
+            "Refused fallback uninstall: {} does not contain mdm.exe or match a registered InstallLocation.",
+            clean_dir.display()
+        ));
+    }
+
+    let self_norm = self_exe_skip.map(normalize_wide_no_trailing);
+    for name in [
+        "mdm.exe",
+        "Uninstall.exe",
+        "README.md",
+        "LICENSE",
+        "shihab_native_host_launcher.cmd",
+        "com.shihab.mehedi.idm.json",
+        "com.shihab.mehedi.idm.firefox.json",
+    ] {
+        let candidate = clean_dir.join(name);
+        if self_norm
+            .as_deref()
+            .is_some_and(|sn| wide_eq_ci(&normalize_wide_no_trailing(&candidate), sn))
+        {
+            continue;
+        }
+        let _ = delete_regular_file_no_follow(&candidate);
+    }
+
+    clean_stale_install_temp_and_old_files(&clean_dir);
+
+    let ext_dir = clean_dir.join("extension");
+    if ext_dir.exists() {
+        let _ = safe_delete_dir_no_follow(&ext_dir);
+    }
+
+    Ok(remove_empty_dir_no_follow(&clean_dir))
+}
+
+fn remove_uninstall_shortcuts(install_dir: &Path) {
+    let install_norm = normalize_wide_no_trailing(install_dir);
+    let mut updated_files: Vec<PathBuf> = Vec::new();
+    let mut updated_dirs: Vec<PathBuf> = Vec::new();
+
+    for fid in [&FOLDERID_PublicDesktop, &FOLDERID_Desktop] {
+        if let Some(dir_w) = known_folder_wide(fid) {
+            let desktop_dir = wide_to_pathbuf(&dir_w);
+            let lnk = desktop_dir.join("MHS Download Manager.lnk");
+            if remove_shortcut_if_targeting_install_dir(&lnk, &install_norm) {
+                updated_files.push(lnk);
+                updated_dirs.push(desktop_dir);
+            }
+        }
+    }
+    if let Some(profile_w) = known_folder_wide(&FOLDERID_Profile) {
+        let od_dir = wide_to_pathbuf(&join_wide_no_null(&profile_w, r"OneDrive\Desktop"));
+        let lnk = od_dir.join("MHS Download Manager.lnk");
+        if remove_shortcut_if_targeting_install_dir(&lnk, &install_norm) {
+            updated_files.push(lnk);
+            updated_dirs.push(od_dir);
+        }
+    }
+
+    for fid in [&FOLDERID_CommonPrograms, &FOLDERID_Programs] {
+        let Some(root_w) = known_folder_wide(fid) else {
+            continue;
+        };
+        let folder = wide_to_pathbuf(&join_wide_no_null(&root_w, PRODUCT_NAME));
+        if !folder.exists() || has_reparse_point_in_path(&folder) {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                    && remove_shortcut_if_targeting_install_dir(&p, &install_norm)
+                {
+                    updated_files.push(p);
+                }
+            }
+        }
+        if remove_empty_dir_no_follow(&folder) {
+            updated_dirs.push(folder);
+        }
+    }
+
+    let file_refs: Vec<&Path> = updated_files.iter().map(PathBuf::as_path).collect();
+    let dir_refs: Vec<&Path> = updated_dirs.iter().map(PathBuf::as_path).collect();
+    notify_shell_icon_cache(&file_refs, &dir_refs);
+}
+
+fn remove_shortcut_if_targeting_install_dir(lnk_path: &Path, install_norm: &[u16]) -> bool {
+    if !lnk_path.exists() || has_reparse_point_in_path(lnk_path) {
+        return false;
+    }
+    let Ok(Some(target)) = try_get_shortcut_target_path(lnk_path) else {
+        return false;
+    };
+    let target_norm = normalize_wide_no_trailing(&target);
+    if wide_is_equal_or_under_ci(&target_norm, install_norm) {
+        return delete_regular_file_no_follow(lnk_path);
+    }
+    false
+}
+
+fn needs_elevation_for_uninstall(install_dir: &Path, no_registry: bool) -> bool {
+    if is_process_elevated() {
+        return false;
+    }
+    if !can_write_directory_or_parent(install_dir) {
+        return true;
+    }
+    if !no_registry {
+        if is_per_machine_location(install_dir) {
+            return true;
+        }
+        if read_uninstall_install_location(RegHive::LocalMachine, RegView::Wow64_64)
+            .ok()
+            .flatten()
+            .is_some()
+            || read_uninstall_install_location(RegHive::LocalMachine, RegView::Wow64_32)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_uninstall_fallback(install_dir: &Path, opts: &SetupOptions) -> i32 {
+    if !install_dir.exists() {
+        if !opts.silent && !opts.elevated_worker {
+            show_message_box(
+                "MHS Uninstaller",
+                "MHS Download Manager installation directory was not found.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return 0;
+    }
+
+    let reg_locs = collect_registered_install_locations(opts.no_registry);
+    if !is_owned_uninstall_dir_with_locations(install_dir, &reg_locs) {
+        if !opts.silent && !opts.elevated_worker {
+            show_message_box(
+                "MHS Uninstaller",
+                "Refused uninstall: target directory does not appear to contain MHS Download Manager.",
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        return 1;
+    }
+
+    if !opts.silent && !opts.elevated_worker {
+        let msg = format!(
+            "Are you sure you want to uninstall MHS Download Manager from:\n\n{}\n\n(Your downloaded files in your Downloads folders will NOT be deleted.)",
+            install_dir.display()
+        );
+        if show_message_box(
+            "Uninstall — MHS Download Manager",
+            &msg,
+            MB_YESNO | MB_ICONQUESTION,
+        ) != IDYES
+        {
+            return ERROR_INSTALL_USEREXIT;
+        }
+    }
+
+    if !opts.elevated_worker && needs_elevation_for_uninstall(install_dir, opts.no_registry) {
+        let Some(self_exe) = current_module_path() else {
+            return 1;
+        };
+        let dir_str = install_dir.to_string_lossy();
+        let mut worker_args: Vec<&str> = vec![
+            "--shihab-elevated-worker",
+            "--shihab-uninstall",
+            "--shihab-silent",
+            "--shihab-install-dir",
+            dir_str.as_ref(),
+        ];
+        if opts.no_registry {
+            worker_args.push("--shihab-no-registry");
+        }
+        let cmdline = build_windows_command_line(&worker_args);
+        return match run_child_and_wait(&self_exe, &cmdline, true) {
+            Ok(0) => {
+                if !opts.silent {
+                    show_message_box(
+                        "Uninstall Complete",
+                        "MHS Download Manager has been uninstalled cleanly.",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                0
+            }
+            Ok(code) => code,
+            Err(err) if err == ERROR_CANCELLED => {
+                if !opts.silent {
+                    show_message_box(
+                        "MHS Uninstaller",
+                        "Uninstall was canceled because Administrator permission was declined.",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                ERROR_CANCELLED as i32
+            }
+            Err(err) => {
+                if !opts.silent {
+                    show_message_box(
+                        "MHS Uninstaller",
+                        &format!("Failed to launch elevated uninstaller (Win32 error {err})."),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+                i32::try_from(err).unwrap_or(1).max(1)
+            }
+        };
+    }
+
+    let _installer_mutex = acquire_installer_mutex().ok().flatten();
     let data_dir = get_app_data_dir();
     let bridge_port = resolve_configured_bridge_port(data_dir.as_deref());
     stop_running_mdm(
-        &install_dir,
+        install_dir,
         data_dir.as_deref(),
         bridge_port,
         &mut |_, _| {},
     );
     if !opts.no_registry {
+        remove_uninstall_shortcuts(install_dir);
         let _ = remove_native_host_keys(&CHROMIUM_NATIVE_HOST_KEYS, true);
         let _ = remove_native_host_keys(&GECKO_NATIVE_HOST_KEYS, true);
         let _ = unregister_magnet_and_torrent(RegHive::CurrentUser);
@@ -2238,9 +2658,30 @@ fn run_uninstall_dispatch(opts: &SetupOptions) -> i32 {
         }
         let _ = remove_run_startup_entry();
         let _ = remove_uninstall_entry(true);
+
+        if let Some(ref dd) = data_dir
+            && !has_reparse_point_in_path(dd)
+        {
+            for artifact in [
+                "shihab_native_host_launcher.cmd",
+                "com.shihab.mehedi.idm.json",
+                "com.shihab.mehedi.idm.firefox.json",
+            ] {
+                let _ = delete_regular_file_no_follow(&dd.join(artifact));
+            }
+        }
     }
-    if !has_reparse_point_in_path(&install_dir) {
-        let _ = safe_delete_dir_no_follow(&install_dir);
+
+    let self_exe = current_module_path();
+    let _ =
+        validate_and_cleanup_uninstall_fallback_dir(install_dir, &reg_locs, self_exe.as_deref());
+
+    if !opts.silent && !opts.elevated_worker {
+        show_message_box(
+            "Uninstall Complete",
+            "MHS Download Manager has been uninstalled cleanly.",
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
     0
 }
@@ -2255,13 +2696,15 @@ fn resolve_uninstall_target_dir(opts: &SetupOptions) -> Option<PathBuf> {
     {
         return Some(strip_verbatim_prefix(parent));
     }
-    for (hive, view) in [
-        (RegHive::LocalMachine, RegView::Wow64_64),
-        (RegHive::LocalMachine, RegView::Wow64_32),
-        (RegHive::CurrentUser, RegView::Default),
-    ] {
-        if let Ok(Some(loc)) = read_uninstall_install_location(hive, view) {
-            return Some(strip_verbatim_prefix(&loc));
+    if !opts.no_registry {
+        for (hive, view) in [
+            (RegHive::LocalMachine, RegView::Wow64_64),
+            (RegHive::LocalMachine, RegView::Wow64_32),
+            (RegHive::CurrentUser, RegView::Default),
+        ] {
+            if let Ok(Some(loc)) = read_uninstall_install_location(hive, view) {
+                return Some(strip_verbatim_prefix(&loc));
+            }
         }
     }
     None
@@ -2280,15 +2723,26 @@ fn run_silent_install(opts: &SetupOptions) -> i32 {
             return 1;
         };
         let worker_cmd = build_elevated_worker_cmdline(&clean_dir, opts);
-        let code = run_child_and_wait(&self_exe, &worker_cmd, true);
-        if code != 0 && code != 2 {
-            if code == ERROR_CANCELLED as i32 && opts.relaunch && opts.update_mode {
-                let existing_exe = clean_dir.join("mdm.exe");
-                if existing_exe.is_file() {
-                    let _ = spawn_detached_shell_execute(&existing_exe, "", false);
-                }
+        match run_child_and_wait(&self_exe, &worker_cmd, true) {
+            Ok(0) | Ok(2) => {}
+            Ok(code) => {
+                log_silent_error(&format!(
+                    "Elevated installation worker exited with code {code}."
+                ));
+                return code;
             }
-            return code;
+            Err(err) => {
+                if err == ERROR_CANCELLED && opts.relaunch && opts.update_mode {
+                    let existing_exe = clean_dir.join("mdm.exe");
+                    if existing_exe.is_file() {
+                        let _ = spawn_detached_shell_execute(&existing_exe, "", false);
+                    }
+                }
+                log_silent_error(&format!(
+                    "Failed launching elevated installation worker (Win32 error {err})."
+                ));
+                return i32::try_from(err).unwrap_or(1).max(1);
+            }
         }
     } else {
         let _installer_mutex = acquire_installer_mutex().ok().flatten();
@@ -2385,12 +2839,12 @@ pub(crate) fn needs_elevation_for_install(install_dir: &Path, no_registry: bool)
     false
 }
 
-pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> i32 {
+pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> Result<i32, u32> {
     let Ok(exe_w) = to_wide_null(exe.as_os_str()) else {
-        return 1;
+        return Err(1);
     };
     let Ok(args_w) = to_wide_null(OsStr::new(args)) else {
-        return 1;
+        return Err(1);
     };
     let verb_w = runas.then(|| str_to_wide_null_ascii("runas"));
     let work_dir_w = exe
@@ -2413,10 +2867,10 @@ pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> i32 {
     if ok == 0 {
         // SAFETY: Captures immediate Win32 error.
         let err = unsafe { GetLastError() };
-        return if err != 0 { err as i32 } else { 1 };
+        return Err(if err != 0 { err } else { 1 });
     }
     if sei.hProcess.is_null() {
-        return 0;
+        return Ok(0);
     }
     let proc_guard = OwnedWin32Handle(sei.hProcess);
     // SAFETY: `proc_guard.0` is an open child process handle.
@@ -2428,9 +2882,9 @@ pub(crate) fn run_child_and_wait(exe: &Path, args: &str, runas: bool) -> i32 {
     if unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) } != 0
         && exit_code != STILL_ACTIVE_CODE
     {
-        return exit_code as i32;
+        return Ok(exit_code as i32);
     }
-    0
+    Ok(0)
 }
 
 fn log_silent_error(msg: &str) {
@@ -2543,20 +2997,28 @@ fn can_write_directory_or_parent(dir: &Path) -> bool {
     true
 }
 
-fn read_pinned_bounded_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+/// Reads up to `max_bytes` from a non-reparse regular file, returning `None` if the file exceeds `max_bytes` or cannot be read.
+pub fn read_pinned_bounded_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let file = open_pinned_read_only_no_inherit(path).ok()?;
     let h = file.as_raw_handle() as HANDLE;
+    let cap_limit = max_bytes.saturating_add(1);
     let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
-    while buf.len() < max_bytes {
-        let want = u32::try_from(chunk.len().min(max_bytes - buf.len())).unwrap_or(512);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < cap_limit {
+        let want = u32::try_from(chunk.len().min(cap_limit - buf.len())).unwrap_or(4096);
         let mut read_n = 0u32;
         // SAFETY: `h` is a synchronous pinned file handle and `chunk` is writable.
         let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), want, &mut read_n, ptr::null_mut()) };
-        if ok == 0 || read_n == 0 {
+        if ok == 0 {
+            return None;
+        }
+        if read_n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..read_n as usize]);
+    }
+    if buf.len() > max_bytes {
+        return None;
     }
     Some(buf)
 }
@@ -2641,6 +3103,23 @@ fn delete_regular_file_no_follow(path: &Path) -> bool {
     }
     // SAFETY: `w` refers to a verified regular non-reparse file.
     unsafe { DeleteFileW(w.as_ptr()) != 0 }
+}
+
+fn remove_empty_dir_no_follow(dir: &Path) -> bool {
+    if has_reparse_point_in_path(dir) || !dir.is_dir() {
+        return false;
+    }
+    let is_empty = fs::read_dir(dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none());
+    if !is_empty {
+        return false;
+    }
+    let Ok(w) = to_wide_null(dir.as_os_str()) else {
+        return false;
+    };
+    // SAFETY: `dir` is verified non-reparse and empty before removing.
+    unsafe { RemoveDirectoryW(w.as_ptr()) != 0 }
 }
 
 struct OwnedWin32Handle(HANDLE);

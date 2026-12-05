@@ -351,21 +351,28 @@ fn execute_wizard_install_worker(
         let self_exe =
             current_module_path().ok_or((1, "Unable to locate Setup.exe".to_string()))?;
         let worker_cmd = build_elevated_worker_cmdline(install_dir, opts);
-        let code = run_child_and_wait(&self_exe, &worker_cmd, true);
-        if code == ERROR_CANCELLED as i32 {
-            return Err((
-                code,
-                "Administrator permission was canceled. You can retry or choose a user-writable folder."
-                    .to_string(),
-            ));
+        match run_child_and_wait(&self_exe, &worker_cmd, true) {
+            Ok(code @ (0 | 2)) => return Ok((install_dir.to_path_buf(), code == 2)),
+            Ok(code) => {
+                return Err((
+                    code,
+                    format!("Elevated installation worker exited with code {code}."),
+                ));
+            }
+            Err(err) if err == ERROR_CANCELLED => {
+                return Err((
+                    err as i32,
+                    "Administrator permission was canceled. You can retry or choose a user-writable folder."
+                        .to_string(),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    i32::try_from(err).unwrap_or(1).max(1),
+                    format!("Unable to launch elevated installation worker (Win32 error {err})."),
+                ));
+            }
         }
-        if code != 0 && code != 2 {
-            return Err((
-                code,
-                format!("Elevated installation worker exited with code {code}."),
-            ));
-        }
-        return Ok((install_dir.to_path_buf(), code == 2));
     }
 
     let _mutex = acquire_installer_mutex().ok().flatten();
@@ -721,6 +728,9 @@ fn handle_button_click(hwnd: HWND, state: &mut WizardState, id: u16) {
                     DestroyWindow(hwnd);
                 }
             }
+        }
+        ID_CHK_STARTUP => {
+            state.opts.interactive_startup_toggled = true;
         }
         ID_BTN_BROWSE => {
             if let Some(picked) = browse_for_folder(hwnd) {

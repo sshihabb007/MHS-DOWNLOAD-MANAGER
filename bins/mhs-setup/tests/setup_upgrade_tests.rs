@@ -5,9 +5,11 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use mhs_setup::install_ops::{
-    SetupOptions, compute_chromium_unpacked_ext_id, extract_payload_zip_safely,
-    install_from_payload_zip_reader, is_safe_install_dir, parse_setup_args,
-    write_native_host_manifests,
+    SetupOptions, collect_json_string_array, compute_chromium_unpacked_ext_id, escape_json_literal,
+    extract_payload_zip_safely, install_from_payload_zip_reader_with_data_dir,
+    is_owned_uninstall_dir_with_locations, is_safe_install_dir, parse_setup_args,
+    read_pinned_bounded_bytes, sync_installer_startup_config_flag, sync_startup_config_if_allowed,
+    validate_and_cleanup_uninstall_fallback_dir, write_native_host_manifests,
 };
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
@@ -63,19 +65,23 @@ fn build_zip_bytes<'a>(
 }
 
 fn build_zip_with_raw_win_attrs(name: &str, data: &[u8], win_attrs: u32) -> Vec<u8> {
-    // Build a valid minimal ZIP archive and patch central-directory external file attributes
-    // to set Windows FILE_ATTRIBUTE_REPARSE_POINT (0x0400) with Unix mode = 0.
+    build_zip_with_raw_cdh_attrs(name, data, 0, win_attrs)
+}
+
+fn build_zip_with_raw_cdh_attrs(
+    name: &str,
+    data: &[u8],
+    version_made_by_os: u8,
+    ext_attrs: u32,
+) -> Vec<u8> {
+    // Build a valid minimal ZIP archive and patch central-directory OS + external file attributes.
     let mut raw = build_zip_bytes([(name, data, None, false)]);
-    // Patch version_made_by byte 1 to 0 (MS-DOS/Windows) and external_file_attributes in CDH.
-    // Find central directory signature PK\x01\x02
     let pos = raw
         .windows(4)
         .position(|w| w == b"PK\x01\x02")
         .expect("CDH signature");
-    // version made by upper byte (OS): offset +5 = 0 (FAT/Windows)
-    raw[pos + 5] = 0;
-    // external file attributes: offset +38..+42 (4 bytes LE)
-    raw[pos + 38..pos + 42].copy_from_slice(&win_attrs.to_le_bytes());
+    raw[pos + 5] = version_made_by_os;
+    raw[pos + 38..pos + 42].copy_from_slice(&ext_attrs.to_le_bytes());
     raw
 }
 
@@ -342,10 +348,11 @@ fn simulated_v124_to_v200_upgrade_preserves_user_data_and_part_files() {
         ..SetupOptions::default()
     };
 
-    let outcome = install_from_payload_zip_reader(
+    let outcome = install_from_payload_zip_reader_with_data_dir(
         Cursor::new(zip_bytes),
         &install_dir,
         &opts,
+        Some(&data_dir),
         &mut |_, _| {},
     )
     .expect("v1.2.4 -> v2.0.0 in-place upgrade");
@@ -442,6 +449,21 @@ fn rejects_zip_slip_ads_reserved_names_symlinks_reparse_and_junctions_fail_close
         "Windows reparse point 0x0400 must fail closed"
     );
 
+    // 5b. Combined Unix regular mode (`0x8000` / `0x81A4 << 16`) + Windows reparse (`0x0400`)
+    let dest_combo_rep = tmp.path().join("dest_combo_reparse");
+    let combo_zip = build_zip_with_raw_cdh_attrs(
+        "extension/combo_reparse.txt",
+        b"rep",
+        3,
+        (0x81A4_u32 << 16) | 0x0400,
+    );
+    assert!(
+        extract_payload_zip_safely(Cursor::new(combo_zip), &dest_combo_rep, &mut |_, _, _| {})
+            .is_err(),
+        "Combined unix_type=0x8000 + Windows 0x0400 reparse point must fail closed"
+    );
+    assert!(!dest_combo_rep.join("extension").exists());
+
     // 6. Rooted/drive path
     let dest_root = tmp.path().join("dest_rooted");
     let root_zip =
@@ -473,4 +495,266 @@ fn rejects_zip_slip_ads_reserved_names_symlinks_reparse_and_junctions_fail_close
         "NTFS junction destination must fail closed"
     );
     assert!(!real_target.join("mdm.exe").exists());
+}
+
+#[test]
+fn preserves_existing_shihab_config_on_upgrade_or_silent_and_rejects_oversize_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("DataDir");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Existing `shihab_config.json` with ShihabLaunchOnStartup = false MUST survive
+    //    both update_mode and silent installs untouched.
+    let cfg_path = data_dir.join("shihab_config.json");
+    let initial_cfg = br#"{"MehediLocalBridgePort":45779,"ShihabLaunchOnStartup":false}"#;
+    std::fs::write(&cfg_path, initial_cfg).unwrap();
+
+    let update_opts = SetupOptions {
+        silent: true,
+        update_mode: true,
+        startup: true,
+        ..SetupOptions::default()
+    };
+    sync_startup_config_if_allowed(Some(&data_dir), &update_opts, true);
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), initial_cfg);
+
+    let silent_fresh_opts = SetupOptions {
+        silent: true,
+        update_mode: false,
+        startup: true,
+        ..SetupOptions::default()
+    };
+    sync_startup_config_if_allowed(Some(&data_dir), &silent_fresh_opts, false);
+    assert_eq!(
+        std::fs::read(&cfg_path).unwrap(),
+        initial_cfg,
+        "silent install must NOT mutate pre-existing shihab_config.json"
+    );
+
+    let untoggled_wizard_opts = SetupOptions {
+        silent: false,
+        update_mode: false,
+        startup: true,
+        interactive_startup_toggled: false,
+        ..SetupOptions::default()
+    };
+    sync_startup_config_if_allowed(Some(&data_dir), &untoggled_wizard_opts, false);
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), initial_cfg);
+
+    // Explicit interactive fresh-install user toggle SHOULD update the flag cleanly.
+    let toggled_wizard_opts = SetupOptions {
+        silent: false,
+        update_mode: false,
+        startup: true,
+        interactive_startup_toggled: true,
+        ..SetupOptions::default()
+    };
+    sync_startup_config_if_allowed(Some(&data_dir), &toggled_wizard_opts, false);
+    assert_eq!(
+        std::fs::read(&cfg_path).unwrap(),
+        br#"{"MehediLocalBridgePort":45779,"ShihabLaunchOnStartup":true}"#
+    );
+
+    // 2. Also verify silent install via `install_from_payload_zip_reader_with_data_dir` leaves
+    //    existing config with `ShihabLaunchOnStartup: false` untouched.
+    let install_dir = tmp.path().join("MHS Download Manager");
+    std::fs::write(&cfg_path, initial_cfg).unwrap();
+    let v2_zip = build_zip_bytes([
+        ("mdm.exe", b"MZ-MDM".as_slice(), None, false),
+        ("Uninstall.exe", b"MZ-UNINST".as_slice(), None, false),
+        ("extension/manifest.json", b"{}".as_slice(), None, false),
+        (
+            "extension/mehedi_content.js",
+            b"// c".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/mehedi_page_hook.js",
+            b"// h".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_background.js",
+            b"// b".as_slice(),
+            None,
+            false,
+        ),
+        (
+            "extension/shihab_popup.html",
+            b"<html></html>".as_slice(),
+            None,
+            false,
+        ),
+    ]);
+    let silent_no_reg = SetupOptions {
+        silent: true,
+        no_registry: true,
+        startup: true,
+        ..SetupOptions::default()
+    };
+    install_from_payload_zip_reader_with_data_dir(
+        Cursor::new(v2_zip),
+        &install_dir,
+        &silent_no_reg,
+        Some(&data_dir),
+        &mut |_, _| {},
+    )
+    .expect("silent install with data_dir override");
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), initial_cfg);
+
+    // 3. `read_pinned_bounded_bytes` MUST return `None` when file > max_bytes (zero silent truncation)
+    let cap = 512 * 1024usize;
+    let exact_file = tmp.path().join("exact_512k.bin");
+    std::fs::write(&exact_file, vec![b'x'; cap]).unwrap();
+    assert_eq!(
+        read_pinned_bounded_bytes(&exact_file, cap).map(|v| v.len()),
+        Some(cap)
+    );
+
+    let oversize_file = tmp.path().join("oversize_512k_plus_1.bin");
+    let mut over_bytes = br#"{"ShihabLaunchOnStartup":false,"pad":""#.to_vec();
+    over_bytes.resize(cap + 1, b'y');
+    std::fs::write(&oversize_file, &over_bytes).unwrap();
+    assert_eq!(read_pinned_bounded_bytes(&oversize_file, cap), None);
+
+    // And `sync_installer_startup_config_flag` must leave a > 512 KiB `shihab_config.json` intact.
+    std::fs::write(&cfg_path, &over_bytes).unwrap();
+    sync_installer_startup_config_flag(&data_dir, true);
+    assert_eq!(std::fs::read(&cfg_path).unwrap().len(), cap + 1);
+}
+
+#[test]
+fn native_host_manifest_json_escapes_unicode_tabs_quotes_and_controls_roundtrip_rfc8259() {
+    assert_eq!(
+        escape_json_literal("a\x08b\x0cc\nd\re\tf\x01g\x7fh\\i\"j"),
+        r#"a\bb\fc\nd\re\tf\u0001g\u007fh\\i\"j"#
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("MHS Download Manager");
+    let ext_dir = install_dir.join("extension");
+    let manifest_dir = tmp.path().join("manifests");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+
+    // Seed existing manifest containing `\u0041`, `\t`, escaped quotes `\"`, `\b`, `\f`,
+    // surrogate pair `\uD83D\uDE00`, plus a control-injected entry that must be filtered.
+    let pre_chrome = concat!(
+        "{\r\n",
+        "  \"name\": \"com.shihab.mehedi.idm\",\r\n",
+        "  \"allowed_origins\": [\r\n",
+        "    \"chrome-extension://\\u0041bcdefghijklmnopabcdefghijklmnop/\",\r\n",
+        "    \"custom-origin-\\u0041\\t-\\\"quoted\\\"/\",\r\n",
+        "    \"emoji-\\uD83D\\uDE00-origin/\",\r\n",
+        "    \"bad-ctrl-\\u0007-origin/\",\r\n",
+        "    \"bad-bs-\\b-origin/\"\r\n",
+        "  ]\r\n",
+        "}\r\n"
+    );
+    let chrome_manifest = manifest_dir.join("com.shihab.mehedi.idm.json");
+    std::fs::write(&chrome_manifest, pre_chrome).unwrap();
+
+    let exe_path = install_dir.join("mdm.exe");
+    write_native_host_manifests(&manifest_dir, None, &exe_path, &ext_dir)
+        .expect("write_native_host_manifests");
+
+    let out_text = std::fs::read_to_string(&chrome_manifest).unwrap();
+    assert!(
+        !out_text
+            .chars()
+            .any(|c| (c as u32) < 0x20 && c != '\r' && c != '\n'),
+        "RFC 8259 forbids unescaped control characters inside JSON output: {out_text:?}"
+    );
+    assert!(
+        out_text.contains(r#"custom-origin-A\t-\"quoted\"/"#),
+        "expected decoded \\u0041, escaped \\t, and escaped \\\" in output JSON: {out_text}"
+    );
+    assert!(
+        out_text.contains("emoji-\u{1F600}-origin/"),
+        "expected UTF-16 surrogate pair roundtrip: {out_text}"
+    );
+    assert!(!out_text.contains("bad-ctrl"));
+    assert!(!out_text.contains("bad-bs"));
+
+    let roundtrip = collect_json_string_array(&chrome_manifest, "allowed_origins");
+    assert!(
+        roundtrip.contains(&"chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_string()),
+        "decoded \\u0041 Chrome extension ID should normalize cleanly: {roundtrip:?}"
+    );
+    assert!(
+        roundtrip.contains(&"custom-origin-A\t-\"quoted\"/".to_string()),
+        "tab + unicode + escaped quotes must roundtrip cleanly: {roundtrip:?}"
+    );
+    assert!(
+        roundtrip.contains(&"emoji-\u{1F600}-origin/".to_string()),
+        "surrogate pair must roundtrip cleanly: {roundtrip:?}"
+    );
+}
+
+#[test]
+fn uninstall_fallback_refuses_unrelated_dirs_and_preserves_non_mhs_user_files() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Unrelated directory without `mdm.exe` and not in registered InstallLocation MUST be refused!
+    let unrelated = tmp.path().join("UserPersonalDocuments");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    let personal_doc = unrelated.join("important.pdf");
+    std::fs::write(&personal_doc, b"%PDF-1.7-secret").unwrap();
+
+    assert!(!is_owned_uninstall_dir_with_locations(&unrelated, &[]));
+    let refused = validate_and_cleanup_uninstall_fallback_dir(&unrelated, &[], None);
+    assert!(
+        refused.is_err(),
+        "fallback uninstall must refuse unrelated directory without mdm.exe"
+    );
+    assert_eq!(std::fs::read(&personal_doc).unwrap(), b"%PDF-1.7-secret");
+
+    // 2. Owned directory without `Uninstall.exe` that also holds unrelated user files:
+    //    must delete ONLY known MHS payload entries and preserve user files + directory!
+    let mixed_dir = tmp.path().join("MixedInstall");
+    let mixed_ext = mixed_dir.join("extension");
+    let user_sub = mixed_dir.join("my_custom_folder");
+    std::fs::create_dir_all(&mixed_ext).unwrap();
+    std::fs::create_dir_all(&user_sub).unwrap();
+    std::fs::write(mixed_dir.join("mdm.exe"), b"MZ-MDM").unwrap();
+    std::fs::write(mixed_dir.join("README.md"), b"readme").unwrap();
+    std::fs::write(mixed_dir.join("LICENSE"), b"mit").unwrap();
+    std::fs::write(mixed_dir.join("com.shihab.mehedi.idm.json"), b"{}").unwrap();
+    std::fs::write(mixed_ext.join("manifest.json"), b"{}").unwrap();
+    std::fs::write(mixed_dir.join("user_notes.txt"), b"keep-me").unwrap();
+    std::fs::write(user_sub.join("project.bin"), b"keep-folder").unwrap();
+
+    let mixed_removed_dir = validate_and_cleanup_uninstall_fallback_dir(&mixed_dir, &[], None)
+        .expect("owned mixed_dir should clean MHS payload");
+    assert!(
+        !mixed_removed_dir,
+        "non-empty dir containing user files must NOT be removed"
+    );
+    assert!(!mixed_dir.join("mdm.exe").exists());
+    assert!(!mixed_dir.join("README.md").exists());
+    assert!(!mixed_dir.join("LICENSE").exists());
+    assert!(!mixed_dir.join("com.shihab.mehedi.idm.json").exists());
+    assert!(!mixed_ext.exists());
+    assert_eq!(
+        std::fs::read(mixed_dir.join("user_notes.txt")).unwrap(),
+        b"keep-me"
+    );
+    assert_eq!(
+        std::fs::read(user_sub.join("project.bin")).unwrap(),
+        b"keep-folder"
+    );
+
+    // 3. Clean owned directory (without mdm.exe on disk, matched via registered InstallLocation):
+    //    only MHS payload -> removes everything and removes empty install dir.
+    let reg_dir = tmp.path().join("RegisteredOnly");
+    std::fs::create_dir_all(reg_dir.join("extension")).unwrap();
+    std::fs::write(reg_dir.join("README.md"), b"readme").unwrap();
+    std::fs::write(reg_dir.join("extension").join("manifest.json"), b"{}").unwrap();
+    let reg_removed_dir =
+        validate_and_cleanup_uninstall_fallback_dir(&reg_dir, std::slice::from_ref(&reg_dir), None)
+            .expect("registered location fallback cleanup");
+    assert!(reg_removed_dir, "empty owned dir should be removed");
+    assert!(!reg_dir.exists());
 }

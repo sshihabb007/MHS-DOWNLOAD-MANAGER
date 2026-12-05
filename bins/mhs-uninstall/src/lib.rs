@@ -59,6 +59,7 @@ const DEFAULT_BRIDGE_PORT: u16 = 45779;
 const APP_DATA_DIR_NAME: &str = "ShihabMehediIDM";
 const PRODUCT_NAME: &str = "MHS Download Manager";
 const STILL_ACTIVE_CODE: u32 = 259;
+const ERROR_INSTALL_USEREXIT: i32 = 1602;
 
 /// Parsed CLI options for `Uninstall.exe`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -777,7 +778,7 @@ pub fn run_uninstaller(args: &[OsString]) -> i32 {
 
         let title = str_to_wide_null_ascii("Uninstall — MHS Download Manager");
         if show_message_box_w(&title, &msg, MB_YESNO | MB_ICONQUESTION) != IDYES {
-            return 0;
+            return ERROR_INSTALL_USEREXIT;
         }
 
         if !opts.remove_data
@@ -1008,17 +1009,24 @@ fn stop_running_mdm(install_dir: &Path, data_dir: Option<&Path>, bridge_port: u1
 fn read_pinned_bounded_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let file = open_pinned_read_only_no_inherit(path).ok()?;
     let h = file.as_raw_handle() as HANDLE;
+    let cap_limit = max_bytes.saturating_add(1);
     let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
-    while buf.len() < max_bytes {
-        let want = u32::try_from(chunk.len().min(max_bytes - buf.len())).unwrap_or(512);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < cap_limit {
+        let want = u32::try_from(chunk.len().min(cap_limit - buf.len())).unwrap_or(4096);
         let mut read_n = 0u32;
         // SAFETY: `h` is an open synchronous pinned file handle and `chunk` is writable.
         let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), want, &mut read_n, ptr::null_mut()) };
-        if ok == 0 || read_n == 0 {
+        if ok == 0 {
+            return None;
+        }
+        if read_n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..read_n as usize]);
+    }
+    if buf.len() > max_bytes {
+        return None;
     }
     Some(buf)
 }
