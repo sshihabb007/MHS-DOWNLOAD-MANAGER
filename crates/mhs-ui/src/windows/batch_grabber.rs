@@ -9,8 +9,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_validation_banner, validate_download_url,
-    validate_http_only_url,
+    DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, render_action_button,
+    render_checkbox, render_dropdown, render_modal_frame_with_hits, render_text_input,
+    validate_download_url, validate_http_only_url,
 };
 
 pub const MAX_BATCH_URLS: usize = 5_000;
@@ -217,6 +218,16 @@ impl BatchDownloadDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Add Batch Download",
             vec![
@@ -225,7 +236,8 @@ impl BatchDownloadDialog {
                 Button::new("batch_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 12.0;
@@ -236,8 +248,14 @@ impl BatchDownloadDialog {
             "URL Pattern ([01-10], [a-f]):",
         );
         y += 22.0;
-        self.pattern_input
-            .build_draw_list(RectF::new(x, y, w, 26.0), palette, draw_list);
+        render_text_input(
+            &self.pattern_input,
+            "batch_pat",
+            RectF::new(x, y, w, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 34.0;
 
         if let Some(first) = self.preview_urls.first() {
@@ -256,8 +274,14 @@ impl BatchDownloadDialog {
             y += 22.0;
         }
 
-        self.start_immediately
-            .build_draw_list(RectF::new(x, y + 6.0, w, 22.0), palette, draw_list);
+        render_checkbox(
+            &self.start_immediately,
+            "batch_start",
+            RectF::new(x, y + 6.0, w, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
 
         if let Some(ref e) = self.validation_error {
             draw_validation_banner(
@@ -352,7 +376,8 @@ impl SiteGrabberDialog {
         Ok(u)
     }
 
-    pub fn to_engine_command(&self, start_immediately: bool) -> Result<EngineCommand, String> {
+    pub fn to_engine_command(&mut self, start_immediately: bool) -> Result<EngineCommand, String> {
+        let start_url = self.validate()?;
         let links: Vec<BatchLinkEntry> = self
             .discovered_urls
             .iter()
@@ -360,15 +385,17 @@ impl SiteGrabberDialog {
             .map(|(url, ext, _)| BatchLinkEntry {
                 url: url.clone(),
                 file_type: ext.clone(),
-                referer: self.start_url_input.text().trim().to_string(),
+                referer: start_url.clone(),
                 ..Default::default()
             })
             .collect();
         if links.is_empty() {
-            return Err("Select at least one discovered file".to_string());
+            let err = "Select at least one discovered file".to_string();
+            self.validation_error = Some(err.clone());
+            return Err(err);
         }
         Ok(EngineCommand::add_batch(BatchCaptureRequest {
-            page_url: self.start_url_input.text().trim().to_string(),
+            page_url: start_url,
             links,
             start_immediately,
             ..Default::default()
@@ -381,6 +408,16 @@ impl SiteGrabberDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Site Grabber",
             vec![
@@ -389,25 +426,31 @@ impl SiteGrabberDialog {
                 Button::new("grab_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 12.0;
 
         draw_field_label(draw_list, RectF::new(x, y, 100.0, 24.0), "Start URL:");
-        self.start_url_input.build_draw_list(
+        render_text_input(
+            &self.start_url_input,
+            "grab_url",
             RectF::new(x + 106.0, y, w - 106.0, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
 
-        self.filter_dropdown
-            .build_draw_list(RectF::new(x, y, 250.0, 24.0), palette, draw_list);
-        self.same_domain_only.build_draw_list(
+        let filter_rect = RectF::new(x, y, 250.0, 24.0);
+        render_checkbox(
+            &self.same_domain_only,
+            "grab_same_host",
             RectF::new(x + 264.0, y, w - 264.0, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
 
@@ -415,13 +458,40 @@ impl SiteGrabberDialog {
             draw_list,
             x,
             y,
-            w,
+            w - 80.0,
             "Crawl Depth:",
             &format!(
                 "Depth {} (discovered: {} files)",
                 self.depth,
                 self.discovered_urls.len()
             ),
+        );
+        render_action_button(
+            "grab_depth_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 64.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "grab_depth_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 30.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+
+        render_dropdown(
+            &self.filter_dropdown,
+            "grab_filter",
+            filter_rect,
+            palette,
+            draw_list,
+            &mut hits,
         );
 
         if let Some(ref e) = self.validation_error {
@@ -516,6 +586,16 @@ impl ImportExportDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Import / Export & Download All Links",
             vec![
@@ -524,19 +604,35 @@ impl ImportExportDialog {
                 Button::new("ie_cancel", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 12.0;
 
-        self.hide_html
-            .build_draw_list(RectF::new(x, y, 160.0, 22.0), palette, draw_list);
-        self.hide_images
-            .build_draw_list(RectF::new(x + 170.0, y, 140.0, 22.0), palette, draw_list);
-        self.filter_input.build_draw_list(
+        render_checkbox(
+            &self.hide_html,
+            "ie_hide_html",
+            RectF::new(x, y, 160.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_checkbox(
+            &self.hide_images,
+            "ie_hide_img",
+            RectF::new(x + 170.0, y, 140.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_text_input(
+            &self.filter_input,
+            "ie_filter",
             RectF::new(x + 320.0, y, (w - 320.0).max(120.0), 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
 
@@ -547,7 +643,8 @@ impl ImportExportDialog {
             ColorToken::TextSecondary,
         );
         y += 24.0;
-        for (entry, checked) in self.entries.iter().take(8) {
+        for (idx, (entry, checked)) in self.entries.iter().take(8).enumerate() {
+            let row_rect = RectF::new(x, y, w, 20.0);
             draw_kv_row(
                 draw_list,
                 x,
@@ -556,6 +653,7 @@ impl ImportExportDialog {
                 if *checked { "[x]" } else { "[ ]" },
                 &entry.url,
             );
+            super::record_action_hit(&mut hits, row_rect, format!("ie_row:{idx}"));
             y += 20.0;
         }
         Ok(())

@@ -17,8 +17,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_qr_matrix_box, draw_validation_banner,
-    validate_http_only_url, validate_port,
+    DialogHit, draw_field_label, draw_kv_row, draw_qr_matrix_box, draw_validation_banner,
+    record_action_hit, render_action_button, render_checkbox, render_dropdown,
+    render_modal_frame_with_hits, render_text_input, validate_http_only_url, validate_port,
 };
 
 #[derive(Debug, Clone)]
@@ -115,6 +116,16 @@ impl RssFeedManagerDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "RSS / Atom Feed Manager",
             vec![
@@ -123,18 +134,40 @@ impl RssFeedManagerDialog {
                 Button::new("rss_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 12.0;
 
         draw_field_label(draw_list, RectF::new(x, y, 90.0, 24.0), "Feed URL:");
-        self.feed_url_input.build_draw_list(
+        render_text_input(
+            &self.feed_url_input,
+            "rss_url",
             RectF::new(x + 96.0, y, w - 96.0, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
+        render_checkbox(
+            &self.auto_download,
+            "rss_auto",
+            RectF::new(x, y, (w - 90.0).max(120.0), 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "rss_del",
+            "Remove",
+            ButtonVariant::Secondary,
+            RectF::new(x + w - 82.0, y, 82.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 28.0;
         draw_kv_row(
             draw_list,
             x,
@@ -148,8 +181,13 @@ impl RssFeedManagerDialog {
             ),
         );
         y += 24.0;
-        for f in self.feeds.iter().take(6) {
+        for (idx, f) in self.feeds.iter().take(6).enumerate() {
+            let row_rect = RectF::new(x, y, w, 20.0);
+            if self.selected_feed_index == Some(idx) {
+                draw_list.fill_rounded_rect(row_rect, 3.0, ColorToken::CaptionButtonHover);
+            }
             draw_kv_row(draw_list, x, y, w, &f.title, &f.feed_url);
+            record_action_hit(&mut hits, row_rect, format!("rss_sel:{idx}"));
             y += 20.0;
         }
         if let Some(ref e) = self.error {
@@ -270,6 +308,16 @@ impl LanRemotePairingDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "LAN Remote Web UI & Mobile QR Pairing",
             vec![
@@ -278,11 +326,18 @@ impl LanRemotePairingDialog {
                 Button::new("rem_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        self.enabled
-            .build_draw_list(RectF::new(x, content.y + 12.0, w, 24.0), palette, draw_list);
+        render_checkbox(
+            &self.enabled,
+            "rem_enabled",
+            RectF::new(x, content.y + 12.0, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
 
         draw_qr_matrix_box(
             draw_list,
@@ -324,6 +379,35 @@ impl LanRemotePairingDialog {
             "Paired Devices:",
             &format!("{} device(s)", self.paired_devices.len()),
         );
+        let mut dev_y = content.y + 154.0;
+        for (idx, dev) in self.paired_devices.iter().take(4).enumerate() {
+            draw_kv_row(
+                draw_list,
+                rx,
+                dev_y,
+                (rw - 86.0).max(80.0),
+                &dev.device_name,
+                &dev.last_seen_ip,
+            );
+            render_action_button(
+                format!("rem_revoke:{idx}"),
+                "Revoke",
+                ButtonVariant::Danger,
+                RectF::new(rx + rw - 78.0, dev_y - 1.0, 78.0, 22.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
+            dev_y += 24.0;
+        }
+        if let Some(ref e) = self.error {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x, content.bottom() - 26.0, w, 22.0),
+                e,
+                true,
+            );
+        }
         Ok(())
     }
 }
@@ -399,11 +483,22 @@ impl NetworkDiagnosticsDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Network Diagnostics",
             vec![Button::new("diag_close", "Close", ButtonVariant::Primary)],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 16.0;
@@ -486,6 +581,16 @@ impl SpeedTestDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Connection Speed Test",
             vec![
@@ -493,13 +598,17 @@ impl SpeedTestDialog {
                 Button::new("spdt_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        self.test_url_input.build_draw_list(
+        render_text_input(
+            &self.test_url_input,
+            "spdtest_url",
             RectF::new(x, content.y + 14.0, w, 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
         self.sparkline.build_draw_list(
             RectF::new(x, content.y + 52.0, w, (content.height - 96.0).max(80.0)),
@@ -594,6 +703,16 @@ impl ChecksumToolDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Multi-Algorithm Checksum Verifier",
             vec![
@@ -601,23 +720,25 @@ impl ChecksumToolDialog {
                 Button::new("ck_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
-        self.file_path_input.build_draw_list(
+        render_text_input(
+            &self.file_path_input,
+            "ck_file",
             RectF::new(x, content.y + 14.0, w, 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
-        self.algo_dropdown.build_draw_list(
-            RectF::new(x, content.y + 48.0, 140.0, 26.0),
-            palette,
-            draw_list,
-        );
-        self.expected_digest_input.build_draw_list(
+        render_text_input(
+            &self.expected_digest_input,
+            "ck_expected",
             RectF::new(x + 148.0, content.y + 48.0, (w - 148.0).max(140.0), 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
         if !self.result_text.is_empty() {
             draw_validation_banner(
@@ -627,6 +748,14 @@ impl ChecksumToolDialog {
                 self.verified == Some(false),
             );
         }
+        render_dropdown(
+            &self.algo_dropdown,
+            "ck_algo",
+            RectF::new(x, content.y + 48.0, 140.0, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         Ok(())
     }
 }
@@ -664,6 +793,16 @@ impl CrashRecoveryDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Crash Recovery — Unfinished Transfers",
             vec![
@@ -671,7 +810,8 @@ impl CrashRecoveryDialog {
                 Button::new("rec_dismiss", "Dismiss", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         draw_list.draw_text(
             RectF::new(
                 content.x + 14.0,

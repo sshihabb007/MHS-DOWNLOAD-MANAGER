@@ -880,6 +880,48 @@ impl Dropdown {
         }
     }
 
+    pub fn option_list_rect(&self, bounds: RectF) -> Option<RectF> {
+        if !self.open || self.options.is_empty() {
+            return None;
+        }
+        let item_h = 26.0;
+        Some(RectF::new(
+            bounds.x,
+            bounds.bottom() + 2.0,
+            bounds.width,
+            (self.options.len() as f32) * item_h + 4.0,
+        ))
+    }
+
+    /// Handles a left click at `(x, y)` for a dropdown positioned at `bounds`.
+    /// Returns `(consumed, selection_changed)`.
+    pub fn handle_click(&mut self, bounds: RectF, x: f32, y: f32) -> (bool, bool) {
+        if !self.enabled {
+            return (false, false);
+        }
+        if let Some(list_rect) = self.option_list_rect(bounds)
+            && list_rect.contains(x, y)
+        {
+            let rel_y = (y - (list_rect.y + 2.0)).max(0.0);
+            let idx = (rel_y / 26.0).floor() as usize;
+            let changed = idx < self.options.len() && self.selected_index != Some(idx);
+            if idx < self.options.len() {
+                self.select(Some(idx));
+            }
+            self.open = false;
+            return (true, changed);
+        }
+        if bounds.contains(x, y) {
+            self.toggle_open();
+            return (true, false);
+        }
+        if self.open {
+            self.open = false;
+            return (false, false);
+        }
+        (false, false)
+    }
+
     pub fn build_draw_list(
         &self,
         bounds: RectF,
@@ -1066,12 +1108,12 @@ impl ModalDialogFrame {
         }
     }
 
-    pub fn build_draw_list(
+    /// Computes exact `(header_rect, content_rect, footer_rect, button_rects)` via `taffy`.
+    pub fn layout_rects(
         &self,
         bounds: RectF,
-        palette: &ThemePaletteRuntime,
-        draw_list: &mut DrawList,
-    ) -> MhsResult<(RectF, RectF)> {
+        scale: f32,
+    ) -> MhsResult<(RectF, RectF, RectF, Vec<RectF>)> {
         let mut engine = TaffyLayoutEngine::new();
         let header = engine.new_leaf(Style {
             size: taffy::Size {
@@ -1135,14 +1177,34 @@ impl ModalDialogFrame {
             &[header, content, footer],
         )?;
 
-        let scale = palette.scale_factor();
         engine.compute_layout(root, bounds.width, bounds.height)?;
         let header_rect = engine.node_rect_at(header, bounds.x, bounds.y, scale)?;
         let content_rect = engine.node_rect_at(content, bounds.x, bounds.y, scale)?;
         let footer_rect = engine.node_rect_at(footer, bounds.x, bounds.y, scale)?;
 
-        let mut btn_rects = Vec::new();
+        let mut btn_rects = Vec::with_capacity(self.buttons.len());
         engine.collect_child_rects(footer, bounds.x, bounds.y, scale, &mut btn_rects)?;
+        Ok((header_rect, content_rect, footer_rect, btn_rects))
+    }
+
+    pub fn hit_test_button(&self, bounds: RectF, scale: f32, x: f32, y: f32) -> Option<&str> {
+        let (_, _, _, btn_rects) = self.layout_rects(bounds, scale).ok()?;
+        for (btn, rect) in self.buttons.iter().zip(btn_rects) {
+            if btn.enabled && rect.contains(x, y) {
+                return Some(btn.id.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn build_draw_list(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+    ) -> MhsResult<(RectF, RectF)> {
+        let (header_rect, content_rect, footer_rect, btn_rects) =
+            self.layout_rects(bounds, palette.scale_factor())?;
 
         draw_list.fill_rounded_rect(bounds, 10.0, ColorToken::BackgroundMain);
         draw_list.stroke_rounded_rect(bounds, 10.0, 1.0, ColorToken::Border);

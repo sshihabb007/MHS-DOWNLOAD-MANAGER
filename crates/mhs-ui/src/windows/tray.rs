@@ -156,6 +156,16 @@ impl TrayIconState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TrayIconSnapshot {
+    pub hwnd: HWND,
+    pub icon_id: u32,
+    pub hicon: HICON,
+    pub added: bool,
+    pub tooltip: String,
+    pub entries: Vec<(TrayMenuCommand, String, bool)>,
+}
+
 pub struct TrayIconController {
     hwnd: HWND,
     icon_id: u32,
@@ -185,20 +195,31 @@ impl TrayIconController {
         Ok(ctrl)
     }
 
+    pub fn snapshot(&self) -> TrayIconSnapshot {
+        TrayIconSnapshot {
+            hwnd: self.hwnd,
+            icon_id: self.icon_id,
+            hicon: self.hicon,
+            added: self.added,
+            tooltip: self.state.tooltip.clone(),
+            entries: self.state.menu_entries(),
+        }
+    }
+
     pub fn taskbar_created_msg(&self) -> u32 {
         self.taskbar_created_msg
+    }
+
+    pub fn mark_added(&mut self, added: bool) {
+        self.added = added;
     }
 
     pub fn ensure_added(&mut self) -> MhsResult<()> {
         if self.added || self.hwnd.is_invalid() {
             return Ok(());
         }
-        let mut nid = self.base_nid();
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_APP_TRAY;
-        write_wide_buf(&self.state.tooltip, &mut nid.szTip);
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        if ok.as_bool() {
+        let snap = self.snapshot();
+        if ensure_tray_added_unlocked(&snap) {
             self.added = true;
         }
         Ok(())
@@ -206,7 +227,7 @@ impl TrayIconController {
 
     pub fn remove(&mut self) {
         if self.added && !self.hwnd.is_invalid() {
-            let nid = self.base_nid();
+            let nid = make_base_nid(self.hwnd, self.icon_id, self.hicon);
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
             self.added = false;
         }
@@ -215,88 +236,139 @@ impl TrayIconController {
     pub fn handle_taskbar_created(&mut self, msg: u32) -> bool {
         if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
             self.added = false;
-            let _ = self.ensure_added();
             true
         } else {
             false
         }
     }
 
-    pub fn update_from_snapshot(&mut self, snapshot: &UiSnapshot, unit: SpeedUnit) {
+    pub fn prepare_tooltip_update(
+        &mut self,
+        snapshot: &UiSnapshot,
+        unit: SpeedUnit,
+    ) -> Option<TrayIconSnapshot> {
         if self.state.update_from_snapshot(snapshot, unit) && self.added {
-            let mut nid = self.base_nid();
-            nid.uFlags = NIF_TIP;
-            write_wide_buf(&self.state.tooltip, &mut nid.szTip);
-            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
-        }
-    }
-
-    pub fn show_balloon(&mut self, title: &str, body: &str, is_error: bool) {
-        self.state.record_balloon(title, body);
-        if !self.added || self.hwnd.is_invalid() {
-            return;
-        }
-        let mut nid = self.base_nid();
-        nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
-        write_wide_buf(title, &mut nid.szInfoTitle);
-        write_wide_buf(body, &mut nid.szInfo);
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
-    }
-
-    pub fn show_context_menu(&self, pt: Option<POINT>) -> Option<TrayMenuCommand> {
-        if self.hwnd.is_invalid() {
-            return None;
-        }
-        let hmenu = unsafe { CreatePopupMenu() }.ok()?;
-        let entries = self.state.menu_entries();
-        for (idx, (cmd, label, checked)) in entries.iter().enumerate() {
-            if idx == entries.len() - 1 {
-                let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
-            }
-            let wide = to_wide_null(label);
-            let flags = if *checked {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = unsafe { AppendMenuW(hmenu, flags, *cmd as usize, PCWSTR(wide.as_ptr())) };
-        }
-
-        let cursor = pt.unwrap_or_else(|| {
-            let mut p = POINT::default();
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) };
-            p
-        });
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        let selected = unsafe {
-            TrackPopupMenuEx(
-                hmenu,
-                (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
-                cursor.x,
-                cursor.y,
-                self.hwnd,
-                None,
-            )
-        };
-        let _ = unsafe { DestroyMenu(hmenu) };
-        if selected.0 > 0 {
-            TrayMenuCommand::from_menu_id(selected.0 as usize)
+            Some(self.snapshot())
         } else {
             None
         }
     }
 
-    fn base_nid(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: self.icon_id,
-            hIcon: self.hicon,
-            ..Default::default()
+    pub fn update_from_snapshot(&mut self, snapshot: &UiSnapshot, unit: SpeedUnit) {
+        if let Some(snap) = self.prepare_tooltip_update(snapshot, unit) {
+            apply_tray_tooltip_unlocked(&snap);
         }
+    }
+
+    pub fn prepare_balloon(&mut self, title: &str, body: &str) -> Option<TrayIconSnapshot> {
+        self.state.record_balloon(title, body);
+        self.added.then(|| self.snapshot())
+    }
+
+    pub fn show_balloon(&mut self, title: &str, body: &str, is_error: bool) {
+        if let Some(snap) = self.prepare_balloon(title, body) {
+            show_tray_balloon_unlocked(&snap, title, body, is_error);
+        }
+    }
+
+    pub fn show_context_menu(&self, pt: Option<POINT>) -> Option<TrayMenuCommand> {
+        show_tray_context_menu_unlocked(self.hwnd, &self.state.menu_entries(), pt)
+    }
+}
+
+pub fn ensure_tray_added_unlocked(snap: &TrayIconSnapshot) -> bool {
+    if snap.added || snap.hwnd.is_invalid() {
+        return snap.added;
+    }
+    let mut nid = make_base_nid(snap.hwnd, snap.icon_id, snap.hicon);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    write_wide_buf(&snap.tooltip, &mut nid.szTip);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+}
+
+pub fn apply_tray_tooltip_unlocked(snap: &TrayIconSnapshot) {
+    if !snap.added || snap.hwnd.is_invalid() {
+        return;
+    }
+    let mut nid = make_base_nid(snap.hwnd, snap.icon_id, snap.hicon);
+    nid.uFlags = NIF_TIP;
+    write_wide_buf(&snap.tooltip, &mut nid.szTip);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+pub fn show_tray_balloon_unlocked(
+    snap: &TrayIconSnapshot,
+    title: &str,
+    body: &str,
+    is_error: bool,
+) {
+    if !snap.added || snap.hwnd.is_invalid() {
+        return;
+    }
+    let mut nid = make_base_nid(snap.hwnd, snap.icon_id, snap.hicon);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = if is_error { NIIF_ERROR } else { NIIF_INFO };
+    write_wide_buf(title, &mut nid.szInfoTitle);
+    write_wide_buf(body, &mut nid.szInfo);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+pub fn show_tray_context_menu_unlocked(
+    hwnd: HWND,
+    entries: &[(TrayMenuCommand, String, bool)],
+    pt: Option<POINT>,
+) -> Option<TrayMenuCommand> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let hmenu = unsafe { CreatePopupMenu() }.ok()?;
+    for (idx, (cmd, label, checked)) in entries.iter().enumerate() {
+        if idx == entries.len() - 1 {
+            let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
+        }
+        let wide = to_wide_null(label);
+        let flags = if *checked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = unsafe { AppendMenuW(hmenu, flags, *cmd as usize, PCWSTR(wide.as_ptr())) };
+    }
+
+    let cursor = pt.unwrap_or_else(|| {
+        let mut p = POINT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) };
+        p
+    });
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let selected = unsafe {
+        TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON).0,
+            cursor.x,
+            cursor.y,
+            hwnd,
+            None,
+        )
+    };
+    let _ = unsafe { DestroyMenu(hmenu) };
+    if selected.0 > 0 {
+        TrayMenuCommand::from_menu_id(selected.0 as usize)
+    } else {
+        None
+    }
+}
+
+fn make_base_nid(hwnd: HWND, icon_id: u32, hicon: HICON) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: icon_id,
+        hIcon: hicon,
+        ..Default::default()
     }
 }
 

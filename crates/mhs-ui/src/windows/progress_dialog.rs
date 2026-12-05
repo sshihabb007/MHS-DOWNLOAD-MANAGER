@@ -10,7 +10,10 @@ use crate::widgets::{
     Slider, SpeedSparkline, SpeedUnit, TabItem, TabStrip, TextDrawStyle, TextInput,
 };
 
-use super::{draw_kv_row, format_bytes_compact};
+use super::{
+    DialogHit, draw_kv_row, format_bytes_compact, render_action_button, render_checkbox,
+    render_modal_frame_with_hits, render_slider, render_tab_strip, render_text_input,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProgressTab {
@@ -224,6 +227,16 @@ impl ProgressDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let title = format!("{:.1}% — {}", self.percent, self.file_name);
         let pause_or_resume = if matches!(
             self.status,
@@ -241,10 +254,11 @@ impl ProgressDialog {
                 Button::new("prog_close", "Hide", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
 
         let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
-        self.tabs.build_draw_list(tab_rect, palette, draw_list)?;
+        render_tab_strip(&mut self.tabs, tab_rect, palette, draw_list, &mut hits)?;
 
         let body = RectF::from_ltrb(
             content.x + 14.0,
@@ -295,7 +309,7 @@ impl ProgressDialog {
                     draw_list,
                     body.x,
                     y,
-                    body.width,
+                    (body.width - 84.0).max(100.0),
                     "Rate / ETA:",
                     &format!(
                         "{}  |  ETA: {}",
@@ -306,6 +320,15 @@ impl ProgressDialog {
                         },
                         if eta_txt.is_empty() { "--" } else { &eta_txt }
                     ),
+                );
+                render_action_button(
+                    "prog_unit_toggle",
+                    self.sparkline.unit().as_mhs_unit_str(),
+                    ButtonVariant::Secondary,
+                    RectF::new((body.right() - 74.0).max(body.x), y - 1.0, 74.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
                 );
                 y += 20.0;
                 draw_kv_row(
@@ -346,10 +369,13 @@ impl ProgressDialog {
             }
             ProgressTab::SpeedLimiter => {
                 let mut y = body.y + 8.0;
-                self.use_item_speed_limit.build_draw_list(
+                render_checkbox(
+                    &self.use_item_speed_limit,
+                    "prog_limit_enable",
                     RectF::new(body.x, y, body.width, 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
                 y += 32.0;
                 draw_kv_row(
@@ -361,34 +387,50 @@ impl ProgressDialog {
                     &format!("{} KB/s", self.item_speed_limit_kbps),
                 );
                 y += 28.0;
-                self.speed_slider.build_draw_list(
+                render_slider(
+                    &self.speed_slider,
+                    "prog_speed_slider",
                     RectF::new(body.x, y, body.width, 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
             }
             ProgressTab::OptionsOnCompletion => {
                 let mut y = body.y + 6.0;
-                for cb in [
-                    &self.show_complete_dialog,
-                    &self.open_when_complete,
-                    &self.exit_app_on_complete,
-                    &self.auto_extract,
+                for (id, cb) in [
+                    ("prog_show_done", &self.show_complete_dialog),
+                    ("prog_open_done", &self.open_when_complete),
+                    ("prog_exit_done", &self.exit_app_on_complete),
+                    ("prog_auto_extract", &self.auto_extract),
                 ] {
-                    cb.build_draw_list(RectF::new(body.x, y, body.width, 24.0), palette, draw_list);
+                    render_checkbox(
+                        cb,
+                        id,
+                        RectF::new(body.x, y, body.width, 24.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
                     y += 28.0;
                 }
                 y += 4.0;
-                self.deferred_rename_input.build_draw_list(
+                render_text_input(
+                    &self.deferred_rename_input,
+                    "prog_deferred_rename",
                     RectF::new(body.x, y, body.width, 26.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
                 y += 34.0;
-                self.item_checksum_input.build_draw_list(
+                render_text_input(
+                    &self.item_checksum_input,
+                    "prog_checksum",
                     RectF::new(body.x, y, body.width, 26.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
             }
             ProgressTab::Files => {

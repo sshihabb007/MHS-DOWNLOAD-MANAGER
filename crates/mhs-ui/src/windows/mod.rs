@@ -41,12 +41,15 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, SetTimer, TranslateMessage, WM_APP, WM_PAINT, WM_QUIT, WM_TIMER,
+    PostQuitMessage, SetTimer, TranslateMessage, WM_APP, WM_QUIT, WM_TIMER,
 };
 
 use crate::font_cache::TextAlignment;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
-use crate::widgets::{DrawList, PointF, RectF, SpeedUnit, TextDrawStyle};
+use crate::widgets::{
+    Button, ButtonVariant, Checkbox, ClipboardBackend, DrawList, Dropdown, ModalDialogFrame,
+    PointF, RectF, Slider, SpeedUnit, TabNavKey, TabStrip, TextDrawStyle, TextInput, TextInputKey,
+};
 
 pub const WM_APP_SNAPSHOT: u32 = WM_APP + 0x0101;
 pub const WM_APP_TRAY: u32 = WM_APP + 0x0102;
@@ -122,21 +125,37 @@ enum ActiveDialog {
 }
 
 /// Centralized modal dialog router owning the currently visible dialog state and rendering pass.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UiRouter {
     active_id: Option<DialogId>,
     active: Option<ActiveDialog>,
     last_bounds: RectF,
+    last_palette: ThemePaletteRuntime,
+    last_hits: Vec<DialogHit>,
+    focused_id: Option<String>,
+    active_slider_drag: Option<(String, RectF)>,
     downloads_root: PathBuf,
     base_dir: Option<PathBuf>,
 }
 
+impl Default for UiRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UiRouter {
     pub fn new() -> Self {
+        let palette =
+            ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
         Self {
             active_id: None,
             active: None,
-            last_bounds: RectF::default(),
+            last_bounds: RectF::new(180.0, 90.0, 820.0, 580.0),
+            last_palette: palette,
+            last_hits: Vec::new(),
+            focused_id: None,
+            active_slider_drag: None,
             downloads_root: PathBuf::from("Downloads"),
             base_dir: None,
         }
@@ -145,6 +164,10 @@ impl UiRouter {
     pub fn set_paths(&mut self, downloads_root: PathBuf, base_dir: Option<PathBuf>) {
         self.downloads_root = downloads_root;
         self.base_dir = base_dir;
+    }
+
+    fn store_base_dir(&self) -> PathBuf {
+        self.base_dir.clone().unwrap_or_else(default_store_base_dir)
     }
 
     #[inline]
@@ -162,18 +185,96 @@ impl UiRouter {
         self.last_bounds
     }
 
+    #[inline]
+    pub fn focused_control_id(&self) -> Option<&str> {
+        self.focused_id.as_deref()
+    }
+
     pub fn close(&mut self) {
         self.active_id = None;
         self.active = None;
+        self.last_hits.clear();
+        self.focused_id = None;
+        self.active_slider_drag = None;
+    }
+
+    fn after_dialog_opened(&mut self) {
+        self.active_slider_drag = None;
+        self.focused_id = None;
+        self.select_default_focus();
+        self.refresh_hits();
+    }
+
+    fn select_default_focus(&mut self) {
+        let mut first_input: Option<String> = None;
+        if let Some(ref mut active) = self.active {
+            active.visit_text_inputs_mut(|id, _inp| {
+                if first_input.is_none() {
+                    first_input = Some(id.to_string());
+                }
+            });
+        }
+        if first_input.is_some() {
+            self.focused_id = first_input;
+            self.sync_focus_flags();
+            return;
+        }
+        self.refresh_hits();
+        self.focused_id = self.first_focusable_id_from_hits();
+        self.sync_focus_flags();
+    }
+
+    fn first_focusable_id_from_hits(&self) -> Option<String> {
+        self.last_hits.iter().find_map(|h| match &h.target {
+            DialogHitTarget::TextInput(id)
+            | DialogHitTarget::Checkbox(id)
+            | DialogHitTarget::Dropdown(id)
+            | DialogHitTarget::Slider(id) => Some((*id).to_string()),
+            DialogHitTarget::FooterButton(id) | DialogHitTarget::Action(id) => Some(id.clone()),
+            DialogHitTarget::TabStrip => None,
+        })
+    }
+
+    fn sync_focus_flags(&mut self) {
+        let focused = self.focused_id.as_deref().map(str::to_string);
+        if let Some(ref mut active) = self.active {
+            active.sync_focus(focused.as_deref());
+        }
+    }
+
+    fn refresh_hits(&mut self) {
+        self.last_hits.clear();
+        let Some(ref mut active) = self.active else {
+            return;
+        };
+        if self.last_bounds.width < 100.0 || self.last_bounds.height < 100.0 {
+            self.last_bounds = RectF::new(180.0, 90.0, 820.0, 580.0);
+        }
+        let mut scratch = DrawList::new();
+        let _ = active.render_into(
+            self.last_bounds,
+            &self.last_palette,
+            &mut scratch,
+            Some(&mut self.last_hits),
+        );
     }
 
     pub fn open(&mut self, id: DialogId, cfg: &AppConfig, selected_row: Option<&DownloadRowView>) {
         let root = effective_downloads_root(cfg, &self.downloads_root);
+        let store_dir = self.store_base_dir();
         self.active_id = Some(id);
         self.active = Some(match id {
             DialogId::AddDownload => ActiveDialog::AddDownload(Box::new(match selected_row {
-                Some(row) => AddDownloadDialog::new_edit(row, cfg),
-                None => AddDownloadDialog::new_add(cfg, None, &root),
+                Some(row) => {
+                    let mut dlg = AddDownloadDialog::new_edit(row, cfg);
+                    dlg.set_store_base_dir(store_dir);
+                    dlg
+                }
+                None => {
+                    let mut dlg = AddDownloadDialog::new_add(cfg, None, &root);
+                    dlg.set_store_base_dir(store_dir);
+                    dlg
+                }
             })),
             DialogId::Progress => {
                 let fallback = placeholder_row();
@@ -230,7 +331,9 @@ impl UiRouter {
                 let src = selected_row
                     .filter(|r| r.is_torrent)
                     .map_or("", |r| r.url.as_str());
-                ActiveDialog::TorrentInspector(Box::new(TorrentInspectorDialog::new(src)))
+                let mut dlg = TorrentInspectorDialog::new(src);
+                dlg.set_store_base_dir(store_dir);
+                ActiveDialog::TorrentInspector(Box::new(dlg))
             }
             DialogId::CreateTorrent => ActiveDialog::CreateTorrent(Box::default()),
             DialogId::MediaHelpers => {
@@ -272,13 +375,27 @@ impl UiRouter {
                 ActiveDialog::AutoUpdater(Box::new(AutoUpdaterDialog::new(info)))
             }
         });
+        self.after_dialog_opened();
     }
 
     pub fn open_add_url_prefilled(&mut self, cfg: &AppConfig, url: &str, root: &Path) {
+        self.open_add_url_with_overrides(cfg, url, root, None, None);
+    }
+
+    pub fn open_add_url_with_overrides(
+        &mut self,
+        cfg: &AppConfig,
+        url: &str,
+        root: &Path,
+        save_dir: Option<&str>,
+        file_name: Option<&str>,
+    ) {
+        let mut dlg = AddDownloadDialog::new_add(cfg, Some(url), root);
+        dlg.set_store_base_dir(self.store_base_dir());
+        dlg.apply_cli_overrides(save_dir, file_name);
         self.active_id = Some(DialogId::AddDownload);
-        self.active = Some(ActiveDialog::AddDownload(Box::new(
-            AddDownloadDialog::new_add(cfg, Some(url), root),
-        )));
+        self.active = Some(ActiveDialog::AddDownload(Box::new(dlg)));
+        self.after_dialog_opened();
     }
 
     pub fn open_delete_confirm(&mut self, items: Vec<DownloadRowView>) {
@@ -286,11 +403,13 @@ impl UiRouter {
         self.active = Some(ActiveDialog::DeleteConfirm(Box::new(
             DeleteConfirmDialog::new(items, false),
         )));
+        self.after_dialog_opened();
     }
 
     pub fn open_completion_popup(&mut self, popup: CompletionPopupDialog) {
         self.active_id = Some(DialogId::CompletionPopup);
         self.active = Some(ActiveDialog::CompletionPopup(Box::new(popup)));
+        self.after_dialog_opened();
     }
 
     pub fn open_scheduler(&mut self, cfg: &AppConfig, all_rows: &[DownloadRowView]) {
@@ -298,13 +417,15 @@ impl UiRouter {
         self.active = Some(ActiveDialog::Scheduler(Box::new(SchedulerDialog::new(
             cfg, all_rows,
         ))));
+        self.after_dialog_opened();
     }
 
     pub fn open_torrent_source(&mut self, source: &str) {
+        let mut dlg = TorrentInspectorDialog::new(source);
+        dlg.set_store_base_dir(self.store_base_dir());
         self.active_id = Some(DialogId::TorrentInspector);
-        self.active = Some(ActiveDialog::TorrentInspector(Box::new(
-            TorrentInspectorDialog::new(source),
-        )));
+        self.active = Some(ActiveDialog::TorrentInspector(Box::new(dlg)));
+        self.after_dialog_opened();
     }
 
     pub fn open_updater(&mut self, info: UpdateCheckResult) {
@@ -312,6 +433,7 @@ impl UiRouter {
         self.active = Some(ActiveDialog::AutoUpdater(Box::new(AutoUpdaterDialog::new(
             info,
         ))));
+        self.after_dialog_opened();
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
@@ -324,13 +446,15 @@ impl UiRouter {
     }
 
     pub fn try_accept_default(&mut self, cfg: &AppConfig) -> Option<Vec<EngineCommand>> {
-        let root = effective_downloads_root(cfg, &self.downloads_root);
+        let store_dir = self.store_base_dir();
         match self.active.as_mut()? {
             ActiveDialog::AddDownload(dlg) => dlg
-                .to_engine_command(true, cfg, &root)
+                .to_engine_command(true, cfg, &store_dir)
                 .ok()
                 .map(|c| vec![c]),
-            ActiveDialog::QuickAdd(dlg) => dlg.to_engine_command(cfg, &root).ok().map(|c| vec![c]),
+            ActiveDialog::QuickAdd(dlg) => {
+                dlg.to_engine_command(cfg, &store_dir).ok().map(|c| vec![c])
+            }
             ActiveDialog::SpeedLimiter(dlg) => dlg.to_engine_command().ok().map(|c| vec![c]),
             ActiveDialog::DeleteConfirm(dlg) => Some(dlg.to_engine_commands()),
             ActiveDialog::Options(dlg) => dlg.apply().ok().map(|c| vec![c]),
@@ -351,6 +475,765 @@ impl UiRouter {
         }
     }
 
+    /// Returns recorded button / control hit bounds by ID for deterministic testing & automation.
+    pub fn find_hit_rect(&self, control_id: &str) -> Option<RectF> {
+        self.last_hits
+            .iter()
+            .rfind(|h| match &h.target {
+                DialogHitTarget::FooterButton(id) | DialogHitTarget::Action(id) => id == control_id,
+                DialogHitTarget::TextInput(id)
+                | DialogHitTarget::Checkbox(id)
+                | DialogHitTarget::Dropdown(id)
+                | DialogHitTarget::Slider(id) => *id == control_id,
+                DialogHitTarget::TabStrip => control_id == "tab_strip",
+            })
+            .map(|h| h.rect)
+    }
+
+    pub fn handle_mouse_move(&mut self, x: f32, _y: f32) -> bool {
+        let Some((ref id, rect)) = self.active_slider_drag else {
+            return false;
+        };
+        let Some(ref mut active) = self.active else {
+            return false;
+        };
+        let changed = active.update_slider_from_x(id, rect, x);
+        if changed {
+            self.refresh_hits();
+        }
+        changed
+    }
+
+    pub fn handle_left_up(&mut self, _x: f32, _y: f32) -> bool {
+        self.active_slider_drag.take().is_some()
+    }
+
+    pub fn handle_wheel(&mut self, _delta_lines: f32) -> bool {
+        self.is_open()
+    }
+
+    pub fn handle_left_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> ModalInteractionOutcome {
+        if !self.is_open() {
+            return ModalInteractionOutcome::default();
+        }
+        if self.last_hits.is_empty() {
+            self.refresh_hits();
+        }
+
+        // Priority 1: any currently open Dropdown (including its floating option list).
+        let open_dd_result = self.try_open_dropdown_click(x, y, cfg);
+        if let Some(outcome) = open_dd_result {
+            self.refresh_hits();
+            return outcome;
+        }
+
+        // Priority 2: clicks outside the modal box dismiss/cancel cleanly.
+        if !self.last_bounds.contains(x, y) {
+            self.close();
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: true,
+                closed: true,
+                ..Default::default()
+            };
+        }
+
+        self.active_slider_drag = None;
+        let hit = self
+            .last_hits
+            .iter()
+            .rfind(|h| h.rect.contains(x, y))
+            .cloned();
+        let Some(hit) = hit else {
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: false,
+                ..Default::default()
+            };
+        };
+
+        let mut outcome = ModalInteractionOutcome {
+            handled: true,
+            needs_render: true,
+            ..Default::default()
+        };
+
+        match hit.target {
+            DialogHitTarget::TextInput(id) => {
+                self.focused_id = Some(id.to_string());
+                self.sync_focus_flags();
+            }
+            DialogHitTarget::Checkbox(id) => {
+                self.focused_id = Some(id.to_string());
+                if let Some(ref mut active) = self.active {
+                    active.toggle_checkbox(id);
+                }
+                self.sync_focus_flags();
+                self.refresh_hits();
+            }
+            DialogHitTarget::Dropdown(id) => {
+                self.focused_id = Some(id.to_string());
+                if let Some(ref mut active) = self.active {
+                    active.toggle_dropdown(id);
+                }
+                self.sync_focus_flags();
+                self.refresh_hits();
+            }
+            DialogHitTarget::Slider(id) => {
+                self.focused_id = Some(id.to_string());
+                if let Some(ref mut active) = self.active {
+                    let _ = active.update_slider_from_x(id, hit.rect, x);
+                }
+                self.active_slider_drag = Some((id.to_string(), hit.rect));
+                self.sync_focus_flags();
+                self.refresh_hits();
+            }
+            DialogHitTarget::TabStrip => {
+                if let Some(ref mut active) = self.active
+                    && active.handle_tab_click(x, y, hit.rect)
+                {
+                    self.focused_id = None;
+                    self.select_default_focus();
+                }
+                self.refresh_hits();
+            }
+            DialogHitTarget::Action(action_id) => {
+                let reopened_submodal = action_id.starts_with("opt_sub:");
+                if let Some(ref mut active) = self.active {
+                    active.handle_action(&action_id, cfg);
+                }
+                if reopened_submodal {
+                    self.focused_id = None;
+                    self.select_default_focus();
+                } else {
+                    self.refresh_hits();
+                }
+            }
+            DialogHitTarget::FooterButton(btn_id) => {
+                outcome = self.activate_footer_button(&btn_id, cfg, clipboard);
+            }
+        }
+        outcome
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> ModalInteractionOutcome {
+        const VK_BACK: u16 = 0x08;
+        const VK_TAB: u16 = 0x09;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
+        const VK_SPACE: u16 = 0x20;
+        const VK_END: u16 = 0x23;
+        const VK_HOME: u16 = 0x24;
+        const VK_LEFT: u16 = 0x25;
+        const VK_RIGHT: u16 = 0x27;
+        const VK_DELETE: u16 = 0x2E;
+        const VK_A: u16 = 0x41;
+        const VK_C: u16 = 0x43;
+        const VK_V: u16 = 0x56;
+        const VK_X: u16 = 0x58;
+
+        if !self.is_open() {
+            return ModalInteractionOutcome::default();
+        }
+        if self.last_hits.is_empty() {
+            self.refresh_hits();
+        }
+
+        if vk == VK_ESCAPE {
+            if let Some(ref mut active) = self.active {
+                if active.close_open_dropdown() {
+                    self.refresh_hits();
+                    return ModalInteractionOutcome {
+                        handled: true,
+                        needs_render: true,
+                        ..Default::default()
+                    };
+                }
+                if active.close_active_sub_modal() {
+                    self.focused_id = None;
+                    self.select_default_focus();
+                    return ModalInteractionOutcome {
+                        handled: true,
+                        needs_render: true,
+                        ..Default::default()
+                    };
+                }
+            }
+            self.close();
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: true,
+                closed: true,
+                ..Default::default()
+            };
+        }
+
+        if vk == VK_TAB {
+            let mut order: Vec<String> = Vec::new();
+            for h in &self.last_hits {
+                let id_opt = match &h.target {
+                    DialogHitTarget::TextInput(id)
+                    | DialogHitTarget::Checkbox(id)
+                    | DialogHitTarget::Dropdown(id)
+                    | DialogHitTarget::Slider(id) => Some((*id).to_string()),
+                    DialogHitTarget::FooterButton(id) | DialogHitTarget::Action(id) => {
+                        Some(id.clone())
+                    }
+                    DialogHitTarget::TabStrip => None,
+                };
+                if let Some(id) = id_opt
+                    && !order.iter().any(|existing| existing == &id)
+                {
+                    order.push(id);
+                }
+            }
+            if !order.is_empty() {
+                let cur_idx = self
+                    .focused_id
+                    .as_deref()
+                    .and_then(|cur| order.iter().position(|x| x == cur));
+                let next_idx = match cur_idx {
+                    Some(i) if shift => (i + order.len() - 1) % order.len(),
+                    Some(i) => (i + 1) % order.len(),
+                    None if shift => order.len() - 1,
+                    None => 0,
+                };
+                self.focused_id = Some(order[next_idx].clone());
+                self.sync_focus_flags();
+            }
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: true,
+                ..Default::default()
+            };
+        }
+
+        if vk == VK_RETURN {
+            let focused_footer = self.focused_id.as_deref().and_then(|fid| {
+                self.last_hits.iter().find_map(|h| match &h.target {
+                    DialogHitTarget::FooterButton(id) if id == fid => Some(id.clone()),
+                    _ => None,
+                })
+            });
+            let btn_id = focused_footer.or_else(|| {
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.default_accept_button().map(str::to_string))
+            });
+            if let Some(id) = btn_id {
+                return self.activate_footer_button(&id, cfg, clipboard);
+            }
+            return ModalInteractionOutcome {
+                handled: true,
+                ..Default::default()
+            };
+        }
+
+        let input_key = match vk {
+            VK_LEFT => Some(TextInputKey::Left),
+            VK_RIGHT => Some(TextInputKey::Right),
+            VK_HOME => Some(TextInputKey::Home),
+            VK_END => Some(TextInputKey::End),
+            VK_BACK => Some(TextInputKey::Backspace),
+            VK_DELETE => Some(TextInputKey::Delete),
+            VK_A if ctrl => Some(TextInputKey::SelectAll),
+            VK_C if ctrl => Some(TextInputKey::Copy),
+            VK_V if ctrl => Some(TextInputKey::Paste),
+            VK_X if ctrl => Some(TextInputKey::Cut),
+            _ => None,
+        };
+        if let Some(key) = input_key
+            && let Some(ref mut active) = self.active
+            && let Some(ref fid) = self.focused_id
+            && active.handle_focused_input_key(fid, key, shift, clipboard)
+        {
+            self.refresh_hits();
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: true,
+                ..Default::default()
+            };
+        }
+
+        if vk == VK_SPACE
+            && let Some(ref fid) = self.focused_id.clone()
+        {
+            let target_kind = self.last_hits.iter().find_map(|h| match &h.target {
+                DialogHitTarget::Checkbox(id) if *id == fid => Some(1u8),
+                DialogHitTarget::Dropdown(id) if *id == fid => Some(2u8),
+                DialogHitTarget::FooterButton(id) if id == fid => Some(3u8),
+                DialogHitTarget::Action(id) if id == fid => Some(4u8),
+                _ => None,
+            });
+            match target_kind {
+                Some(1) => {
+                    if let Some(ref mut active) = self.active {
+                        active.toggle_checkbox(fid);
+                    }
+                    self.refresh_hits();
+                    return ModalInteractionOutcome {
+                        handled: true,
+                        needs_render: true,
+                        ..Default::default()
+                    };
+                }
+                Some(2) => {
+                    if let Some(ref mut active) = self.active {
+                        active.toggle_dropdown(fid);
+                    }
+                    self.refresh_hits();
+                    return ModalInteractionOutcome {
+                        handled: true,
+                        needs_render: true,
+                        ..Default::default()
+                    };
+                }
+                Some(3) => {
+                    return self.activate_footer_button(fid, cfg, clipboard);
+                }
+                Some(4) => {
+                    if let Some(ref mut active) = self.active {
+                        active.handle_action(fid, cfg);
+                    }
+                    self.refresh_hits();
+                    return ModalInteractionOutcome {
+                        handled: true,
+                        needs_render: true,
+                        ..Default::default()
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(vk, VK_LEFT | VK_RIGHT)
+            && let Some(ref mut active) = self.active
+            && active.handle_tab_nav(if vk == VK_LEFT {
+                TabNavKey::Left
+            } else {
+                TabNavKey::Right
+            })
+        {
+            self.focused_id = None;
+            self.select_default_focus();
+            return ModalInteractionOutcome {
+                handled: true,
+                needs_render: true,
+                ..Default::default()
+            };
+        }
+
+        ModalInteractionOutcome {
+            handled: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn handle_char(
+        &mut self,
+        ch: char,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> ModalInteractionOutcome {
+        if !self.is_open() || ch.is_control() {
+            return ModalInteractionOutcome::default();
+        }
+        if self.focused_id.is_none() {
+            self.select_default_focus();
+        }
+        let changed =
+            if let (Some(active), Some(fid)) = (self.active.as_mut(), self.focused_id.as_deref()) {
+                active.handle_focused_input_key(fid, TextInputKey::Char(ch), false, clipboard)
+            } else {
+                false
+            };
+        if changed {
+            self.refresh_hits();
+        }
+        ModalInteractionOutcome {
+            handled: true,
+            needs_render: changed,
+            ..Default::default()
+        }
+    }
+
+    fn try_open_dropdown_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        cfg: &AppConfig,
+    ) -> Option<ModalInteractionOutcome> {
+        let store_dir = self.store_base_dir();
+        let root = effective_downloads_root(cfg, &self.downloads_root);
+        let hits_snapshot = self.last_hits.clone();
+        let active = self.active.as_mut()?;
+        let consumed =
+            active.handle_open_dropdown_click(&hits_snapshot, x, y, cfg, &root, &store_dir);
+        consumed.then_some(ModalInteractionOutcome {
+            handled: true,
+            needs_render: true,
+            ..Default::default()
+        })
+    }
+
+    fn activate_footer_button(
+        &mut self,
+        btn_id: &str,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> ModalInteractionOutcome {
+        let mut outcome = ModalInteractionOutcome {
+            handled: true,
+            needs_render: true,
+            ..Default::default()
+        };
+        let store_dir = self.store_base_dir();
+
+        if matches!(
+            btn_id,
+            "add_cancel"
+                | "prog_close"
+                | "props_close"
+                | "about_close"
+                | "quick_cancel"
+                | "lim_cancel"
+                | "del_cancel"
+                | "reg_close"
+                | "tell_close"
+                | "opt_cancel"
+                | "sch_close"
+                | "batch_cancel"
+                | "grab_close"
+                | "ie_cancel"
+                | "tor_cancel"
+                | "ctor_cancel"
+                | "med_close"
+                | "rss_close"
+                | "rem_close"
+                | "diag_close"
+                | "spdt_close"
+                | "ck_close"
+                | "rec_dismiss"
+                | "upd_later"
+        ) {
+            self.close();
+            outcome.closed = true;
+            return outcome;
+        }
+
+        let Some(ref mut active) = self.active else {
+            return outcome;
+        };
+
+        let mut close_now = false;
+        let mut reopen_focus = false;
+
+        match active {
+            ActiveDialog::AddDownload(d) => {
+                if matches!(btn_id, "add_queue" | "add_start")
+                    && let Ok(cmd) = d.to_engine_command(btn_id == "add_start", cfg, &store_dir)
+                {
+                    outcome.commands.push(cmd);
+                    close_now = true;
+                }
+            }
+            ActiveDialog::Progress(d) => match btn_id {
+                "prog_pause" => {
+                    outcome.commands.push(d.pause_command());
+                    d.status = mhs_core::models::DownloadStatus::Paused;
+                    d.status_text = "Paused".to_string();
+                }
+                "prog_resume" => {
+                    outcome.commands.push(d.resume_command());
+                    d.status = mhs_core::models::DownloadStatus::Downloading;
+                    d.status_text = "Downloading".to_string();
+                }
+                "prog_cancel" => {
+                    outcome.commands.push(d.cancel_command(false));
+                    close_now = true;
+                }
+                _ => {}
+            },
+            ActiveDialog::Properties(d) => match btn_id {
+                "props_verify" => match d.verify_checksum_sync() {
+                    Ok(_) => d.validation_error = None,
+                    Err(e) => d.validation_error = Some(e),
+                },
+                "props_copy_hash" => {
+                    if d.copy_hash_to_clipboard(clipboard) {
+                        d.checksum_status = "Hash copied to clipboard".to_string();
+                        d.validation_error = None;
+                    }
+                }
+                "props_save" if d.validate(cfg).is_ok() => {
+                    close_now = true;
+                }
+                _ => {}
+            },
+            ActiveDialog::QuickAdd(d) => {
+                if btn_id == "quick_ok"
+                    && let Ok(cmd) = d.to_engine_command(cfg, &store_dir)
+                {
+                    outcome.commands.push(cmd);
+                    close_now = true;
+                }
+            }
+            ActiveDialog::SpeedLimiter(d) => {
+                if btn_id == "lim_apply"
+                    && let Ok(cmd) = d.to_engine_command()
+                {
+                    outcome.commands.push(cmd);
+                    close_now = true;
+                }
+            }
+            ActiveDialog::CompletionPopup(d) => {
+                if d.dont_show_again.checked || d.snooze != SnoozeChoice::NoSnooze {
+                    let mut updated = cfg.clone();
+                    d.set_snooze(d.snooze, &mut updated);
+                    outcome.commands.push(EngineCommand::update_config(updated));
+                }
+                if let Some(first) = d.files.first() {
+                    if btn_id == "comp_open" {
+                        outcome.open_file_request =
+                            Some(PathBuf::from(&first.save_directory).join(&first.file_name));
+                    } else if btn_id == "comp_open_folder" {
+                        outcome.open_folder_request = Some(PathBuf::from(&first.save_directory));
+                    }
+                }
+                close_now = true;
+            }
+            ActiveDialog::DeleteConfirm(d) => {
+                if btn_id == "del_ok" {
+                    outcome.commands.extend(d.to_engine_commands());
+                    close_now = true;
+                }
+            }
+            ActiveDialog::Registration(d) => {
+                if btn_id == "reg_upd" {
+                    outcome.commands.push(d.check_updates_command());
+                    close_now = true;
+                }
+            }
+            ActiveDialog::TellAFriend(d) => {
+                if btn_id == "tell_copy" {
+                    d.copy_link(clipboard);
+                }
+            }
+            ActiveDialog::Options(d) => {
+                if let Some(sub) = d.active_sub_modal {
+                    let is_cancel = matches!(
+                        btn_id,
+                        "login_cancel"
+                            | "cat_cancel"
+                            | "prx_cancel"
+                            | "ft_cancel"
+                            | "deb_cancel"
+                            | "br_cancel"
+                            | "thm_cancel"
+                    );
+                    if is_cancel {
+                        d.close_sub_modal();
+                        reopen_focus = true;
+                    } else {
+                        let apply_res = match (sub, btn_id) {
+                            (OptionsSubModalKind::SiteLogin, "login_ok") => {
+                                Some(d.site_login_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::CategoryEditor, "cat_ok") => {
+                                Some(d.category_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::ProxyBypass, "prx_ok") => {
+                                Some(d.proxy_bypass_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::FileTypesExclusions, "ft_ok") => {
+                                Some(d.filetypes_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::DebridAccount, "deb_ok") => {
+                                Some(d.debrid_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::BrowserIntegration, "br_ok") => {
+                                Some(d.browser_modal.apply_to_draft(&mut d.draft))
+                            }
+                            (OptionsSubModalKind::CustomThemeWcag, "thm_ok") => {
+                                Some(d.custom_theme_modal.apply_to_draft(&mut d.draft))
+                            }
+                            _ => None,
+                        };
+                        if let Some(Ok(())) = apply_res {
+                            d.close_sub_modal();
+                            reopen_focus = true;
+                        }
+                    }
+                } else if btn_id == "opt_ok" {
+                    if let Ok(cmd) = d.apply() {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                } else if btn_id == "opt_help" {
+                    d.validation_error = None;
+                }
+            }
+            ActiveDialog::Scheduler(d) => match btn_id {
+                "sch_start" => {
+                    if let Some(cmd) = d.start_selected_queue_command() {
+                        outcome.commands.push(cmd);
+                    }
+                }
+                "sch_stop" => {
+                    if let Some(cmd) = d.stop_selected_queue_command() {
+                        outcome.commands.push(cmd);
+                    }
+                }
+                "sch_apply" => {
+                    let mut updated = cfg.clone();
+                    if let Ok(cmd) = d.apply_to_config(&mut updated) {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+                _ => {}
+            },
+            ActiveDialog::BatchDownload(d) => {
+                if matches!(btn_id, "batch_queue" | "batch_start_btn") {
+                    d.start_immediately.checked = btn_id == "batch_start_btn";
+                    if let Ok(cmd) = d.to_engine_command() {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+            }
+            ActiveDialog::SiteGrabber(d) => match btn_id {
+                "grab_explore" => {
+                    let _ = d.validate();
+                }
+                "grab_download" => {
+                    if let Ok(cmd) = d.to_engine_command(true) {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+                _ => {}
+            },
+            ActiveDialog::ImportExport(d) => match btn_id {
+                "ie_export" => {
+                    let text = d.export_ef2_text();
+                    clipboard.set_text(&text);
+                }
+                "ie_import" => {
+                    if let Ok(cmd) = d.to_engine_command(true) {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+                _ => {}
+            },
+            ActiveDialog::TorrentInspector(d) => {
+                if matches!(btn_id, "tor_queue" | "tor_start")
+                    && let Ok(cmd) = d.to_engine_command(btn_id == "tor_start", cfg)
+                {
+                    outcome.commands.push(cmd);
+                    close_now = true;
+                }
+            }
+            ActiveDialog::CreateTorrent(d) => {
+                if btn_id == "ctor_ok" && d.validate().is_ok() {
+                    close_now = true;
+                }
+            }
+            ActiveDialog::MediaHelpers(d) => match btn_id {
+                "med_fetch" => {
+                    let _ = d.validate_current_url();
+                }
+                "med_dl" => {
+                    if let Ok(cmd) = d.to_engine_command() {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+                _ => {}
+            },
+            ActiveDialog::RssFeedManager(d) => match btn_id {
+                "rss_save" => {
+                    let u = d.feed_url_input.text().to_string();
+                    let inc = d.include_filter_input.text().to_string();
+                    let exc = d.exclude_filter_input.text().to_string();
+                    let iv = d.check_interval_minutes;
+                    let _ = d.add_feed(&u, &inc, &exc, iv);
+                }
+                "rss_apply" => {
+                    outcome.commands.push(d.apply_config(cfg));
+                    close_now = true;
+                }
+                _ => {}
+            },
+            ActiveDialog::LanRemotePairing(d) => match btn_id {
+                "rem_regen" => {
+                    let mut updated = cfg.clone();
+                    d.regenerate_code(&mut updated);
+                }
+                "rem_save" => {
+                    if let Ok(cmd) = d.apply_to_config(cfg) {
+                        outcome.commands.push(cmd);
+                        close_now = true;
+                    }
+                }
+                _ => {}
+            },
+            ActiveDialog::NetworkDiagnostics(_) => {}
+            ActiveDialog::SpeedTest(d) => {
+                if btn_id == "spdt_start" && d.validate().is_ok() {
+                    d.running = !d.running;
+                }
+            }
+            ActiveDialog::ChecksumTool(d) => {
+                if btn_id == "ck_run" {
+                    let _ = d.verify_file();
+                }
+            }
+            ActiveDialog::CrashRecovery(d) => {
+                if btn_id == "rec_resume" {
+                    outcome.commands.extend(d.resume_all_commands());
+                    close_now = true;
+                }
+            }
+            ActiveDialog::About(_) => {}
+            ActiveDialog::AutoUpdater(d) => match btn_id {
+                "upd_skip" => {
+                    let mut updated = cfg.clone();
+                    outcome.commands.push(d.skip_this_version(&mut updated));
+                    close_now = true;
+                }
+                "upd_now" => {
+                    d.start_install_and_restart();
+                }
+                _ => {}
+            },
+        }
+
+        if close_now {
+            self.close();
+            outcome.closed = true;
+        } else if reopen_focus {
+            self.focused_id = None;
+            self.select_default_focus();
+        } else {
+            self.refresh_hits();
+        }
+        outcome
+    }
+
     pub fn build_draw_list(
         &mut self,
         bounds: RectF,
@@ -358,35 +1241,635 @@ impl UiRouter {
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
         self.last_bounds = bounds;
+        self.last_palette = palette.clone();
+        self.last_hits.clear();
         let Some(ref mut active) = self.active else {
             return Ok(());
         };
-        match active {
-            ActiveDialog::AddDownload(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::Progress(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::Properties(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::About(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::QuickAdd(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::SpeedLimiter(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::CompletionPopup(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::DeleteConfirm(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::Registration(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::TellAFriend(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::Options(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::Scheduler(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::BatchDownload(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::SiteGrabber(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::ImportExport(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::TorrentInspector(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::CreateTorrent(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::MediaHelpers(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::RssFeedManager(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::LanRemotePairing(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::NetworkDiagnostics(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::SpeedTest(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::ChecksumTool(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::CrashRecovery(d) => d.build_draw_list(bounds, palette, draw_list),
-            ActiveDialog::AutoUpdater(d) => d.build_draw_list(bounds, palette, draw_list),
+        active.render_into(bounds, palette, draw_list, Some(&mut self.last_hits))
+    }
+}
+
+impl ActiveDialog {
+    fn render_into(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        match self {
+            ActiveDialog::AddDownload(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::Progress(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::Properties(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::About(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::QuickAdd(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::SpeedLimiter(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::CompletionPopup(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::DeleteConfirm(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::Registration(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::TellAFriend(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::Options(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::Scheduler(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::BatchDownload(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::SiteGrabber(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::ImportExport(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::TorrentInspector(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::CreateTorrent(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::MediaHelpers(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::RssFeedManager(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::LanRemotePairing(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::NetworkDiagnostics(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::SpeedTest(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::ChecksumTool(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::CrashRecovery(d) => d.render_into(bounds, palette, draw_list, hits),
+            ActiveDialog::AutoUpdater(d) => d.render_into(bounds, palette, draw_list, hits),
+        }
+    }
+
+    fn default_accept_button(&self) -> Option<&'static str> {
+        match self {
+            ActiveDialog::AddDownload(_) => Some("add_start"),
+            ActiveDialog::Progress(_) => Some("prog_close"),
+            ActiveDialog::Properties(_) => Some("props_save"),
+            ActiveDialog::About(_) => Some("about_close"),
+            ActiveDialog::QuickAdd(_) => Some("quick_ok"),
+            ActiveDialog::SpeedLimiter(_) => Some("lim_apply"),
+            ActiveDialog::CompletionPopup(_) => Some("comp_close"),
+            ActiveDialog::DeleteConfirm(_) => Some("del_ok"),
+            ActiveDialog::Registration(_) => Some("reg_upd"),
+            ActiveDialog::TellAFriend(_) => Some("tell_close"),
+            ActiveDialog::Options(d) => match d.active_sub_modal {
+                Some(OptionsSubModalKind::SiteLogin) => Some("login_ok"),
+                Some(OptionsSubModalKind::CategoryEditor) => Some("cat_ok"),
+                Some(OptionsSubModalKind::ProxyBypass) => Some("prx_ok"),
+                Some(OptionsSubModalKind::FileTypesExclusions) => Some("ft_ok"),
+                Some(OptionsSubModalKind::DebridAccount) => Some("deb_ok"),
+                Some(OptionsSubModalKind::BrowserIntegration) => Some("br_ok"),
+                Some(OptionsSubModalKind::CustomThemeWcag) => Some("thm_ok"),
+                None => Some("opt_ok"),
+            },
+            ActiveDialog::Scheduler(_) => Some("sch_apply"),
+            ActiveDialog::BatchDownload(_) => Some("batch_start_btn"),
+            ActiveDialog::SiteGrabber(_) => Some("grab_download"),
+            ActiveDialog::ImportExport(_) => Some("ie_import"),
+            ActiveDialog::TorrentInspector(_) => Some("tor_start"),
+            ActiveDialog::CreateTorrent(_) => Some("ctor_ok"),
+            ActiveDialog::MediaHelpers(_) => Some("med_dl"),
+            ActiveDialog::RssFeedManager(_) => Some("rss_apply"),
+            ActiveDialog::LanRemotePairing(_) => Some("rem_save"),
+            ActiveDialog::NetworkDiagnostics(_) => Some("diag_close"),
+            ActiveDialog::SpeedTest(_) => Some("spdt_start"),
+            ActiveDialog::ChecksumTool(_) => Some("ck_run"),
+            ActiveDialog::CrashRecovery(_) => Some("rec_resume"),
+            ActiveDialog::AutoUpdater(_) => Some("upd_now"),
+        }
+    }
+
+    fn visit_text_inputs_mut(&mut self, mut f: impl FnMut(&str, &mut TextInput)) {
+        match self {
+            ActiveDialog::AddDownload(d) => {
+                f("add_url", &mut d.url_input);
+                f("add_savedir", &mut d.save_dir_input);
+                f("add_filename", &mut d.file_name_input);
+                f("add_referer", &mut d.referer_input);
+                f("add_proxy", &mut d.proxy_override_input);
+                f("add_checksum", &mut d.expected_checksum_input);
+                if d.use_auth.checked {
+                    f("add_auth_user", &mut d.auth_user_input);
+                    f("add_auth_pass", &mut d.auth_pass_input);
+                }
+            }
+            ActiveDialog::Progress(d) => {
+                f("prog_deferred_rename", &mut d.deferred_rename_input);
+                f("prog_checksum", &mut d.item_checksum_input);
+            }
+            ActiveDialog::Properties(d) => {
+                f("props_url", &mut d.url_input);
+                f("props_expected", &mut d.expected_checksum_input);
+            }
+            ActiveDialog::QuickAdd(d) => f("quick_url", &mut d.url_input),
+            ActiveDialog::SpeedLimiter(d) => f("spd_limit_kbps", &mut d.limit_input),
+            ActiveDialog::Options(d) => match d.active_sub_modal {
+                Some(OptionsSubModalKind::SiteLogin) => {
+                    f("login_srv", &mut d.site_login_modal.server_input);
+                    f("login_user", &mut d.site_login_modal.user_input);
+                    f("login_pass", &mut d.site_login_modal.password_input);
+                }
+                Some(OptionsSubModalKind::CategoryEditor) => {
+                    f("cat_name", &mut d.category_modal.name_input);
+                    f("cat_exts", &mut d.category_modal.extensions_input);
+                    f("cat_folder", &mut d.category_modal.folder_input);
+                }
+                Some(OptionsSubModalKind::ProxyBypass) => {
+                    f("prx_pac", &mut d.proxy_bypass_modal.pac_script_input);
+                    f("prx_bypass", &mut d.proxy_bypass_modal.excluded_sites_input);
+                    f("prx_host", &mut d.proxy_bypass_modal.new_host_input);
+                }
+                Some(OptionsSubModalKind::FileTypesExclusions) => {
+                    f("ft_exts", &mut d.filetypes_modal.extensions_input);
+                    f("ft_excl_sites", &mut d.filetypes_modal.excluded_sites_input);
+                    f(
+                        "ft_excl_addrs",
+                        &mut d.filetypes_modal.excluded_addresses_input,
+                    );
+                }
+                Some(OptionsSubModalKind::DebridAccount) => {
+                    f("deb_user", &mut d.debrid_modal.username_input);
+                    f("deb_tok", &mut d.debrid_modal.token_input);
+                }
+                Some(OptionsSubModalKind::BrowserIntegration) => {
+                    f("br_list", &mut d.browser_modal.enabled_browsers_input);
+                    f("br_ext_id", &mut d.browser_modal.extension_id_input);
+                }
+                Some(OptionsSubModalKind::CustomThemeWcag) => {
+                    f("thm_name", &mut d.custom_theme_modal.theme_name_input);
+                    f("thm_bg_main", &mut d.custom_theme_modal.bg_main_input);
+                    f("thm_bg_card", &mut d.custom_theme_modal.bg_card_input);
+                    f("thm_accent", &mut d.custom_theme_modal.accent_input);
+                    f("thm_fg1", &mut d.custom_theme_modal.text_primary_input);
+                    f("thm_fg2", &mut d.custom_theme_modal.text_secondary_input);
+                }
+                None => {}
+            },
+            ActiveDialog::Scheduler(d) => {
+                f("sch_start_hhmm", &mut d.start_time_input);
+                f("sch_once_date", &mut d.once_date_input);
+                f("sch_stop_hhmm", &mut d.stop_time_input);
+            }
+            ActiveDialog::BatchDownload(d) => f("batch_pat", &mut d.pattern_input),
+            ActiveDialog::SiteGrabber(d) => f("grab_url", &mut d.start_url_input),
+            ActiveDialog::ImportExport(d) => f("ie_filter", &mut d.filter_input),
+            ActiveDialog::TorrentInspector(d) => f("tor_src", &mut d.source_input),
+            ActiveDialog::CreateTorrent(d) => {
+                f("ctor_src", &mut d.source_path_input);
+                f("ctor_out", &mut d.output_path_input);
+            }
+            ActiveDialog::MediaHelpers(d) => match d.active_tab {
+                MediaHelpersTab::VideoExtractor => f("med_vid_url", &mut d.video_url_input),
+                MediaHelpersTab::GalleryExtractor => f("med_gal_url", &mut d.gallery_url_input),
+                MediaHelpersTab::ManagedHelpers => {}
+            },
+            ActiveDialog::RssFeedManager(d) => f("rss_url", &mut d.feed_url_input),
+            ActiveDialog::SpeedTest(d) => f("spdtest_url", &mut d.test_url_input),
+            ActiveDialog::ChecksumTool(d) => {
+                f("ck_file", &mut d.file_path_input);
+                f("ck_expected", &mut d.expected_digest_input);
+            }
+            ActiveDialog::About(_)
+            | ActiveDialog::CompletionPopup(_)
+            | ActiveDialog::DeleteConfirm(_)
+            | ActiveDialog::Registration(_)
+            | ActiveDialog::TellAFriend(_)
+            | ActiveDialog::LanRemotePairing(_)
+            | ActiveDialog::NetworkDiagnostics(_)
+            | ActiveDialog::CrashRecovery(_)
+            | ActiveDialog::AutoUpdater(_) => {}
+        }
+    }
+
+    fn visit_checkboxes_mut(&mut self, mut f: impl FnMut(&str, &mut Checkbox)) {
+        match self {
+            ActiveDialog::AddDownload(d) => {
+                f("add_use_auth", &mut d.use_auth);
+                f("add_queued", &mut d.scheduler_queued);
+                f("add_incognito", &mut d.incognito);
+                f("add_auto_extract", &mut d.auto_extract);
+                f("add_bypass_debrid", &mut d.bypass_debrid);
+            }
+            ActiveDialog::Progress(d) => {
+                f("prog_limit_enable", &mut d.use_item_speed_limit);
+                f("prog_show_done", &mut d.show_complete_dialog);
+                f("prog_open_done", &mut d.open_when_complete);
+                f("prog_exit_done", &mut d.exit_app_on_complete);
+                f("prog_auto_extract", &mut d.auto_extract);
+            }
+            ActiveDialog::Properties(d) => {
+                f("props_auto_extract", &mut d.auto_extract);
+                f("props_private", &mut d.is_private);
+            }
+            ActiveDialog::QuickAdd(d) => f("quick_start_now", &mut d.start_immediately),
+            ActiveDialog::SpeedLimiter(d) => f("spd_limit_enable", &mut d.enabled),
+            ActiveDialog::CompletionPopup(d) => f("comp_dont_show", &mut d.dont_show_again),
+            ActiveDialog::DeleteConfirm(d) => f("del_disk", &mut d.also_delete_disk_files),
+            ActiveDialog::Options(d) => match d.active_sub_modal {
+                Some(OptionsSubModalKind::CategoryEditor) => {
+                    f("cat_remember", &mut d.category_modal.remember_last_path);
+                }
+                Some(OptionsSubModalKind::FileTypesExclusions) => {
+                    f("ft_cap_open", &mut d.filetypes_modal.capture_opened_files);
+                }
+                Some(OptionsSubModalKind::DebridAccount) => {
+                    f("deb_enabled", &mut d.debrid_modal.enabled);
+                }
+                Some(OptionsSubModalKind::BrowserIntegration) => {
+                    f("br_vid_panel", &mut d.browser_modal.show_video_panel);
+                    f("br_mini", &mut d.browser_modal.panel_mini_mode);
+                }
+                _ => {}
+            },
+            ActiveDialog::Scheduler(d) => {
+                f("sch_en_start", &mut d.enable_start);
+                f("sch_en_stop", &mut d.enable_stop);
+                f("sch_startup", &mut d.start_on_startup);
+            }
+            ActiveDialog::BatchDownload(d) => f("batch_start", &mut d.start_immediately),
+            ActiveDialog::SiteGrabber(d) => f("grab_same_host", &mut d.same_domain_only),
+            ActiveDialog::ImportExport(d) => {
+                f("ie_hide_html", &mut d.hide_html);
+                f("ie_hide_img", &mut d.hide_images);
+            }
+            ActiveDialog::TorrentInspector(d) => {
+                f("tor_seq", &mut d.sequential);
+                f("tor_seed", &mut d.keep_seeding);
+            }
+            ActiveDialog::CreateTorrent(d) => f("ctor_priv", &mut d.private_flag),
+            ActiveDialog::MediaHelpers(d) => {
+                f("med_sub_emb", &mut d.embed_subtitles);
+                f("med_chap_emb", &mut d.embed_chapters);
+            }
+            ActiveDialog::RssFeedManager(d) => f("rss_auto", &mut d.auto_download),
+            ActiveDialog::LanRemotePairing(d) => f("rem_enabled", &mut d.enabled),
+            _ => {}
+        }
+    }
+
+    fn visit_dropdowns_mut(&mut self, mut f: impl FnMut(&str, &mut Dropdown)) {
+        match self {
+            ActiveDialog::AddDownload(d) => {
+                f("add_category", &mut d.category_dropdown);
+                f("add_queue", &mut d.queue_dropdown);
+            }
+            ActiveDialog::Options(d) => {
+                if d.active_sub_modal == Some(OptionsSubModalKind::DebridAccount) {
+                    f("deb_provider", &mut d.debrid_modal.provider_dropdown);
+                }
+            }
+            ActiveDialog::Scheduler(d) => f("sch_power", &mut d.power_action_dropdown),
+            ActiveDialog::SiteGrabber(d) => f("grab_filter", &mut d.filter_dropdown),
+            ActiveDialog::MediaHelpers(d) => f("med_aud_fmt", &mut d.audio_format_dropdown),
+            ActiveDialog::ChecksumTool(d) => f("ck_algo", &mut d.algo_dropdown),
+            _ => {}
+        }
+    }
+
+    fn sync_focus(&mut self, focused_id: Option<&str>) {
+        self.visit_text_inputs_mut(|id, inp| inp.set_focused(focused_id == Some(id)));
+        self.visit_checkboxes_mut(|id, cb| cb.focused = focused_id == Some(id));
+        self.visit_dropdowns_mut(|id, dd| dd.focused = focused_id == Some(id));
+        match self {
+            ActiveDialog::Progress(d) => {
+                d.speed_slider.focused = focused_id == Some("prog_speed_slider")
+            }
+            ActiveDialog::SpeedLimiter(d) => {
+                d.slider.focused = focused_id == Some("spd_limit_slider")
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_checkbox(&mut self, id: &str) {
+        self.visit_checkboxes_mut(|cb_id, cb| {
+            if cb_id == id {
+                cb.toggle();
+            }
+        });
+    }
+
+    fn toggle_dropdown(&mut self, id: &str) {
+        self.visit_dropdowns_mut(|dd_id, dd| {
+            if dd_id == id {
+                dd.toggle_open();
+            } else {
+                dd.open = false;
+            }
+        });
+    }
+
+    fn close_open_dropdown(&mut self) -> bool {
+        let mut closed = false;
+        self.visit_dropdowns_mut(|_, dd| {
+            if dd.open {
+                dd.open = false;
+                closed = true;
+            }
+        });
+        closed
+    }
+
+    fn close_active_sub_modal(&mut self) -> bool {
+        if let ActiveDialog::Options(d) = self
+            && d.active_sub_modal.is_some()
+        {
+            d.close_sub_modal();
+            return true;
+        }
+        false
+    }
+
+    fn handle_open_dropdown_click(
+        &mut self,
+        hits: &[DialogHit],
+        x: f32,
+        y: f32,
+        cfg: &AppConfig,
+        downloads_root: &Path,
+        store_dir: &Path,
+    ) -> bool {
+        let mut consumed = false;
+        let mut cat_changed = false;
+        self.visit_dropdowns_mut(|dd_id, dd| {
+            if !dd.open {
+                return;
+            }
+            if let Some(hit) = hits
+                .iter()
+                .rfind(|h| matches!(h.target, DialogHitTarget::Dropdown(id) if id == dd_id))
+            {
+                let (c, changed) = dd.handle_click(hit.rect, x, y);
+                if c {
+                    consumed = true;
+                    if changed && dd_id == "add_category" {
+                        cat_changed = true;
+                    }
+                }
+            } else {
+                dd.open = false;
+            }
+        });
+        if cat_changed && let ActiveDialog::AddDownload(d) = self {
+            let cats = if cfg.categories.is_empty() {
+                AppConfig::default_categories(downloads_root)
+            } else {
+                cfg.categories.clone()
+            };
+            let sel = d.selected_category().to_string();
+            if let Some(rule) = cats.iter().find(|c| c.name.eq_ignore_ascii_case(&sel)) {
+                let raw = rule.default_folder.trim();
+                if !raw.is_empty()
+                    && let Some(safe) =
+                        mhs_app::normalize_safe_capture_save_directory(raw, store_dir)
+                {
+                    d.save_dir_input.set_text(&safe);
+                }
+            }
+        }
+        consumed
+    }
+
+    fn update_slider_from_x(&mut self, id: &str, rect: RectF, x: f32) -> bool {
+        match (self, id) {
+            (ActiveDialog::SpeedLimiter(d), "spd_limit_slider") => {
+                let v = d.slider.set_from_x(rect, x).round() as i32;
+                d.limit_input.set_text(v.max(16).to_string());
+                true
+            }
+            (ActiveDialog::Progress(d), "prog_speed_slider") => {
+                let v = d.speed_slider.set_from_x(rect, x).round() as i32;
+                let _ = d.set_item_speed_limit_kbps(v.max(16));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_tab_click(&mut self, x: f32, y: f32, rect: RectF) -> bool {
+        match self {
+            ActiveDialog::Progress(d) => {
+                if let Some(idx) = d.tabs.click(x, y, rect) {
+                    d.active_tab = ProgressTab::from_index(idx);
+                    return true;
+                }
+            }
+            ActiveDialog::Options(d) => {
+                if d.active_sub_modal.is_none()
+                    && let Some(idx) = d.tab_strip.click(x, y, rect)
+                {
+                    d.select_tab(OptionsTab::from_index(idx));
+                    return true;
+                }
+            }
+            ActiveDialog::TorrentInspector(d) => {
+                if let Some(idx) = d.tabs.click(x, y, rect) {
+                    let tab = match idx {
+                        1 => TorrentInspectorTab::Files,
+                        2 => TorrentInspectorTab::PeersTrackersPieceMap,
+                        _ => TorrentInspectorTab::General,
+                    };
+                    d.select_tab(tab);
+                    return true;
+                }
+            }
+            ActiveDialog::MediaHelpers(d) => {
+                if let Some(idx) = d.tabs.click(x, y, rect) {
+                    let tab = match idx {
+                        1 => MediaHelpersTab::GalleryExtractor,
+                        2 => MediaHelpersTab::ManagedHelpers,
+                        _ => MediaHelpersTab::VideoExtractor,
+                    };
+                    d.select_tab(tab);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_tab_nav(&mut self, nav: TabNavKey) -> bool {
+        let bounds = RectF::new(0.0, 0.0, 680.0, 32.0);
+        match self {
+            ActiveDialog::Progress(d) => {
+                if d.tabs.handle_key(nav, bounds) {
+                    d.active_tab = ProgressTab::from_index(d.tabs.selected_index());
+                    true
+                } else {
+                    false
+                }
+            }
+            ActiveDialog::Options(d) => {
+                if d.active_sub_modal.is_none() && d.tab_strip.handle_key(nav, bounds) {
+                    let idx = d.tab_strip.selected_index();
+                    d.select_tab(OptionsTab::from_index(idx));
+                    true
+                } else {
+                    false
+                }
+            }
+            ActiveDialog::TorrentInspector(d) => {
+                if d.tabs.handle_key(nav, bounds) {
+                    d.active_tab = match d.tabs.selected_index() {
+                        1 => TorrentInspectorTab::Files,
+                        2 => TorrentInspectorTab::PeersTrackersPieceMap,
+                        _ => TorrentInspectorTab::General,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            ActiveDialog::MediaHelpers(d) => {
+                if d.tabs.handle_key(nav, bounds) {
+                    d.active_tab = match d.tabs.selected_index() {
+                        1 => MediaHelpersTab::GalleryExtractor,
+                        2 => MediaHelpersTab::ManagedHelpers,
+                        _ => MediaHelpersTab::VideoExtractor,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_focused_input_key(
+        &mut self,
+        focused_id: &str,
+        key: TextInputKey,
+        shift: bool,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> bool {
+        let mut handled = false;
+        self.visit_text_inputs_mut(|id, inp| {
+            if id == focused_id {
+                handled = inp.handle_key(key, shift, clipboard);
+            }
+        });
+        if handled {
+            match self {
+                ActiveDialog::BatchDownload(d) if focused_id == "batch_pat" => {
+                    d.refresh_preview();
+                }
+                ActiveDialog::SpeedLimiter(d) if focused_id == "spd_limit_kbps" => {
+                    if let Ok(v) = d.limit_input.text().trim().parse::<f64>() {
+                        d.slider.set_value(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        handled
+    }
+
+    fn handle_action(&mut self, action_id: &str, cfg: &AppConfig) {
+        match self {
+            ActiveDialog::AddDownload(d) => match action_id {
+                "add_conn_dec" => d.max_connections = (d.max_connections - 1).max(1),
+                "add_conn_inc" => {
+                    let cap = cfg.max_allowed_connections_cap();
+                    d.max_connections = (d.max_connections + 1).min(cap);
+                }
+                _ => {}
+            },
+            ActiveDialog::Progress(d) => {
+                if action_id == "prog_unit_toggle" {
+                    d.toggle_speed_unit();
+                }
+            }
+            ActiveDialog::CompletionPopup(d) => {
+                if action_id == "comp_snooze" {
+                    d.cycle_snooze();
+                }
+            }
+            ActiveDialog::Options(d) => {
+                if d.active_sub_modal == Some(OptionsSubModalKind::ProxyBypass)
+                    && action_id == "prx_add_host"
+                {
+                    let pat = d.proxy_bypass_modal.new_host_input.text().to_string();
+                    let conns = d.proxy_bypass_modal.new_host_conns;
+                    match d.proxy_bypass_modal.add_host_limit(&pat, conns) {
+                        Ok(()) => {
+                            d.proxy_bypass_modal.new_host_input.set_text("");
+                            d.proxy_bypass_modal.error = None;
+                        }
+                        Err(e) => d.proxy_bypass_modal.error = Some(e),
+                    }
+                } else {
+                    let _ = d.perform_action(action_id);
+                }
+            }
+            ActiveDialog::Scheduler(d) => {
+                if let Some(idx_str) = action_id.strip_prefix("sch_q:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && idx < d.queues.len()
+                {
+                    d.selected_queue_index = idx;
+                    d.load_selected_queue(&[]);
+                } else if let Some(day_str) = action_id.strip_prefix("sch_day:")
+                    && let Ok(day) = day_str.parse::<usize>()
+                    && day < 7
+                {
+                    d.day_checks[day] = !d.day_checks[day];
+                } else if let Some(item_str) = action_id.strip_prefix("sch_item:")
+                    && let Ok(idx) = item_str.parse::<usize>()
+                    && idx < d.queue_items.len()
+                {
+                    d.selected_item_index = Some(idx);
+                } else {
+                    match action_id {
+                        "sch_conc_dec" => d.max_concurrent = (d.max_concurrent - 1).max(1),
+                        "sch_conc_inc" => d.max_concurrent = (d.max_concurrent + 1).min(16),
+                        "sch_item_up" => {
+                            if let Some(i) = d.selected_item_index {
+                                d.move_item_up(i);
+                            }
+                        }
+                        "sch_item_down" => {
+                            if let Some(i) = d.selected_item_index {
+                                d.move_item_down(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ActiveDialog::SiteGrabber(d) => match action_id {
+                "grab_depth_dec" => d.depth = (d.depth - 1).max(1),
+                "grab_depth_inc" => d.depth = (d.depth + 1).min(5),
+                _ => {}
+            },
+            ActiveDialog::ImportExport(d) => {
+                if let Some(idx_str) = action_id.strip_prefix("ie_row:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && let Some((_, checked)) = d.entries.get_mut(idx)
+                {
+                    *checked = !*checked;
+                }
+            }
+            ActiveDialog::TorrentInspector(d) => {
+                if let Some(idx_str) = action_id.strip_prefix("tor_file:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && let Some(file) = d.files.get_mut(idx)
+                {
+                    file.selected = !file.selected;
+                }
+            }
+            ActiveDialog::CreateTorrent(d) => match action_id {
+                "ctor_piece_dec" => d.piece_size_bytes = (d.piece_size_bytes / 2).max(16_384),
+                "ctor_piece_inc" => d.piece_size_bytes = (d.piece_size_bytes * 2).min(16_777_216),
+                _ => {}
+            },
+            ActiveDialog::RssFeedManager(d) => {
+                if let Some(idx_str) = action_id.strip_prefix("rss_sel:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && idx < d.feeds.len()
+                {
+                    d.selected_feed_index = Some(idx);
+                } else if action_id == "rss_del" {
+                    d.remove_selected();
+                }
+            }
+            ActiveDialog::LanRemotePairing(d) => {
+                if let Some(idx_str) = action_id.strip_prefix("rem_revoke:")
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && let Some(dev_id) = d.paired_devices.get(idx).map(|dev| dev.device_id.clone())
+                {
+                    d.revoke_device(&dev_id);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -407,15 +1890,17 @@ pub struct DesktopGuiOptions {
     pub prefer_warp: bool,
     pub auto_close_ms: u32,
     pub initial_url: Option<String>,
+    pub initial_save_dir: Option<String>,
+    pub initial_file_name: Option<String>,
     pub base_dir: Option<PathBuf>,
 }
 
-struct OleInitGuard {
+pub(crate) struct OleInitGuard {
     should_uninit: bool,
 }
 
 impl OleInitGuard {
-    fn initialize() -> Self {
+    pub(crate) fn initialize() -> Self {
         let res = unsafe { OleInitialize(None) };
         Self {
             should_uninit: res.is_ok(),
@@ -530,17 +2015,26 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
     };
 
     let mut main_win = MainWindow::new(win_cfg, &cfg, palette)?;
+    main_win.set_paths(&cfg, options.base_dir.as_deref());
     let hwnd = main_win.hwnd();
 
     if let Some(ref url) = options.initial_url
         && !url.trim().is_empty()
     {
-        main_win.open_add_url(url.trim(), &cfg);
+        main_win.open_add_url_with_overrides(
+            url.trim(),
+            options.initial_save_dir.as_deref(),
+            options.initial_file_name.as_deref(),
+            &cfg,
+            options.base_dir.as_deref(),
+        );
     }
 
     let snap = kernel.snapshot();
-    main_win.set_snapshot_and_config(Arc::clone(&snap), Arc::new(cfg.clone()));
-    main_win.render_frame(&snap, &cfg)?;
+    main_win.sync_snapshot_state(&snap, &cfg);
+    if main_win.should_present_frame() {
+        main_win.render_latest()?;
+    }
 
     let mut events_rx = kernel.subscribe_events();
     kernel.set_snapshot_wakeup_hook(Some(main_win.snapshot_wakeup_hook()));
@@ -549,7 +2043,7 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
     let event_pump_handle = if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
         let mut wake_rx = kernel.subscribe_events();
         let stop_clone = Arc::clone(&stop_event_pump);
-        let hwnd_raw = hwnd.0 as isize;
+        let live_hwnd = main_win.live_hwnd_handle();
         Some(rt_handle.spawn(async move {
             loop {
                 match wake_rx.recv().await {
@@ -558,17 +2052,25 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
                         if stop_clone.load(Ordering::Acquire) {
                             break;
                         }
-                        unsafe {
-                            let h = HWND(hwnd_raw as *mut c_void);
-                            if !h.is_invalid() {
-                                let _ = PostMessageW(Some(h), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                        if let Ok(guard) = live_hwnd.lock()
+                            && *guard != 0
+                        {
+                            unsafe {
+                                let h = HWND(*guard as *mut c_void);
+                                if !h.is_invalid() {
+                                    let _ =
+                                        PostMessageW(Some(h), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                                }
                             }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if !stop_clone.load(Ordering::Acquire) {
+                        if !stop_clone.load(Ordering::Acquire)
+                            && let Ok(guard) = live_hwnd.lock()
+                            && *guard != 0
+                        {
                             unsafe {
-                                let h = HWND(hwnd_raw as *mut c_void);
+                                let h = HWND(*guard as *mut c_void);
                                 if !h.is_invalid() {
                                     let _ =
                                         PostMessageW(Some(h), WM_APP_EVENT, WPARAM(0), LPARAM(0));
@@ -682,14 +2184,12 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
         }
 
         let current_snap = kernel.snapshot();
-        let needs_render = current_snap.generation != last_gen
-            || (current_snap.active_count > 0 && msg.message == WM_TIMER)
-            || msg.message == WM_PAINT;
-        if needs_render {
+        if current_snap.generation != last_gen {
             last_gen = current_snap.generation;
-            let cfg_arc = Arc::new(current_cfg);
-            main_win.set_snapshot_and_config(Arc::clone(&current_snap), Arc::clone(&cfg_arc));
-            let _ = main_win.render_frame(&current_snap, &cfg_arc);
+            main_win.sync_snapshot_state(&current_snap, &current_cfg);
+        }
+        if main_win.should_present_frame() {
+            let _ = main_win.render_latest();
         }
     }
 
@@ -708,26 +2208,189 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
 }
 
 // ============================================================================
+// Shared Modal Interactive Hit-Testing, Focus & Retained Drawing Helpers
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DialogHitTarget {
+    FooterButton(String),
+    TabStrip,
+    TextInput(&'static str),
+    Checkbox(&'static str),
+    Dropdown(&'static str),
+    Slider(&'static str),
+    Action(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DialogHit {
+    pub rect: RectF,
+    pub target: DialogHitTarget,
+}
+
+/// Outcome returned by interactive [`UiRouter`] mouse/keyboard handlers.
+#[derive(Debug, Clone, Default)]
+pub struct ModalInteractionOutcome {
+    pub handled: bool,
+    pub needs_render: bool,
+    pub closed: bool,
+    pub commands: Vec<EngineCommand>,
+    pub open_file_request: Option<PathBuf>,
+    pub open_folder_request: Option<PathBuf>,
+}
+
+pub(crate) fn record_hit(
+    hits: &mut Option<&mut Vec<DialogHit>>,
+    rect: RectF,
+    target: DialogHitTarget,
+) {
+    if let Some(list) = hits.as_deref_mut() {
+        list.push(DialogHit { rect, target });
+    }
+}
+
+pub(crate) fn record_action_hit(
+    hits: &mut Option<&mut Vec<DialogHit>>,
+    rect: RectF,
+    action_id: impl Into<String>,
+) {
+    record_hit(hits, rect, DialogHitTarget::Action(action_id.into()));
+}
+
+pub(crate) fn render_modal_frame_with_hits(
+    frame: &ModalDialogFrame,
+    bounds: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) -> MhsResult<(RectF, RectF)> {
+    let res = frame.build_draw_list(bounds, palette, draw_list)?;
+    if let Some(list) = hits.as_deref_mut()
+        && let Ok((_, _, _, btn_rects)) = frame.layout_rects(bounds, palette.scale_factor())
+    {
+        for (btn, rect) in frame.buttons.iter().zip(btn_rects) {
+            if btn.enabled {
+                list.push(DialogHit {
+                    rect,
+                    target: DialogHitTarget::FooterButton(btn.id.clone()),
+                });
+            }
+        }
+    }
+    Ok(res)
+}
+
+pub(crate) fn render_text_input(
+    input: &TextInput,
+    id: &'static str,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    input.build_draw_list(rect, palette, draw_list);
+    record_hit(hits, rect, DialogHitTarget::TextInput(id));
+}
+
+pub(crate) fn render_checkbox(
+    cb: &Checkbox,
+    id: &'static str,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    cb.build_draw_list(rect, palette, draw_list);
+    record_hit(hits, rect, DialogHitTarget::Checkbox(id));
+}
+
+pub(crate) fn render_dropdown(
+    dd: &Dropdown,
+    id: &'static str,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    dd.build_draw_list(rect, palette, draw_list);
+    record_hit(hits, rect, DialogHitTarget::Dropdown(id));
+}
+
+pub(crate) fn render_slider(
+    sl: &Slider,
+    id: &'static str,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    sl.build_draw_list(rect, palette, draw_list);
+    record_hit(hits, rect, DialogHitTarget::Slider(id));
+}
+
+pub(crate) fn render_tab_strip(
+    tabs: &mut TabStrip,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) -> MhsResult<()> {
+    tabs.build_draw_list(rect, palette, draw_list)?;
+    record_hit(hits, rect, DialogHitTarget::TabStrip);
+    Ok(())
+}
+
+pub(crate) fn render_action_button(
+    action_id: impl Into<String>,
+    label: &str,
+    variant: ButtonVariant,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    let id_str = action_id.into();
+    let btn = Button::new(id_str.as_str(), label, variant);
+    btn.build_draw_list(rect, palette, draw_list);
+    record_action_hit(hits, rect, id_str);
+}
+
+pub(crate) fn default_store_base_dir() -> PathBuf {
+    if let Ok(local) = mhs_win32::acl::get_local_app_data_dir() {
+        return local.join("ShihabMehediIDM");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("ShihabMehediIDM");
+    }
+    PathBuf::from("ShihabMehediIDM")
+}
+
+// ============================================================================
 // Shared Dialog Validators & Retained Theme-Token Drawing Helpers
 // ============================================================================
 
 /// Validates a download target URL (`http`, `https`, `ftp`, `ftps`, or `magnet`) while rejecting
-/// unsafe schemes (`javascript:`, `file:`, `data:`) and private SSRF targets where disallowed.
+/// unsafe schemes (`javascript:`, `file:`, `data:`), control/newline characters, and private SSRF targets.
 pub fn validate_download_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("URL contains disallowed control or newline characters".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("URL cannot be empty".to_string());
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("magnet:") {
+    let parsed = validate_external_uri(trimmed, true)
+        .map_err(|e| format!("Invalid or disallowed URL: {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme.eq_ignore_ascii_case("magnet") {
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("xt=urn:btih:") || lower.contains("xt=urn:btmh:") {
             return Ok(trimmed.to_string());
         }
         return Err("Magnet URI missing valid xt=urn:btih/btmh hash".to_string());
     }
-    let parsed = validate_external_uri(trimmed, true)
-        .map_err(|e| format!("Invalid or disallowed URL: {e}"))?;
-    let scheme = parsed.scheme();
     if matches!(scheme, "http" | "https" | "ftp" | "ftps") {
         Ok(trimmed.to_string())
     } else {
@@ -737,6 +2400,9 @@ pub fn validate_download_url(raw: &str) -> Result<String, String> {
 
 /// Validates an HTTP/HTTPS-only endpoint URL (for RSS feeds, DoH endpoints, PAC scripts, speed tests).
 pub fn validate_http_only_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("URL contains disallowed control or newline characters".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("URL cannot be empty".to_string());

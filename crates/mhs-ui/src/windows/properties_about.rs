@@ -19,8 +19,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
-    validate_download_url, validate_http_only_url,
+    DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
+    render_action_button, render_checkbox, render_modal_frame_with_hits, render_slider,
+    render_text_input, validate_download_url, validate_http_only_url,
 };
 
 #[derive(Debug, Clone)]
@@ -159,6 +160,16 @@ impl PropertiesDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             format!("File Properties — {}", self.file_name),
             vec![
@@ -168,7 +179,8 @@ impl PropertiesDialog {
                 Button::new("props_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 12.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 134.0;
@@ -179,8 +191,14 @@ impl PropertiesDialog {
             RectF::new(x_lbl, y, 114.0, 24.0),
             "Address (URL):",
         );
-        self.url_input
-            .build_draw_list(RectF::new(x_val, y, w_val, 24.0), palette, draw_list);
+        render_text_input(
+            &self.url_input,
+            "props_url",
+            RectF::new(x_val, y, w_val, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 30.0;
 
         draw_kv_row(
@@ -225,19 +243,31 @@ impl PropertiesDialog {
             RectF::new(x_lbl, y, 114.0, 24.0),
             "Expected Hash:",
         );
-        self.expected_checksum_input.build_draw_list(
+        render_text_input(
+            &self.expected_checksum_input,
+            "props_expected",
             RectF::new(x_val, y, w_val, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
 
-        self.auto_extract
-            .build_draw_list(RectF::new(x_lbl, y, 220.0, 22.0), palette, draw_list);
-        self.is_private.build_draw_list(
+        render_checkbox(
+            &self.auto_extract,
+            "props_auto_extract",
+            RectF::new(x_lbl, y, 220.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_checkbox(
+            &self.is_private,
+            "props_private",
             RectF::new(x_lbl + 230.0, y, 220.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
 
         if let Some(ref err) = self.validation_error {
@@ -246,6 +276,13 @@ impl PropertiesDialog {
                 RectF::new(x_lbl, content.bottom() - 28.0, content.width - 28.0, 22.0),
                 err,
                 true,
+            );
+        } else if !self.checksum_status.is_empty() {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(x_lbl, content.bottom() - 28.0, content.width - 28.0, 22.0),
+                &self.checksum_status,
+                false,
             );
         }
         Ok(())
@@ -286,11 +323,22 @@ impl AboutDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "About — MHS Download Manager",
             vec![Button::new("about_close", "Close", ButtonVariant::Primary)],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 18.0;
         let w = content.width - 36.0;
         let mut y = content.y + 16.0;
@@ -343,8 +391,10 @@ impl Default for QuickAddDialog {
 
 impl QuickAddDialog {
     pub fn new() -> Self {
+        let mut url_input = TextInput::new("quick_url").with_placeholder("Paste download URL...");
+        url_input.set_focused(true);
         Self {
-            url_input: TextInput::new("quick_url").with_placeholder("Paste download URL..."),
+            url_input,
             start_immediately: Checkbox::new("quick_start_now", "Start download immediately", true),
             validation_error: None,
         }
@@ -383,6 +433,16 @@ impl QuickAddDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Quick Add Download",
             vec![
@@ -390,8 +450,11 @@ impl QuickAddDialog {
                 Button::new("quick_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
-        self.url_input.build_draw_list(
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        render_text_input(
+            &self.url_input,
+            "quick_url",
             RectF::new(
                 content.x + 14.0,
                 content.y + 18.0,
@@ -400,8 +463,11 @@ impl QuickAddDialog {
             ),
             palette,
             draw_list,
+            &mut hits,
         );
-        self.start_immediately.build_draw_list(
+        render_checkbox(
+            &self.start_immediately,
+            "quick_start_now",
             RectF::new(
                 content.x + 14.0,
                 content.y + 58.0,
@@ -410,6 +476,7 @@ impl QuickAddDialog {
             ),
             palette,
             draw_list,
+            &mut hits,
         );
         if let Some(ref err) = self.validation_error {
             draw_validation_banner(
@@ -484,6 +551,16 @@ impl SpeedLimiterDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Global Speed Limiter",
             vec![
@@ -491,8 +568,11 @@ impl SpeedLimiterDialog {
                 Button::new("lim_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
-        self.enabled.build_draw_list(
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
+        render_checkbox(
+            &self.enabled,
+            "spd_limit_enable",
             RectF::new(
                 content.x + 14.0,
                 content.y + 14.0,
@@ -501,18 +581,24 @@ impl SpeedLimiterDialog {
             ),
             palette,
             draw_list,
+            &mut hits,
         );
         draw_field_label(
             draw_list,
             RectF::new(content.x + 14.0, content.y + 48.0, 160.0, 24.0),
             "Limit (KB/s):",
         );
-        self.limit_input.build_draw_list(
+        render_text_input(
+            &self.limit_input,
+            "spd_limit_kbps",
             RectF::new(content.x + 180.0, content.y + 48.0, 160.0, 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
-        self.slider.build_draw_list(
+        render_slider(
+            &self.slider,
+            "spd_limit_slider",
             RectF::new(
                 content.x + 14.0,
                 content.y + 84.0,
@@ -521,6 +607,7 @@ impl SpeedLimiterDialog {
             ),
             palette,
             draw_list,
+            &mut hits,
         );
         if let Some(ref err) = self.validation_error {
             draw_validation_banner(
@@ -593,11 +680,32 @@ impl CompletionPopupDialog {
         self.files.iter().map(|f| f.downloaded_bytes.max(0)).sum()
     }
 
+    pub fn cycle_snooze(&mut self) -> SnoozeChoice {
+        self.snooze = match self.snooze {
+            SnoozeChoice::NoSnooze => SnoozeChoice::Snooze30Minutes,
+            SnoozeChoice::Snooze30Minutes => SnoozeChoice::Snooze1Hour,
+            SnoozeChoice::Snooze1Hour => SnoozeChoice::Snooze8Hours,
+            SnoozeChoice::Snooze8Hours => SnoozeChoice::UntilRestart,
+            SnoozeChoice::UntilRestart => SnoozeChoice::NoSnooze,
+        };
+        self.snooze
+    }
+
     pub fn build_draw_list(
         &self,
         bounds: RectF,
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
+    ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
     ) -> MhsResult<()> {
         let title = if self.files.len() <= 1 {
             "Download Complete".to_string()
@@ -612,7 +720,8 @@ impl CompletionPopupDialog {
                 Button::new("comp_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 12.0;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
@@ -648,10 +757,34 @@ impl CompletionPopupDialog {
             );
             y += 22.0;
         }
-        self.dont_show_again.build_draw_list(
+        render_checkbox(
+            &self.dont_show_again,
+            "comp_dont_show",
             RectF::new(x, content.bottom() - 32.0, 260.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
+        );
+        let snooze_lbl = match self.snooze {
+            SnoozeChoice::NoSnooze => "Snooze: Off",
+            SnoozeChoice::Snooze30Minutes => "Snooze: 30m",
+            SnoozeChoice::Snooze1Hour => "Snooze: 1h",
+            SnoozeChoice::Snooze8Hours => "Snooze: 8h",
+            SnoozeChoice::UntilRestart => "Snooze: Restart",
+        };
+        render_action_button(
+            "comp_snooze",
+            snooze_lbl,
+            ButtonVariant::Secondary,
+            RectF::new(
+                (content.right() - 154.0).max(x + 266.0),
+                content.bottom() - 34.0,
+                140.0,
+                26.0,
+            ),
+            palette,
+            draw_list,
+            &mut hits,
         );
         Ok(())
     }
@@ -692,6 +825,16 @@ impl DeleteConfirmDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Delete Download",
             vec![
@@ -699,7 +842,8 @@ impl DeleteConfirmDialog {
                 Button::new("del_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let msg = if self.items.len() == 1 {
             format!("Remove \"{}\" from transfer list?", self.items[0].file_name)
         } else {
@@ -716,7 +860,9 @@ impl DeleteConfirmDialog {
             TextDrawStyle::default().with_size(13.0),
             ColorToken::TextPrimary,
         );
-        self.also_delete_disk_files.build_draw_list(
+        render_checkbox(
+            &self.also_delete_disk_files,
+            "del_disk",
             RectF::new(
                 content.x + 14.0,
                 content.y + 56.0,
@@ -725,6 +871,7 @@ impl DeleteConfirmDialog {
             ),
             palette,
             draw_list,
+            &mut hits,
         );
         Ok(())
     }
@@ -759,6 +906,16 @@ impl RegistrationDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Registration & Open-Source License",
             vec![
@@ -766,7 +923,8 @@ impl RegistrationDialog {
                 Button::new("reg_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         draw_kv_row(
             draw_list,
             content.x + 14.0,
@@ -849,6 +1007,16 @@ impl TellAFriendDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Tell a Friend",
             vec![
@@ -856,7 +1024,8 @@ impl TellAFriendDialog {
                 Button::new("tell_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         super::draw_qr_matrix_box(
             draw_list,
             RectF::new(content.x + 14.0, content.y + 14.0, 120.0, 120.0),
@@ -870,6 +1039,19 @@ impl TellAFriendDialog {
             "Release URL:",
             &self.release_url,
         );
+        if let Some(ref msg) = self.last_copied {
+            draw_validation_banner(
+                draw_list,
+                RectF::new(
+                    content.x + 148.0,
+                    content.y + 56.0,
+                    (content.width - 162.0).max(120.0),
+                    22.0,
+                ),
+                msg,
+                false,
+            );
+        }
         Ok(())
     }
 }

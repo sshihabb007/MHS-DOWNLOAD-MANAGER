@@ -1,7 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mhs_app::{
     AddDownloadRequest, BatchCaptureRequest, BatchLinkEntry, EngineCommand, TorrentInspectSummary,
+    normalize_safe_capture_save_directory, try_validate_local_torrent_file_path,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
@@ -13,7 +14,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
+    DialogHit, default_store_base_dir, draw_field_label, draw_kv_row, draw_validation_banner,
+    format_bytes_compact, record_action_hit, render_action_button, render_checkbox,
+    render_dropdown, render_modal_frame_with_hits, render_tab_strip, render_text_input,
     validate_download_url, validate_http_only_url,
 };
 
@@ -54,6 +57,7 @@ pub struct TorrentInspectorDialog {
     pub tabs: TabStrip,
     pub active_tab: TorrentInspectorTab,
     pub error: Option<String>,
+    store_base_dir: PathBuf,
 }
 
 impl TorrentInspectorDialog {
@@ -94,7 +98,12 @@ impl TorrentInspectorDialog {
             tabs,
             active_tab: TorrentInspectorTab::General,
             error: None,
+            store_base_dir: default_store_base_dir(),
         }
+    }
+
+    pub fn set_store_base_dir(&mut self, dir: PathBuf) {
+        self.store_base_dir = dir;
     }
 
     pub fn select_tab(&mut self, tab: TorrentInspectorTab) {
@@ -138,18 +147,41 @@ impl TorrentInspectorDialog {
         start_immediately: bool,
         cfg: &AppConfig,
     ) -> Result<EngineCommand, String> {
-        let src = self.source_input.text().trim();
-        let validated = if src.to_ascii_lowercase().starts_with("magnet:?")
-            || src.to_ascii_lowercase().starts_with("http://")
-            || src.to_ascii_lowercase().starts_with("https://")
-        {
-            validate_download_url(src)?
-        } else if !src.is_empty() && !src.chars().any(|c| c.is_control()) {
-            src.to_string()
-        } else {
+        let raw = self.source_input.text();
+        if raw.chars().any(|c| c.is_control()) {
+            let err = "Torrent source contains disallowed control characters".to_string();
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        let src = raw.trim();
+        if src.is_empty() {
             let err = "Enter a valid magnet:? URI or .torrent path".to_string();
             self.error = Some(err.clone());
             return Err(err);
+        }
+
+        let is_uri = src.contains("://")
+            || url::Url::parse(src).is_ok_and(|parsed| parsed.scheme().len() > 1);
+        let validated = if is_uri {
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("magnet:")
+                || lower.starts_with("http://")
+                || lower.starts_with("https://")
+            {
+                validate_download_url(src).inspect_err(|e| {
+                    self.error = Some(e.clone());
+                })?
+            } else {
+                let err = format!("Unsupported torrent URI scheme in \"{src}\"");
+                self.error = Some(err.clone());
+                return Err(err);
+            }
+        } else {
+            try_validate_local_torrent_file_path(src).ok_or_else(|| {
+                let err = format!("Invalid or unsafe local .torrent file path: \"{src}\"");
+                self.error = Some(err.clone());
+                err
+            })?
         };
 
         if !self.files.is_empty() && self.files.iter().all(|f| !f.selected) {
@@ -158,14 +190,28 @@ impl TorrentInspectorDialog {
             return Err(err);
         }
 
-        let save_dir = self.save_dir_input.text().trim();
+        let save_dir_raw = self.save_dir_input.text().trim();
+        let save_directory = if save_dir_raw.is_empty() {
+            None
+        } else {
+            Some(
+                normalize_safe_capture_save_directory(save_dir_raw, &self.store_base_dir)
+                    .ok_or_else(|| {
+                        let err = format!(
+                            "Save directory \"{save_dir_raw}\" is invalid, unsafe, or protected"
+                        );
+                        self.error = Some(err.clone());
+                        err
+                    })?,
+            )
+        };
         let file_name = self.rename_input.text().trim();
         self.error = None;
 
         Ok(EngineCommand::add_download(AddDownloadRequest {
             url: validated,
             file_name: (!file_name.is_empty()).then(|| file_name.to_string()),
-            save_directory: (!save_dir.is_empty()).then(|| save_dir.to_string()),
+            save_directory,
             category: Some("Torrents".to_string()),
             kind: Some("torrent".to_string()),
             start_immediately,
@@ -183,6 +229,16 @@ impl TorrentInspectorDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "BitTorrent / Magnet Inspector",
             vec![
@@ -191,9 +247,10 @@ impl TorrentInspectorDialog {
                 Button::new("tor_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
-        self.tabs.build_draw_list(tab_rect, palette, draw_list)?;
+        render_tab_strip(&mut self.tabs, tab_rect, palette, draw_list, &mut hits)?;
 
         let x = content.x + 14.0;
         let w = content.width - 28.0;
@@ -202,10 +259,13 @@ impl TorrentInspectorDialog {
         match self.active_tab {
             TorrentInspectorTab::General => {
                 draw_field_label(draw_list, RectF::new(x, y, 120.0, 24.0), "Source:");
-                self.source_input.build_draw_list(
+                render_text_input(
+                    &self.source_input,
+                    "tor_src",
                     RectF::new(x + 126.0, y, w - 126.0, 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
                 y += 30.0;
                 draw_kv_row(
@@ -238,11 +298,23 @@ impl TorrentInspectorDialog {
                     ),
                 );
                 y += 26.0;
-                self.sequential
-                    .build_draw_list(RectF::new(x, y, w, 22.0), palette, draw_list);
+                render_checkbox(
+                    &self.sequential,
+                    "tor_seq",
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
                 y += 24.0;
-                self.keep_seeding
-                    .build_draw_list(RectF::new(x, y, w, 22.0), palette, draw_list);
+                render_checkbox(
+                    &self.keep_seeding,
+                    "tor_seed",
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut hits,
+                );
             }
             TorrentInspectorTab::Files => {
                 draw_kv_row(
@@ -254,7 +326,8 @@ impl TorrentInspectorDialog {
                     &format!("{} files in torrent", self.files.len()),
                 );
                 y += 24.0;
-                for f in self.files.iter().take(10) {
+                for (idx, f) in self.files.iter().take(10).enumerate() {
+                    let row_rect = RectF::new(x, y, w, 20.0);
                     draw_kv_row(
                         draw_list,
                         x,
@@ -267,6 +340,7 @@ impl TorrentInspectorDialog {
                             format_bytes_compact(f.size_bytes)
                         ),
                     );
+                    record_action_hit(&mut hits, row_rect, format!("tor_file:{idx}"));
                     y += 20.0;
                 }
             }
@@ -361,6 +435,16 @@ impl CreateTorrentDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Create .torrent File",
             vec![
@@ -368,25 +452,38 @@ impl CreateTorrentDialog {
                 Button::new("ctor_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 136.0;
         let w = (content.width - 150.0).max(140.0);
         let mut y = content.y + 14.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 116.0, 24.0), "Source Path:");
-        self.source_path_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.source_path_input,
+            "ctor_src",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 116.0, 24.0), "Output File:");
-        self.output_path_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.output_path_input,
+            "ctor_out",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_kv_row(
             draw_list,
             x_lbl,
             y,
-            content.width - 28.0,
+            content.width - 108.0,
             "Piece Size / Trackers:",
             &format!(
                 "{} KiB | {} trackers",
@@ -394,11 +491,32 @@ impl CreateTorrentDialog {
                 self.trackers.len()
             ),
         );
+        render_action_button(
+            "ctor_piece_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(content.right() - 78.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "ctor_piece_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(content.right() - 44.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 26.0;
-        self.private_flag.build_draw_list(
+        render_checkbox(
+            &self.private_flag,
+            "ctor_priv",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         if let Some(ref e) = self.error {
             draw_validation_banner(
@@ -549,6 +667,16 @@ impl MediaHelpersDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Video / Gallery Extractor & Managed Helpers",
             vec![
@@ -557,9 +685,10 @@ impl MediaHelpersDialog {
                 Button::new("med_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
-        self.tabs.build_draw_list(tab_rect, palette, draw_list)?;
+        render_tab_strip(&mut self.tabs, tab_rect, palette, draw_list, &mut hits)?;
 
         let x = content.x + 14.0;
         let w = content.width - 28.0;
@@ -568,51 +697,75 @@ impl MediaHelpersDialog {
         match self.active_tab {
             MediaHelpersTab::VideoExtractor => {
                 draw_field_label(draw_list, RectF::new(x, y, 120.0, 24.0), "Video URL:");
-                self.video_url_input.build_draw_list(
+                render_text_input(
+                    &self.video_url_input,
+                    "med_vid_url",
                     RectF::new(x + 126.0, y, w - 126.0, 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
                 y += 32.0;
-                self.embed_subtitles.build_draw_list(
+                render_checkbox(
+                    &self.embed_subtitles,
+                    "med_sub_emb",
                     RectF::new(x, y, 150.0, 22.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
-                self.embed_chapters.build_draw_list(
+                render_checkbox(
+                    &self.embed_chapters,
+                    "med_chap_emb",
                     RectF::new(x + 160.0, y, 150.0, 22.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
-                self.audio_format_dropdown.build_draw_list(
+                render_dropdown(
+                    &self.audio_format_dropdown,
+                    "med_aud_fmt",
                     RectF::new(x + 320.0, y, (w - 320.0).max(120.0), 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
             }
             MediaHelpersTab::GalleryExtractor => {
                 draw_field_label(draw_list, RectF::new(x, y, 120.0, 24.0), "Gallery URL:");
-                self.gallery_url_input.build_draw_list(
+                render_text_input(
+                    &self.gallery_url_input,
+                    "med_gal_url",
                     RectF::new(x + 126.0, y, w - 126.0, 24.0),
                     palette,
                     draw_list,
+                    &mut hits,
                 );
             }
             MediaHelpersTab::ManagedHelpers => {
-                for helper in &self.helper_rows {
+                for (idx, helper) in self.helper_rows.iter().enumerate() {
                     draw_kv_row(
                         draw_list,
                         x,
                         y,
-                        w,
+                        w - 110.0,
                         &helper.exe_name,
                         if helper.installed {
                             "Installed & Ready"
                         } else {
-                            "Not Installed (Click Install)"
+                            "Not Installed"
                         },
                     );
-                    y += 24.0;
+                    render_action_button(
+                        format!("med_helper:{idx}"),
+                        if helper.installed { "Check" } else { "Install" },
+                        ButtonVariant::Secondary,
+                        RectF::new(x + w - 96.0, y - 2.0, 96.0, 22.0),
+                        palette,
+                        draw_list,
+                        &mut hits,
+                    );
+                    y += 26.0;
                 }
                 draw_list.draw_text(
                     RectF::new(x, y + 6.0, w, 22.0),

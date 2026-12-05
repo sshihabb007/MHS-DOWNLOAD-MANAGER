@@ -16,11 +16,13 @@ use crate::theme_runtime::{
 };
 use crate::widgets::{
     Button, ButtonVariant, Checkbox, DrawList, Dropdown, ModalDialogFrame, RectF, TabItem,
-    TabStrip, TextDrawStyle, TextInput,
+    TabStrip, TextDrawStyle, TextInput, ThemeColor,
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_validation_banner, validate_http_only_url, validate_port,
+    DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, render_action_button,
+    render_checkbox, render_dropdown, render_modal_frame_with_hits, render_tab_strip,
+    render_text_input, validate_http_only_url, validate_port,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,6 +172,16 @@ impl SiteLoginModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             if self.edit_index.is_some() {
                 "Edit Site Login"
@@ -181,7 +193,8 @@ impl SiteLoginModal {
                 Button::new("login_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 14.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 132.0;
@@ -192,16 +205,34 @@ impl SiteLoginModal {
             RectF::new(x_lbl, y, 112.0, 24.0),
             "Server Pattern:",
         );
-        self.server_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.server_input,
+            "login_srv",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Username:");
-        self.user_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.user_input,
+            "login_user",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Password:");
-        self.password_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.password_input,
+            "login_pass",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         if let Some(ref e) = self.error {
             draw_validation_banner(
                 draw_list,
@@ -287,6 +318,16 @@ impl CategoryEditorModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             if self.edit_index.is_some() {
                 "Edit Category"
@@ -298,32 +339,54 @@ impl CategoryEditorModal {
                 Button::new("cat_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 14.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 132.0;
         let w = (content.width - 146.0).max(140.0);
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Name:");
-        self.name_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.name_input,
+            "cat_name",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Extensions:");
-        self.extensions_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.extensions_input,
+            "cat_exts",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(
             draw_list,
             RectF::new(x_lbl, y, 112.0, 24.0),
             "Default Folder:",
         );
-        self.folder_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.folder_input,
+            "cat_folder",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
-        self.remember_last_path.build_draw_list(
+        render_checkbox(
+            &self.remember_last_path,
+            "cat_remember",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         if let Some(ref e) = self.error {
             draw_validation_banner(
@@ -402,6 +465,16 @@ impl ProxyBypassModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Proxy Bypass & Per-Host Limits",
             vec![
@@ -409,7 +482,8 @@ impl ProxyBypassModal {
                 Button::new("prx_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 12.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 138.0;
@@ -420,20 +494,53 @@ impl ProxyBypassModal {
             RectF::new(x_lbl, y, 118.0, 24.0),
             "PAC Script URL:",
         );
-        self.pac_script_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.pac_script_input,
+            "prx_pac",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(
             draw_list,
             RectF::new(x_lbl, y, 118.0, 24.0),
             "Bypass Hosts:",
         );
-        self.excluded_sites_input.build_draw_list(
+        render_text_input(
+            &self.excluded_sites_input,
+            "prx_bypass",
             RectF::new(x_val, y, w, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
+        draw_field_label(
+            draw_list,
+            RectF::new(x_lbl, y, 118.0, 24.0),
+            "Host Pattern:",
+        );
+        let host_w = (w - 94.0).max(80.0);
+        render_text_input(
+            &self.new_host_input,
+            "prx_host",
+            RectF::new(x_val, y, host_w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "prx_add_host",
+            "+ Limit",
+            ButtonVariant::Secondary,
+            RectF::new(x_val + host_w + 6.0, y, 88.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 30.0;
         draw_kv_row(
             draw_list,
             x_lbl,
@@ -503,6 +610,16 @@ impl FileTypesExclusionsModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "File Types & Capture Exclusions",
             vec![
@@ -510,25 +627,35 @@ impl FileTypesExclusionsModal {
                 Button::new("ft_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 12.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 146.0;
         let w = (content.width - 160.0).max(140.0);
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 126.0, 24.0), "Extensions:");
-        self.extensions_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.extensions_input,
+            "ft_exts",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(
             draw_list,
             RectF::new(x_lbl, y, 126.0, 24.0),
             "Excluded Sites:",
         );
-        self.excluded_sites_input.build_draw_list(
+        render_text_input(
+            &self.excluded_sites_input,
+            "ft_excl_sites",
             RectF::new(x_val, y, w, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
         draw_field_label(
@@ -536,16 +663,22 @@ impl FileTypesExclusionsModal {
             RectF::new(x_lbl, y, 126.0, 24.0),
             "Excluded URLs:",
         );
-        self.excluded_addresses_input.build_draw_list(
+        render_text_input(
+            &self.excluded_addresses_input,
+            "ft_excl_addrs",
             RectF::new(x_val, y, w, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
-        self.capture_opened_files.build_draw_list(
+        render_checkbox(
+            &self.capture_opened_files,
+            "ft_cap_open",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         Ok(())
     }
@@ -643,6 +776,16 @@ impl DebridAccountModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Debrid Account Editor",
             vec![
@@ -650,29 +793,52 @@ impl DebridAccountModal {
                 Button::new("deb_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 14.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 132.0;
         let w = (content.width - 146.0).max(140.0);
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Provider:");
-        self.provider_dropdown
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        let dd_rect = RectF::new(x_val, y, w, 24.0);
         y += 32.0;
-        self.enabled.build_draw_list(
+        render_checkbox(
+            &self.enabled,
+            "deb_enabled",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 28.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "Username:");
-        self.username_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.username_input,
+            "deb_user",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 32.0;
         draw_field_label(draw_list, RectF::new(x_lbl, y, 112.0, 24.0), "API Token:");
-        self.token_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.token_input,
+            "deb_tok",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_dropdown(
+            &self.provider_dropdown,
+            "deb_provider",
+            dd_rect,
+            palette,
+            draw_list,
+            &mut hits,
+        );
         if let Some(ref e) = self.error {
             draw_validation_banner(
                 draw_list,
@@ -756,6 +922,16 @@ impl BrowserIntegrationModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Browser Integration & Native Host Setup",
             vec![
@@ -763,17 +939,21 @@ impl BrowserIntegrationModal {
                 Button::new("br_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 12.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 146.0;
         let w = (content.width - 160.0).max(140.0);
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 126.0, 24.0), "Browsers:");
-        self.enabled_browsers_input.build_draw_list(
+        render_text_input(
+            &self.enabled_browsers_input,
+            "br_list",
             RectF::new(x_val, y, w, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
         draw_kv_row(
@@ -788,16 +968,22 @@ impl BrowserIntegrationModal {
             ),
         );
         y += 26.0;
-        self.show_video_panel.build_draw_list(
+        render_checkbox(
+            &self.show_video_panel,
+            "br_vid_panel",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 26.0;
-        self.panel_mini_mode.build_draw_list(
+        render_checkbox(
+            &self.panel_mini_mode,
+            "br_mini",
             RectF::new(x_lbl, y, content.width - 28.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 26.0;
         draw_field_label(
@@ -805,8 +991,14 @@ impl BrowserIntegrationModal {
             RectF::new(x_lbl, y, 126.0, 24.0),
             "Extension ID:",
         );
-        self.extension_id_input
-            .build_draw_list(RectF::new(x_val, y, w, 24.0), palette, draw_list);
+        render_text_input(
+            &self.extension_id_input,
+            "br_ext_id",
+            RectF::new(x_val, y, w, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         Ok(())
     }
 }
@@ -952,6 +1144,16 @@ impl CustomThemeWcagModal {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Custom Theme Editor & Live WCAG Preview",
             vec![
@@ -959,22 +1161,30 @@ impl CustomThemeWcagModal {
                 Button::new("thm_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let mut y = content.y + 10.0;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 140.0;
         let w = (content.width - 154.0).max(140.0);
 
-        for (label, input) in [
-            ("Theme Name:", &self.theme_name_input),
-            ("Main Bg (#hex):", &self.bg_main_input),
-            ("Card Bg (#hex):", &self.bg_card_input),
-            ("Accent (#hex):", &self.accent_input),
-            ("Primary Text:", &self.text_primary_input),
-            ("Secondary Text:", &self.text_secondary_input),
+        for (label, id, input) in [
+            ("Theme Name:", "thm_name", &self.theme_name_input),
+            ("Main Bg (#hex):", "thm_bg_main", &self.bg_main_input),
+            ("Card Bg (#hex):", "thm_bg_card", &self.bg_card_input),
+            ("Accent (#hex):", "thm_accent", &self.accent_input),
+            ("Primary Text:", "thm_fg1", &self.text_primary_input),
+            ("Secondary Text:", "thm_fg2", &self.text_secondary_input),
         ] {
             draw_field_label(draw_list, RectF::new(x_lbl, y, 120.0, 22.0), label);
-            input.build_draw_list(RectF::new(x_val, y, w, 22.0), palette, draw_list);
+            render_text_input(
+                input,
+                id,
+                RectF::new(x_val, y, w, 22.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
             y += 28.0;
         }
 
@@ -983,8 +1193,8 @@ impl CustomThemeWcagModal {
         draw_validation_banner(
             draw_list,
             RectF::new(x_lbl, y + 6.0, content.width - 28.0, 24.0),
-            &status,
-            !passed,
+            self.error.as_deref().unwrap_or(&status),
+            !passed || self.error.is_some(),
         );
         Ok(())
     }
@@ -1006,6 +1216,7 @@ pub struct OptionsDialog {
     pub debrid_modal: DebridAccountModal,
     pub browser_modal: BrowserIntegrationModal,
     pub custom_theme_modal: CustomThemeWcagModal,
+    downloads_root: PathBuf,
 }
 
 impl OptionsDialog {
@@ -1041,6 +1252,7 @@ impl OptionsDialog {
             debrid_modal: DebridAccountModal::new("Real-Debrid", draft.debrid_accounts.first()),
             browser_modal: BrowserIntegrationModal::new(&draft),
             custom_theme_modal: CustomThemeWcagModal::new(&draft.theme_name),
+            downloads_root,
             draft,
         }
     }
@@ -1114,12 +1326,233 @@ impl OptionsDialog {
         Ok(EngineCommand::update_config(self.draft.clone()))
     }
 
+    pub(crate) fn perform_action(&mut self, action_id: &str) -> bool {
+        match action_id {
+            "opt_tog:monitor_clipboard" => {
+                self.draft.monitor_clipboard = !self.draft.monitor_clipboard;
+                true
+            }
+            "opt_tog:launch_on_startup" => {
+                self.draft.launch_on_startup = !self.draft.launch_on_startup;
+                true
+            }
+            "opt_tog:close_to_tray" => {
+                self.draft.close_to_tray = !self.draft.close_to_tray;
+                true
+            }
+            "opt_tog:minimize_to_tray" => {
+                self.draft.minimize_to_tray = !self.draft.minimize_to_tray;
+                true
+            }
+            "opt_tog:allow_more_32" => {
+                self.draft.allow_more_than_32_connections =
+                    !self.draft.allow_more_than_32_connections;
+                true
+            }
+            "opt_tog:speed_limiter" => {
+                self.draft.global_speed_limiter_enabled = !self.draft.global_speed_limiter_enabled;
+                true
+            }
+            "opt_tog:quota" => {
+                self.draft.quota_enabled = !self.draft.quota_enabled;
+                true
+            }
+            "opt_tog:auto_extract" => {
+                self.draft.auto_extract_archives = !self.draft.auto_extract_archives;
+                true
+            }
+            "opt_tog:hatch_zip" => {
+                self.draft.use_hatch_zip_in_place = !self.draft.use_hatch_zip_in_place;
+                true
+            }
+            "opt_tog:use_http_proxy" => {
+                self.draft.use_http_proxy = !self.draft.use_http_proxy;
+                true
+            }
+            "opt_tog:use_socks_proxy" => {
+                self.draft.use_socks_proxy = !self.draft.use_socks_proxy;
+                true
+            }
+            "opt_tog:keep_private" => {
+                self.draft.keep_private_downloads = !self.draft.keep_private_downloads;
+                true
+            }
+            "opt_tog:zone_id" => {
+                self.draft.write_zone_identifier = !self.draft.write_zone_identifier;
+                true
+            }
+            "opt_tog:browser_int" => {
+                self.draft.browser_integration_enabled = !self.draft.browser_integration_enabled;
+                true
+            }
+            "opt_tog:cnl2" => {
+                self.draft.enable_click_n_load = !self.draft.enable_click_n_load;
+                true
+            }
+            "opt_tog:tor_seq" => {
+                self.draft.torrent_sequential_default = !self.draft.torrent_sequential_default;
+                true
+            }
+            "opt_tog:tor_seed" => {
+                self.draft.torrent_keep_seeding_default = !self.draft.torrent_keep_seeding_default;
+                true
+            }
+            "opt_tog:tor_dht" => {
+                self.draft.torrent_enable_dht = !self.draft.torrent_enable_dht;
+                true
+            }
+            "opt_tog:tor_pex" => {
+                self.draft.torrent_enable_pex = !self.draft.torrent_enable_pex;
+                true
+            }
+            "opt_tog:tor_lsd" => {
+                self.draft.torrent_enable_lsd = !self.draft.torrent_enable_lsd;
+                true
+            }
+            "opt_tog:ytdlp_cfg" => {
+                self.draft.use_user_ytdlp_config = !self.draft.use_user_ytdlp_config;
+                true
+            }
+            "opt_tog:sound_done" => {
+                self.draft.play_sound_complete = !self.draft.play_sound_complete;
+                true
+            }
+            "opt_tog:sound_err" => {
+                self.draft.play_sound_error = !self.draft.play_sound_error;
+                true
+            }
+            "opt_tog:dark_mode" => {
+                self.draft.dark_mode = !self.draft.dark_mode;
+                true
+            }
+            "opt_tog:auto_update" => {
+                self.draft.auto_check_updates = !self.draft.auto_check_updates;
+                true
+            }
+            "opt_tog:crash_mon" => {
+                self.draft.crash_monitor_enabled = !self.draft.crash_monitor_enabled;
+                true
+            }
+            "opt_tog:remote_web" => {
+                self.draft.remote_web_enabled = !self.draft.remote_web_enabled;
+                true
+            }
+            "opt_tog:virus_check" => {
+                self.draft.enable_virus_check = !self.draft.enable_virus_check;
+                true
+            }
+            "opt_unit_toggle" => {
+                self.draft.default_speed_unit =
+                    if self.draft.default_speed_unit.eq_ignore_ascii_case("Mbps") {
+                        "MBps".to_string()
+                    } else {
+                        "Mbps".to_string()
+                    };
+                true
+            }
+            "opt_conn_dec" => {
+                self.draft.default_max_connections =
+                    (self.draft.default_max_connections - 1).max(1);
+                true
+            }
+            "opt_conn_inc" => {
+                let cap = self.draft.max_allowed_connections_cap();
+                self.draft.default_max_connections =
+                    (self.draft.default_max_connections + 1).min(cap);
+                true
+            }
+            "opt_dns_cycle" => {
+                self.draft.dns_mode = match self.draft.dns_mode.as_str() {
+                    "System" => "PlainDNS".to_string(),
+                    "PlainDNS" => "EncryptedDoH".to_string(),
+                    _ => "System".to_string(),
+                };
+                true
+            }
+            "opt_scale_dec" => {
+                self.draft.ui_scale_percent =
+                    (self.draft.ui_scale_percent - 25).max(MIN_UI_SCALE_PERCENT);
+                true
+            }
+            "opt_scale_inc" => {
+                self.draft.ui_scale_percent =
+                    (self.draft.ui_scale_percent + 25).min(MAX_UI_SCALE_PERCENT);
+                true
+            }
+            "opt_cycle_theme" => {
+                if !self.theme_names.is_empty() {
+                    let cur = self
+                        .theme_names
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(&self.draft.theme_name))
+                        .unwrap_or(0);
+                    let next = (cur + 1) % self.theme_names.len();
+                    self.draft.theme_name = self.theme_names[next].clone();
+                }
+                true
+            }
+            "opt_sub:SiteLogin" => {
+                self.site_login_modal = SiteLoginModal::new(None);
+                self.open_sub_modal(OptionsSubModalKind::SiteLogin);
+                true
+            }
+            "opt_sub:CategoryEditor" => {
+                self.category_modal = CategoryEditorModal::new(None, &self.downloads_root);
+                self.open_sub_modal(OptionsSubModalKind::CategoryEditor);
+                true
+            }
+            "opt_sub:ProxyBypass" => {
+                self.proxy_bypass_modal = ProxyBypassModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::ProxyBypass);
+                true
+            }
+            "opt_sub:FileTypesExclusions" => {
+                self.filetypes_modal = FileTypesExclusionsModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::FileTypesExclusions);
+                true
+            }
+            "opt_sub:DebridAccount" => {
+                self.debrid_modal =
+                    DebridAccountModal::new("Real-Debrid", self.draft.debrid_accounts.first());
+                self.open_sub_modal(OptionsSubModalKind::DebridAccount);
+                true
+            }
+            "opt_sub:BrowserIntegration" => {
+                self.browser_modal = BrowserIntegrationModal::new(&self.draft);
+                self.open_sub_modal(OptionsSubModalKind::BrowserIntegration);
+                true
+            }
+            "opt_sub:CustomThemeWcag" => {
+                self.custom_theme_modal = CustomThemeWcagModal::new(&self.draft.theme_name);
+                self.open_sub_modal(OptionsSubModalKind::CustomThemeWcag);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn build_draw_list(
         &mut self,
         bounds: RectF,
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &mut self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
+        let mut bg_hits = if self.active_sub_modal.is_none() {
+            hits.take()
+        } else {
+            None
+        };
+
         let frame = ModalDialogFrame::new(
             "Options & Configuration — MHS Download Manager",
             vec![
@@ -1128,11 +1561,17 @@ impl OptionsDialog {
                 Button::new("opt_ok", "OK / Apply", ButtonVariant::Primary),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut bg_hits)?;
 
         let tab_rect = RectF::new(content.x + 8.0, content.y + 4.0, content.width - 16.0, 32.0);
-        self.tab_strip
-            .build_draw_list(tab_rect, palette, draw_list)?;
+        render_tab_strip(
+            &mut self.tab_strip,
+            tab_rect,
+            palette,
+            draw_list,
+            &mut bg_hits,
+        )?;
 
         let body = RectF::from_ltrb(
             content.x + 16.0,
@@ -1158,59 +1597,69 @@ impl OptionsDialog {
                     draw_list,
                     x,
                     y,
-                    w,
-                    "Language / Scale:",
-                    &format!(
-                        "{} / {}%",
-                        self.draft.language_code, self.draft.ui_scale_percent
-                    ),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
+                    w - 140.0,
                     "Speed Unit:",
                     &self.draft.default_speed_unit,
                 );
-                y += 22.0;
-                draw_kv_row(
+                render_action_button(
+                    "opt_unit_toggle",
+                    "Toggle Unit",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 126.0, y - 2.0, 126.0, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Launch on Startup:",
-                    yes_no(self.draft.launch_on_startup),
+                    &mut bg_hits,
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 26.0;
+                render_draft_toggle(
+                    "opt_tog:launch_on_startup",
+                    "Launch on Windows startup",
+                    self.draft.launch_on_startup,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Tray Behavior:",
-                    &format!(
-                        "Close->Tray: {} | Min->Tray: {}",
-                        yes_no(self.draft.close_to_tray),
-                        yes_no(self.draft.minimize_to_tray)
-                    ),
+                    &mut bg_hits,
                 );
-                y += 22.0;
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:close_to_tray",
+                    "Close button hides window to system tray",
+                    self.draft.close_to_tray,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:minimize_to_tray",
+                    "Minimize to system tray",
+                    self.draft.minimize_to_tray,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:monitor_clipboard",
+                    "Monitor clipboard for download links",
+                    self.draft.monitor_clipboard,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 28.0;
                 draw_kv_row(
                     draw_list,
                     x,
                     y,
                     w,
-                    "Clipboard / Hotkey:",
+                    "Global Hotkey / Lang:",
                     &format!(
-                        "Clipboard: {} | Hotkey: {}",
-                        yes_no(self.draft.monitor_clipboard),
-                        if self.draft.global_hotkey_spec.is_empty() {
-                            "(None)"
-                        } else {
-                            &self.draft.global_hotkey_spec
-                        }
+                        "{} | {}",
+                        self.draft.global_hotkey_spec, self.draft.language_code
                     ),
                 );
             }
@@ -1219,58 +1668,78 @@ impl OptionsDialog {
                     draw_list,
                     x,
                     y,
-                    w,
-                    "Profile:",
-                    &self.draft.connection_profile,
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
+                    w - 90.0,
                     "Max Connections:",
                     &format!(
-                        "{} (unlock >32: {})",
+                        "{} ({}, cap={})",
                         self.draft.default_max_connections,
-                        yes_no(self.draft.allow_more_than_32_connections)
+                        self.draft.connection_profile,
+                        self.draft.max_allowed_connections_cap()
                     ),
                 );
-                y += 22.0;
-                draw_kv_row(
+                render_action_button(
+                    "opt_conn_dec",
+                    "-",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 68.0, y - 2.0, 28.0, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Speed Limiter:",
+                    &mut bg_hits,
+                );
+                render_action_button(
+                    "opt_conn_inc",
+                    "+",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 34.0, y - 2.0, 28.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 26.0;
+                render_draft_toggle(
+                    "opt_tog:allow_more_32",
+                    "Allow >32 connections per download (up to 128)",
+                    self.draft.allow_more_than_32_connections,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:speed_limiter",
                     &format!(
-                        "{} ({} KB/s)",
-                        yes_no(self.draft.global_speed_limiter_enabled),
+                        "Global Speed Limiter ({} KB/s)",
                         self.draft.global_speed_limit_kb
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
+                    self.draft.global_speed_limiter_enabled,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Rolling Quota:",
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:quota",
                     &format!(
-                        "{} ({} MB / {}h)",
-                        yes_no(self.draft.quota_enabled),
-                        self.draft.quota_limit_megabytes,
-                        self.draft.quota_window_hours
+                        "Rolling Quota ({} MB / {}h)",
+                        self.draft.quota_limit_megabytes, self.draft.quota_window_hours
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
+                    self.draft.quota_enabled,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Per-Host Limits:",
-                    &format!("{} rules", self.draft.host_connection_limits.len()),
+                    &mut bg_hits,
+                );
+                y += 30.0;
+                render_action_button(
+                    "opt_sub:ProxyBypass",
+                    "Per-Host Limits & Proxy Bypass...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x, y, 250.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::SaveToCategories => {
@@ -1282,76 +1751,73 @@ impl OptionsDialog {
                     "Categories:",
                     &format!("{} configured", self.draft.categories.len()),
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:auto_extract",
+                    "Auto-extract archives on completion",
+                    self.draft.auto_extract_archives,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Temp Directory:",
-                    if self.draft.temporary_directory.is_empty() {
-                        "(Default)"
-                    } else {
-                        &self.draft.temporary_directory
-                    },
+                    &mut bg_hits,
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:hatch_zip",
+                    "Use HatchZip in-place extraction",
+                    self.draft.use_hatch_zip_in_place,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Auto-Extract:",
-                    &format!(
-                        "{} (Subfolder: {}, HatchZip: {})",
-                        yes_no(self.draft.auto_extract_archives),
-                        self.draft.extract_subfolder_mode,
-                        yes_no(self.draft.use_hatch_zip_in_place)
-                    ),
+                    &mut bg_hits,
+                );
+                y += 30.0;
+                render_action_button(
+                    "opt_sub:CategoryEditor",
+                    "Add / Edit Category...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x, y, 190.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                render_action_button(
+                    "opt_sub:FileTypesExclusions",
+                    "File Types & Exclusions...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + 202.0, y, 200.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::ProxyVpn => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "HTTP Proxy:",
+                render_draft_toggle(
+                    "opt_tog:use_http_proxy",
                     &format!(
-                        "{} ({}:{})",
-                        yes_no(self.draft.use_http_proxy),
-                        self.draft.proxy_address,
-                        self.draft.proxy_port
+                        "Enable HTTP Proxy ({}:{})",
+                        self.draft.proxy_address, self.draft.proxy_port
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
+                    self.draft.use_http_proxy,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "SOCKS5 Proxy:",
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:use_socks_proxy",
                     &format!(
-                        "{} ({}:{})",
-                        yes_no(self.draft.use_socks_proxy),
-                        self.draft.socks_host,
-                        self.draft.socks_port
+                        "Enable SOCKS5 Proxy ({}:{})",
+                        self.draft.socks_host, self.draft.socks_port
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
+                    self.draft.use_socks_proxy,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "PAC Script:",
-                    if self.draft.pac_script_url.is_empty() {
-                        "(None)"
-                    } else {
-                        &self.draft.pac_script_url
-                    },
+                    &mut bg_hits,
                 );
-                y += 22.0;
+                y += 24.0;
                 draw_kv_row(
                     draw_list,
                     x,
@@ -1364,17 +1830,36 @@ impl OptionsDialog {
                         &self.draft.bound_network_adapter
                     },
                 );
+                y += 30.0;
+                render_action_button(
+                    "opt_sub:ProxyBypass",
+                    "Edit Proxy Bypass & PAC Script...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x, y, 250.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
             }
             OptionsTab::DnsPrivacy => {
                 draw_kv_row(
                     draw_list,
                     x,
                     y,
-                    w,
+                    w - 140.0,
                     "DNS Mode:",
                     &format!("{} ({})", self.draft.dns_mode, self.draft.dns_provider),
                 );
-                y += 22.0;
+                render_action_button(
+                    "opt_dns_cycle",
+                    "Cycle DNS Mode",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 130.0, y - 2.0, 130.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 26.0;
                 draw_kv_row(
                     draw_list,
                     x,
@@ -1383,18 +1868,25 @@ impl OptionsDialog {
                     "DoH Endpoint:",
                     &self.draft.custom_doh_url,
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:keep_private",
+                    "Keep downloads private by default (Incognito)",
+                    self.draft.keep_private_downloads,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Privacy:",
-                    &format!(
-                        "Keep Private: {} | Mark-of-the-Web: {}",
-                        yes_no(self.draft.keep_private_downloads),
-                        yes_no(self.draft.write_zone_identifier)
-                    ),
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:zone_id",
+                    "Write NTFS Mark-of-the-Web (Zone.Identifier)",
+                    self.draft.write_zone_identifier,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::SiteLogins => {
@@ -1402,43 +1894,52 @@ impl OptionsDialog {
                     draw_list,
                     x,
                     y,
-                    w,
+                    w - 150.0,
                     "Saved Site Logins:",
                     &format!("{} DPAPI-protected entries", self.draft.site_logins.len()),
                 );
-                y += 26.0;
-                for cred in self.draft.site_logins.iter().take(8) {
+                render_action_button(
+                    "opt_sub:SiteLogin",
+                    "+ Add Site Login...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 144.0, y - 2.0, 144.0, 24.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 28.0;
+                for cred in self.draft.site_logins.iter().take(7) {
                     draw_kv_row(draw_list, x, y, w, &cred.server_pattern, &cred.user_name);
                     y += 20.0;
                 }
             }
             OptionsTab::BrowserIntegration => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Integration:",
+                render_draft_toggle(
+                    "opt_tog:browser_int",
                     &format!(
-                        "{} (Bridge :{})",
-                        yes_no(self.draft.browser_integration_enabled),
+                        "Enable Browser Integration (Bridge :{})",
                         self.draft.local_bridge_port
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
+                    self.draft.browser_integration_enabled,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Click'n'Load 2:",
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:cnl2",
                     &format!(
-                        "{} (Port :{})",
-                        yes_no(self.draft.enable_click_n_load),
+                        "Enable Click'n'Load 2 Server (Port :{})",
                         self.draft.click_n_load_port
                     ),
+                    self.draft.enable_click_n_load,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
-                y += 22.0;
+                y += 24.0;
                 draw_kv_row(
                     draw_list,
                     x,
@@ -1450,172 +1951,215 @@ impl OptionsDialog {
                         self.draft.prevent_key_name, self.draft.force_key_name
                     ),
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 30.0;
+                render_action_button(
+                    "opt_sub:BrowserIntegration",
+                    "Browser Keys & Video Panel...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x, y, 240.0, 26.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Auto-Capture Exts:",
-                    &self.draft.auto_capture_extensions,
+                    &mut bg_hits,
+                );
+                render_action_button(
+                    "opt_sub:FileTypesExclusions",
+                    "Auto-Capture File Types...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + 250.0, y, 210.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::BitTorrent => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Sequential Default:",
-                    yes_no(self.draft.torrent_sequential_default),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Keep Seeding:",
-                    yes_no(self.draft.torrent_keep_seeding_default),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "DHT / PEX / LSD:",
-                    &format!(
-                        "{} / {} / {}",
-                        yes_no(self.draft.torrent_enable_dht),
-                        yes_no(self.draft.torrent_enable_pex),
-                        yes_no(self.draft.torrent_enable_lsd)
+                for (id, lbl, val) in [
+                    (
+                        "opt_tog:tor_seq",
+                        "Sequential piece download default",
+                        self.draft.torrent_sequential_default,
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Blocklist URL:",
-                    if self.draft.torrent_blocklist_url.is_empty() {
-                        "(None)"
-                    } else {
-                        &self.draft.torrent_blocklist_url
-                    },
-                );
+                    (
+                        "opt_tog:tor_seed",
+                        "Keep seeding after torrent completes",
+                        self.draft.torrent_keep_seeding_default,
+                    ),
+                    (
+                        "opt_tog:tor_dht",
+                        "Enable Mainline DHT",
+                        self.draft.torrent_enable_dht,
+                    ),
+                    (
+                        "opt_tog:tor_pex",
+                        "Enable Peer Exchange (PEX)",
+                        self.draft.torrent_enable_pex,
+                    ),
+                    (
+                        "opt_tog:tor_lsd",
+                        "Enable Local Service Discovery (LSD)",
+                        self.draft.torrent_enable_lsd,
+                    ),
+                ] {
+                    render_draft_toggle(
+                        id,
+                        lbl,
+                        val,
+                        RectF::new(x, y, w, 22.0),
+                        palette,
+                        draw_list,
+                        &mut bg_hits,
+                    );
+                    y += 24.0;
+                }
             }
             OptionsTab::MediaDebrid => {
                 draw_kv_row(
                     draw_list,
                     x,
                     y,
-                    w,
+                    w - 170.0,
                     "Debrid Accounts:",
                     &format!("{} providers", self.draft.debrid_accounts.len()),
                 );
-                y += 22.0;
-                draw_kv_row(
+                render_action_button(
+                    "opt_sub:DebridAccount",
+                    "Configure Debrid...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 160.0, y - 2.0, 160.0, 24.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "User yt-dlp Config:",
-                    yes_no(self.draft.use_user_ytdlp_config),
+                    &mut bg_hits,
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 28.0;
+                render_draft_toggle(
+                    "opt_tog:ytdlp_cfg",
+                    "Respect user yt-dlp config file",
+                    self.draft.use_user_ytdlp_config,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Completion Sound:",
-                    yes_no(self.draft.play_sound_complete),
+                    &mut bg_hits,
                 );
-                y += 22.0;
-                draw_kv_row(
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:sound_done",
+                    "Play sound on download completion",
+                    self.draft.play_sound_complete,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
                     draw_list,
-                    x,
-                    y,
-                    w,
-                    "Error Sound:",
-                    yes_no(self.draft.play_sound_error),
+                    &mut bg_hits,
+                );
+                y += 24.0;
+                render_draft_toggle(
+                    "opt_tog:sound_err",
+                    "Play sound on download error",
+                    self.draft.play_sound_error,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::AppearanceThemes => {
-                draw_kv_row(draw_list, x, y, w, "Active Theme:", &self.draft.theme_name);
-                y += 22.0;
                 draw_kv_row(
                     draw_list,
                     x,
                     y,
-                    w,
-                    "Dark Frame / Scale:",
-                    &format!(
-                        "{} / {}%",
-                        yes_no(self.draft.dark_mode),
-                        self.draft.ui_scale_percent
-                    ),
+                    w - 140.0,
+                    "Active Theme:",
+                    &self.draft.theme_name,
                 );
-                y += 22.0;
+                render_action_button(
+                    "opt_cycle_theme",
+                    "Next Preset",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 130.0, y - 2.0, 130.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 26.0;
                 draw_kv_row(
                     draw_list,
                     x,
                     y,
-                    w,
-                    "Available Presets:",
-                    &format!("{} presets", self.theme_names.len()),
+                    w - 84.0,
+                    "DPI Scale Percent:",
+                    &format!("{}%", self.draft.ui_scale_percent),
+                );
+                render_action_button(
+                    "opt_scale_dec",
+                    "-",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 68.0, y - 2.0, 28.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                render_action_button(
+                    "opt_scale_inc",
+                    "+",
+                    ButtonVariant::Secondary,
+                    RectF::new(x + w - 34.0, y - 2.0, 28.0, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 26.0;
+                render_draft_toggle(
+                    "opt_tog:dark_mode",
+                    "Use dark window frame / DWM backdrop",
+                    self.draft.dark_mode,
+                    RectF::new(x, y, w, 22.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
+                );
+                y += 30.0;
+                render_action_button(
+                    "opt_sub:CustomThemeWcag",
+                    "Custom Theme & WCAG Contrast Editor...",
+                    ButtonVariant::Secondary,
+                    RectF::new(x, y, 290.0, 26.0),
+                    palette,
+                    draw_list,
+                    &mut bg_hits,
                 );
             }
             OptionsTab::AdvancedAutomation => {
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Auto Update Check:",
-                    &format!(
-                        "{} ({})",
-                        yes_no(self.draft.auto_check_updates),
-                        self.draft.update_repo_slug
+                for (id, lbl, val) in [
+                    (
+                        "opt_tog:auto_update",
+                        "Automatically check for GitHub updates",
+                        self.draft.auto_check_updates,
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Crash Watchdog:",
-                    yes_no(self.draft.crash_monitor_enabled),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "LAN Remote Web UI:",
-                    &format!(
-                        "{} (Port :{})",
-                        yes_no(self.draft.remote_web_enabled),
-                        self.draft.remote_web_port
+                    (
+                        "opt_tog:crash_mon",
+                        "Enable out-of-process crash recovery watchdog",
+                        self.draft.crash_monitor_enabled,
                     ),
-                );
-                y += 22.0;
-                draw_kv_row(
-                    draw_list,
-                    x,
-                    y,
-                    w,
-                    "Virus Scanner:",
-                    &format!(
-                        "{} ({})",
-                        yes_no(self.draft.enable_virus_check),
-                        self.draft.virus_scanner_exe
+                    (
+                        "opt_tog:remote_web",
+                        "Enable LAN Remote Web UI & REST API",
+                        self.draft.remote_web_enabled,
                     ),
-                );
+                    (
+                        "opt_tog:virus_check",
+                        "Run external antivirus scanner on completed files",
+                        self.draft.enable_virus_check,
+                    ),
+                ] {
+                    render_draft_toggle(
+                        id,
+                        lbl,
+                        val,
+                        RectF::new(x, y, w, 22.0),
+                        palette,
+                        draw_list,
+                        &mut bg_hits,
+                    );
+                    y += 24.0;
+                }
             }
         }
 
@@ -1628,10 +2172,66 @@ impl OptionsDialog {
             );
         }
 
+        if let Some(sub) = self.active_sub_modal {
+            draw_list.fill_rect(
+                bounds,
+                ThemeColor::with_alpha(ColorToken::BackgroundMain, 0.70),
+            );
+            let sub_bounds = bounds.inset(
+                (bounds.width * 0.08).clamp(20.0, 48.0),
+                (bounds.height * 0.08).clamp(20.0, 44.0),
+            );
+            match sub {
+                OptionsSubModalKind::SiteLogin => {
+                    self.site_login_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::CategoryEditor => {
+                    self.category_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::ProxyBypass => {
+                    self.proxy_bypass_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::FileTypesExclusions => {
+                    self.filetypes_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::DebridAccount => {
+                    self.debrid_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::BrowserIntegration => {
+                    self.browser_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+                OptionsSubModalKind::CustomThemeWcag => {
+                    self.custom_theme_modal
+                        .render_into(sub_bounds, palette, draw_list, hits)?;
+                }
+            }
+        }
+
         Ok(())
     }
 }
 
+fn render_draft_toggle(
+    action_id: &str,
+    label: &str,
+    checked: bool,
+    rect: RectF,
+    palette: &ThemePaletteRuntime,
+    draw_list: &mut DrawList,
+    hits: &mut Option<&mut Vec<DialogHit>>,
+) {
+    let cb = Checkbox::new(action_id, label, checked);
+    cb.build_draw_list(rect, palette, draw_list);
+    super::record_action_hit(hits, rect, action_id);
+}
+
+#[allow(dead_code)]
 #[inline]
 const fn yes_no(v: bool) -> &'static str {
     if v { "Enabled" } else { "Disabled" }

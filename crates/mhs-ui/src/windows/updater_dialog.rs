@@ -5,7 +5,7 @@ use mhs_core::models::AppConfig;
 use crate::theme_runtime::{ColorToken, ThemePaletteRuntime};
 use crate::widgets::{Button, ButtonVariant, DrawList, ModalDialogFrame, RectF, TextDrawStyle};
 
-use super::{draw_kv_row, format_bytes_compact};
+use super::{DialogHit, draw_kv_row, format_bytes_compact, render_modal_frame_with_hits};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoUpdaterStage {
@@ -82,6 +82,16 @@ impl AutoUpdaterDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Software Update Available — MHS Download Manager",
             vec![
@@ -90,7 +100,8 @@ impl AutoUpdaterDialog {
                 Button::new("upd_now", "Install & Restart", ButtonVariant::Primary),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x = content.x + 14.0;
         let w = content.width - 28.0;
         let mut y = content.y + 12.0;

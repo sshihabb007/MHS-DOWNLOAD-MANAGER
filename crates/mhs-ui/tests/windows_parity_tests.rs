@@ -11,7 +11,7 @@ use mhs_core::models::{
 };
 use mhs_core::secret::SecretString;
 use mhs_storage::ThemeRegistry;
-use mhs_ui::widgets::{DrawList, MemoryClipboard, PieceState, SpeedUnit};
+use mhs_ui::widgets::{DrawList, GridKeyModifiers, MemoryClipboard, PieceState, SpeedUnit};
 use mhs_ui::windows::{
     AboutDialog, AddDownloadDialog, AddDownloadMode, AutoUpdaterDialog, AutoUpdaterStage,
     BatchDownloadDialog, BrowserIntegrationModal, CategoryEditorModal, ChecksumToolDialog,
@@ -25,14 +25,17 @@ use mhs_ui::windows::{
     SiteGrabberDialog, SiteGrabberFilter, SiteLoginModal, SnoozeChoice, SpeedLimiterDialog,
     SpeedTestDialog, TellAFriendDialog, TorrentInspectorDialog, TorrentInspectorTab,
     TrayIconController, TrayIconState, TrayMenuCommand, UiRouter, run_bench_first_paint,
-    validate_hhmm, validate_port,
+    validate_download_url, validate_hhmm, validate_http_only_url, validate_port,
 };
 use mhs_ui::{RectPx, ThemePaletteRuntime};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage, WM_MOUSEMOVE,
+    WM_PAINT,
 };
 
 static WIN32_SOAK_LOCK: Mutex<()> = Mutex::new(());
@@ -378,6 +381,7 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
         ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
     let bounds = mhs_ui::RectF::new(10.0, 10.0, 760.0, 540.0);
     let base_dir = PathBuf::from("C:\\Users\\Test\\Downloads");
+    let store_dir = PathBuf::from("C:\\Users\\Test\\AppData\\Local\\ShihabMehediIDM");
     let mut dl = DrawList::new();
 
     // Common invalid validator assertions
@@ -387,9 +391,18 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
     assert!(validate_hhmm("25:99").is_err());
     assert!(validate_hhmm("abc").is_err());
     assert_eq!(validate_hhmm("7:5").unwrap(), "07:05");
+    assert!(
+        validate_download_url("magnet:?xt=urn:btih:0123456789abcdef\r\n").is_err(),
+        "magnet URI with trailing CRLF control chars must be rejected"
+    );
+    assert!(
+        validate_http_only_url("https://example.com/\n").is_err(),
+        "http URL with trailing LF must be rejected"
+    );
 
-    // 1. AddDownloadDialog (Add & Edit + Duplicate check + category auto-match)
+    // 1. AddDownloadDialog (Add & Edit + Duplicate check + category auto-match + save_dir safety)
     let mut add_dlg = AddDownloadDialog::new_add(&cfg, Some("javascript:alert(1)"), &base_dir);
+    add_dlg.set_store_base_dir(store_dir.clone());
     assert!(
         add_dlg.validate(&cfg).is_err(),
         "javascript: scheme must fail"
@@ -399,6 +412,19 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
         .set_text("https://cdn.example.com/archive.zip");
     add_dlg.auto_match_category_and_path(&cfg, &base_dir);
     assert_eq!(add_dlg.selected_category(), "Compressed");
+    // Unsafe save directory MUST fail both validate() and to_engine_command()!
+    let orig_safe_dir = add_dlg.save_dir_input.text().to_string();
+    add_dlg.save_dir_input.set_text(r"C:\Windows\System32");
+    assert!(
+        add_dlg.validate(&cfg).is_err(),
+        "System32 save_dir must fail AddDownloadDialog::validate"
+    );
+    assert!(
+        add_dlg.to_engine_command(true, &cfg, &store_dir).is_err(),
+        "System32 save_dir must fail AddDownloadDialog::to_engine_command without raw fallback"
+    );
+    add_dlg.save_dir_input.set_text(&orig_safe_dir);
+
     let existing = [sample_row("existing-1", DownloadStatus::Completed, false)];
     let mut dup_dlg = AddDownloadDialog::new_add(
         &cfg,
@@ -410,7 +436,7 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
         DuplicateCheckResult::DuplicateCompleted { .. }
     ));
     let add_cmd = add_dlg
-        .to_engine_command(true, &cfg, &base_dir)
+        .to_engine_command(true, &cfg, &store_dir)
         .expect("valid add download command");
     assert!(matches!(add_cmd, EngineCommand::AddDownload(_)));
     let edit_dlg = AddDownloadDialog::new_edit(&existing[0], &cfg);
@@ -537,8 +563,18 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
     sched.build_draw_list(bounds, &palette, &mut dl).unwrap();
 
     // 12. BatchDownloadDialog + 13. SiteGrabberDialog + 14. ImportExportDialog
-    let grab = SiteGrabberDialog::new("https://example.org/files/");
+    let mut grab = SiteGrabberDialog::new("javascript:alert(1)");
+    grab.discovered_urls
+        .push(("https://example.org/files/a.zip".into(), "zip".into(), true));
+    assert!(
+        grab.to_engine_command(true).is_err(),
+        "SiteGrabberDialog::to_engine_command must validate start_url"
+    );
+    let mut grab = SiteGrabberDialog::new("https://example.org/files/");
     assert_eq!(SiteGrabberFilter::ALL.len(), 6);
+    grab.discovered_urls
+        .push(("https://example.org/files/a.zip".into(), "zip".into(), true));
+    assert!(grab.to_engine_command(true).is_ok());
     dl.clear();
     grab.build_draw_list(bounds, &palette, &mut dl).unwrap();
 
@@ -552,7 +588,17 @@ fn all_20_dialog_families_instantiate_validate_and_emit_commands() {
         EngineCommand::AddBatch(_)
     ));
 
-    // 15. TorrentInspectorDialog (3 tabs + selective files + 512-bucket PieceMap)
+    // 15. TorrentInspectorDialog (3 tabs + selective files + 512-bucket PieceMap + scheme/path safety)
+    let mut bad_tor = TorrentInspectorDialog::new("javascript:alert(1)");
+    assert!(
+        bad_tor.to_engine_command(true, &cfg).is_err(),
+        "javascript: URI must be rejected by TorrentInspectorDialog"
+    );
+    let mut bad_tor_file = TorrentInspectorDialog::new(r"C:\nonexistent\missing.torrent");
+    assert!(
+        bad_tor_file.to_engine_command(true, &cfg).is_err(),
+        "missing/non-bencode local .torrent path must be rejected"
+    );
     let mut tor_insp = TorrentInspectorDialog::new(
         "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
     );
@@ -835,19 +881,35 @@ fn main_window_controller_zero_idle_timers_600ms_coalescing_tray_and_drop() {
     assert!(!dl.commands().is_empty());
 }
 
+struct TestOleGuard(bool);
+impl TestOleGuard {
+    fn init() -> Self {
+        let ok = unsafe { OleInitialize(None) }.is_ok();
+        Self(ok)
+    }
+}
+impl Drop for TestOleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
 // ============================================================================
 // Suite 5: Real Win32 MainWindow + Tray + FloatingDropTarget Handle Soak & Bench
 // ============================================================================
 #[test]
 fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
     let _guard = WIN32_SOAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ole = TestOleGuard::init();
 
     let cfg = AppConfig::default();
     let dark = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
     let light = ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Classic Light", 125);
     let snap = sample_snapshot(1);
 
-    // Warm up once so process-wide D3D11/DXGI/DirectWrite/Shell caches settle.
+    // Warm up once so process-wide D3D11/DXGI/DirectWrite/Shell/OLE caches settle.
     {
         let mut win = MainWindow::new(
             MainWindowConfig {
@@ -861,10 +923,34 @@ fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
             dark.clone(),
         )
         .expect("warmup MainWindow");
+        assert!(
+            win.is_ole_drop_registered(),
+            "MainWindow RegisterDragDrop must succeed under OLE STA"
+        );
+        // Hidden/minimized should never mark should_present_frame() == true
+        assert!(!win.should_present_frame());
         win.render_frame(&snap, &cfg).expect("warmup render_frame");
+        assert!(!win.needs_render());
         win.open_dialog(DialogId::Options, &cfg, None);
+        assert!(win.needs_render());
         win.render_frame(&snap, &cfg)
             .expect("warmup modal render_frame");
+        assert!(!win.needs_render());
+        // Verify WM_PAINT followed by non-dirty WM_MOUSEMOVE preserves needs_render, while
+        // hidden MainWindow keeps should_present_frame() == false (never presents offscreen at 60 Hz).
+        unsafe {
+            let _ = PostMessageW(Some(win.hwnd()), WM_PAINT, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(win.hwnd()), WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+        }
+        pump_thread_messages();
+        assert!(
+            win.needs_render(),
+            "WM_PAINT must mark needs_render=true even when followed by queued WM_MOUSEMOVE"
+        );
+        assert!(
+            !win.should_present_frame(),
+            "hidden window must not present frames"
+        );
         drop(win);
         pump_thread_messages();
     }
@@ -891,6 +977,7 @@ fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
             palette,
         )
         .expect("soak MainWindow");
+        assert!(win.is_ole_drop_registered());
         win.render_frame(&snap, &cfg).expect("soak render_frame");
         win.open_dialog(DialogId::LanRemotePairing, &cfg, None);
         win.render_frame(&snap, &cfg)
@@ -901,6 +988,10 @@ fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
         // Also soak standalone TrayIconController & FloatingDropTarget lifecycle cleanly
         let dummy_drop =
             FloatingDropTarget::new(-1, -1, dark.clone(), true).expect("soak FloatingDropTarget");
+        assert!(
+            dummy_drop.is_ole_drop_registered(),
+            "FloatingDropTarget RegisterDragDrop must succeed under OLE STA"
+        );
         let _ = dummy_drop.render_frame(&dark);
         let tray = TrayIconController::new(dummy_drop.hwnd(), true, false)
             .expect("soak TrayIconController");
@@ -927,4 +1018,429 @@ fn real_win32_main_window_tray_drop_target_handle_soak_and_first_paint_bench() {
         .expect("run_bench_first_paint succeeds");
     assert!(bench.first_paint_ms >= 0.0 && bench.first_paint_ms.is_finite());
     assert!(bench.working_set_mib > 0.1 && bench.working_set_mib.is_finite());
+}
+
+// ============================================================================
+// Suite 6: Live Modal Input, Focus Cycling, Dropdown/Slider, & Rollback Tests
+// ============================================================================
+#[test]
+fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
+    let mut cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    cfg.paired_remote_devices.push(PairedRemoteDevice {
+        device_id: "dev-9".to_string(),
+        device_name: "Pixel".to_string(),
+        token_hash: "xyz".to_string(),
+        paired_date: "2026-12-04 12:00:00".to_string(),
+        last_seen_ip: "192.168.1.9".to_string(),
+        ..Default::default()
+    });
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let snap = sample_snapshot(0);
+    let mut ctrl = MainWindowController::new(&cfg);
+    ctrl.set_paths(
+        PathBuf::from("C:\\Users\\Test\\Downloads"),
+        Some(PathBuf::from(
+            "C:\\Users\\Test\\AppData\\Local\\ShihabMehediIDM",
+        )),
+    );
+    let client_bounds = mhs_ui::RectF::new(0.0, 0.0, 1180.0, 760.0);
+    let mods = GridKeyModifiers::default();
+    let mut clip = MemoryClipboard::default();
+    let mut dl = DrawList::new();
+
+    // 1. AddDownload: type URL live + click Start Download footer button -> emits EngineCommand::AddDownload
+    ctrl.router.open(DialogId::AddDownload, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    for ch in "https://cdn.example.com/release.zip".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    let start_center = ctrl
+        .router
+        .find_hit_rect("add_start")
+        .expect("add_start button hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        start_center.x,
+        start_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(!ctrl.router.is_open(), "valid add_start closes modal");
+    assert_eq!(ctrl.pending_commands.len(), 1);
+    assert!(matches!(
+        ctrl.pending_commands[0],
+        EngineCommand::AddDownload(_)
+    ));
+    ctrl.pending_commands.clear();
+
+    // 2. Options: click tab 10 (Appearance), toggle scale, open SiteLogin sub-modal, accept sub-modal, then Cancel -> ZERO commands!
+    ctrl.router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let tab_rect = ctrl
+        .router
+        .find_hit_rect("tab_strip")
+        .expect("options tab strip hitbox");
+    // Click tab 1 ("Connection") using exact tab strip click + TabStrip hit
+    assert!(ctrl.handle_left_click_with_clipboard(
+        tab_rect.x + 125.0,
+        tab_rect.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let inc_center = ctrl
+        .router
+        .find_hit_rect("opt_conn_inc")
+        .expect("opt_conn_inc button on Connection tab")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        inc_center.x,
+        inc_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let prx_btn = ctrl
+        .router
+        .find_hit_rect("opt_sub:ProxyBypass")
+        .expect("ProxyBypass sub-modal button")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(prx_btn.x, prx_btn.y, mods, &cfg, &mut clip));
+    // Sub-modal input should be focused automatically: type PAC URL, press Escape closes ONLY sub-modal
+    for ch in "https://corp.example.com/proxy.pac".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    assert!(ctrl.handle_key_down_with_clipboard(0x1B, mods, false, &cfg, &mut clip));
+    assert!(
+        ctrl.router.is_open(),
+        "Escape inside sub-modal must close only sub-modal, keeping OptionsDialog open"
+    );
+    let cancel_center = ctrl
+        .router
+        .find_hit_rect("opt_cancel")
+        .expect("opt_cancel button")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        cancel_center.x,
+        cancel_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(!ctrl.router.is_open());
+    assert!(
+        ctrl.pending_commands.is_empty(),
+        "opt_cancel must discard draft edits with zero emitted UpdateConfig commands"
+    );
+
+    // 3. SpeedLimiter: Tab focus + Slider click/drag updates limit_input + Apply emits SetGlobalSpeedLimit
+    ctrl.router.open(DialogId::SpeedLimiter, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let slider_rect = ctrl
+        .router
+        .find_hit_rect("spd_limit_slider")
+        .expect("slider hitbox");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        slider_rect.x + slider_rect.width * 0.25,
+        slider_rect.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(ctrl.handle_mouse_move(
+        slider_rect.x + slider_rect.width * 0.50,
+        slider_rect.center().y
+    ));
+    assert!(ctrl.handle_left_up(
+        slider_rect.x + slider_rect.width * 0.50,
+        slider_rect.center().y
+    ));
+    let apply_center = ctrl
+        .router
+        .find_hit_rect("lim_apply")
+        .expect("lim_apply hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        apply_center.x,
+        apply_center.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::SetGlobalSpeedLimit { .. }]
+    ));
+    ctrl.pending_commands.clear();
+
+    // 4. Dropdown open & selection click + Tab focus cycling in SiteGrabber
+    ctrl.router.open(DialogId::SiteGrabber, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let before_focus = ctrl.router.focused_control_id().map(str::to_string);
+    assert!(ctrl.handle_key_down_with_clipboard(0x09, mods, false, &cfg, &mut clip));
+    let after_focus = ctrl.router.focused_control_id().map(str::to_string);
+    assert_ne!(before_focus, after_focus, "Tab key must cycle dialog focus");
+
+    let dd_rect = ctrl
+        .router
+        .find_hit_rect("grab_filter")
+        .expect("grab_filter dropdown hitbox");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        dd_rect.center().x,
+        dd_rect.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    // Click second dropdown option (~40 DIP below dropdown box)
+    assert!(ctrl.handle_left_click_with_clipboard(
+        dd_rect.center().x,
+        dd_rect.bottom() + 34.0,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    ctrl.router.close();
+
+    // 5. CompletionPopup: snooze action + Open records shell open request without spawning child in tests
+    let row = sample_row("done-comp", DownloadStatus::Completed, false);
+    ctrl.router
+        .open_completion_popup(CompletionPopupDialog::new(vec![row], &cfg));
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let snooze_btn = ctrl
+        .router
+        .find_hit_rect("comp_snooze")
+        .expect("comp_snooze button")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        snooze_btn.x,
+        snooze_btn.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let open_btn = ctrl
+        .router
+        .find_hit_rect("comp_open")
+        .expect("comp_open button")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(open_btn.x, open_btn.y, mods, &cfg, &mut clip));
+    assert!(!ctrl.router.is_open());
+    assert!(ctrl.last_shell_open_request.is_some());
+    assert!(
+        ctrl.pending_commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::UpdateConfig(_)))
+    );
+    ctrl.pending_commands.clear();
+
+    // 6. LanRemotePairing: Revoke button & Skip update button in AutoUpdater
+    ctrl.router.open(DialogId::LanRemotePairing, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let rev_btn = ctrl
+        .router
+        .find_hit_rect("rem_revoke:0")
+        .expect("rem_revoke:0 hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(rev_btn.x, rev_btn.y, mods, &cfg, &mut clip));
+    let rem_save = ctrl
+        .router
+        .find_hit_rect("rem_save")
+        .expect("rem_save hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(rem_save.x, rem_save.y, mods, &cfg, &mut clip));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::UpdateConfig(_)]
+    ));
+    ctrl.pending_commands.clear();
+
+    ctrl.router.open(DialogId::AutoUpdater, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let skip_btn = ctrl
+        .router
+        .find_hit_rect("upd_skip")
+        .expect("upd_skip hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(skip_btn.x, skip_btn.y, mods, &cfg, &mut clip));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::UpdateConfig(_)]
+    ));
+    ctrl.pending_commands.clear();
+
+    // 7. AddDownload invalid save_dir stays open on add_start click with ZERO emitted commands
+    ctrl.router.open_add_url_with_overrides(
+        &cfg,
+        "https://cdn.example.com/blocked.zip",
+        &PathBuf::from("C:\\Users\\Test\\Downloads"),
+        Some(r"C:\Windows\System32"),
+        None,
+    );
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let bad_start = ctrl
+        .router
+        .find_hit_rect("add_start")
+        .expect("add_start button hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(bad_start.x, bad_start.y, mods, &cfg, &mut clip));
+    assert!(
+        ctrl.router.is_open(),
+        "AddDownloadDialog must remain open when save directory is invalid/unsafe"
+    );
+    assert!(ctrl.pending_commands.is_empty());
+    ctrl.router.close();
+
+    // 8. ProgressDialog live unit toggle & TabStrip click + speed slider drag
+    let active_row = sample_row("prog-live", DownloadStatus::Downloading, false);
+    ctrl.router
+        .open(DialogId::Progress, &cfg, Some(&active_row));
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let unit_btn = ctrl
+        .router
+        .find_hit_rect("prog_unit_toggle")
+        .expect("prog_unit_toggle hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(unit_btn.x, unit_btn.y, mods, &cfg, &mut clip));
+    let prog_tabs = ctrl
+        .router
+        .find_hit_rect("tab_strip")
+        .expect("progress tab_strip hitbox");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        prog_tabs.x + 125.0,
+        prog_tabs.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    let prog_slider = ctrl
+        .router
+        .find_hit_rect("prog_speed_slider")
+        .expect("prog_speed_slider hitbox");
+    assert!(ctrl.handle_left_click_with_clipboard(
+        prog_slider.x + prog_slider.width * 0.4,
+        prog_slider.center().y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(ctrl.handle_left_up(
+        prog_slider.x + prog_slider.width * 0.4,
+        prog_slider.center().y
+    ));
+    let prog_close = ctrl
+        .router
+        .find_hit_rect("prog_close")
+        .expect("prog_close hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        prog_close.x,
+        prog_close.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    assert!(!ctrl.router.is_open());
+
+    // 9. OptionsDialog: open SiteLogin sub-modal, fill & confirm login_ok, switch to Appearance tab, bump scale & opt_ok -> emits UpdateConfig!
+    ctrl.router.open(DialogId::Options, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let opt_tabs = ctrl
+        .router
+        .find_hit_rect("tab_strip")
+        .expect("options tab_strip");
+    // Site Logins is tab index 5 (~5 * 100 DIP offset; press VK_RIGHT 5 times from tab 0? Actually click tab strip OR use TabStrip layout: tabs are >=88 wide + 4 gap = ~92-120px each)
+    // Click Appearance & Themes by navigating or clicking right arrow / direct click on SiteLogins
+    for _ in 0..5 {
+        // Focus is NOT on TabStrip? VK_RIGHT moves TabStrip when no input focused!
+        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    }
+    let add_login_btn = ctrl
+        .router
+        .find_hit_rect("opt_sub:SiteLogin")
+        .expect("opt_sub:SiteLogin on Site Logins tab")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(
+        add_login_btn.x,
+        add_login_btn.y,
+        mods,
+        &cfg,
+        &mut clip
+    ));
+    for ch in "dl.example.org".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    assert!(ctrl.handle_key_down_with_clipboard(0x09, mods, false, &cfg, &mut clip));
+    for ch in "alice".chars() {
+        assert!(ctrl.handle_char_with_clipboard(ch, &mut clip));
+    }
+    let login_ok = ctrl
+        .router
+        .find_hit_rect("login_ok")
+        .expect("login_ok hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(login_ok.x, login_ok.y, mods, &cfg, &mut clip));
+    assert!(
+        ctrl.router.is_open(),
+        "OptionsDialog stays open after login_ok"
+    );
+
+    // Advance from SiteLogins (5) to AppearanceThemes (9) -> 4 VK_RIGHT steps
+    for _ in 0..4 {
+        assert!(ctrl.handle_key_down_with_clipboard(0x27, mods, false, &cfg, &mut clip));
+    }
+    let scale_inc = ctrl
+        .router
+        .find_hit_rect("opt_scale_inc")
+        .expect("opt_scale_inc on AppearanceThemes tab")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(scale_inc.x, scale_inc.y, mods, &cfg, &mut clip));
+    let opt_ok = ctrl
+        .router
+        .find_hit_rect("opt_ok")
+        .expect("opt_ok hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(opt_ok.x, opt_ok.y, mods, &cfg, &mut clip));
+    assert!(!ctrl.router.is_open());
+    match ctrl.pending_commands.as_slice() {
+        [EngineCommand::UpdateConfig(updated)] => {
+            assert_eq!(updated.ui_scale_percent, cfg.ui_scale_percent + 25);
+            assert!(
+                updated
+                    .site_logins
+                    .iter()
+                    .any(|s| s.server_pattern == "dl.example.org" && s.user_name == "alice"),
+                "sub-modal SiteLogin must be persisted on OK/Apply"
+            );
+        }
+        other => panic!("expected UpdateConfig, got {other:?}"),
+    }
+    let _ = opt_tabs;
 }

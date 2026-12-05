@@ -162,12 +162,37 @@ struct DropWndInner {
 
 pub struct FloatingDropTarget {
     inner: Rc<RefCell<DropWndInner>>,
-    device: D2dDeviceManager,
-    target: HwndRenderTarget,
+    pending_drops: Arc<Mutex<Vec<DroppedTarget>>>,
+    draw_list: RefCell<DrawList>,
     brushes: RefCell<BrushCache>,
     fonts: RefCell<FontCache>,
-    draw_list: RefCell<DrawList>,
-    pending_drops: Arc<Mutex<Vec<DroppedTarget>>>,
+    target: HwndRenderTarget,
+    // Declared strictly AFTER `target`, `brushes`, and `fonts` so all Direct2D/DXGI/DirectWrite
+    // COM resources drop strictly before `CoUninitialize` and `OleUninitialize`.
+    device: D2dDeviceManager,
+    _ole_guard: super::OleInitGuard,
+}
+
+struct DropConstructGuard {
+    hwnd: HWND,
+    drop_registered: bool,
+    armed: bool,
+}
+
+impl Drop for DropConstructGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.hwnd.is_invalid() {
+            return;
+        }
+        if self.drop_registered {
+            unsafe {
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 impl FloatingDropTarget {
@@ -177,6 +202,9 @@ impl FloatingDropTarget {
         palette: ThemePaletteRuntime,
         prefer_warp: bool,
     ) -> MhsResult<Self> {
+        let ole_guard = super::OleInitGuard::initialize();
+        let device = D2dDeviceManager::new(prefer_warp)?;
+
         let hmod = unsafe { GetModuleHandleW(None) }
             .map_err(|e| MhsError::Internal(format!("GetModuleHandleW failed: {e}")))?;
         let hinstance = HINSTANCE::from(hmod);
@@ -220,6 +248,12 @@ impl FloatingDropTarget {
             MhsError::Internal(format!("CreateWindowExW FloatingDropTarget failed: {e}"))
         })?;
 
+        let mut rollback = DropConstructGuard {
+            hwnd,
+            drop_registered: false,
+            armed: true,
+        };
+
         unsafe {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 230, LWA_ALPHA);
         }
@@ -235,23 +269,30 @@ impl FloatingDropTarget {
         .into();
         if unsafe { RegisterDragDrop(hwnd, &drop_target) }.is_ok() {
             inner.borrow_mut().drop_registered = true;
+            rollback.drop_registered = true;
         }
 
-        let device = D2dDeviceManager::new(prefer_warp)?;
         let target =
             device.create_hwnd_target(hwnd, size_px as u32, size_px as u32, DEFAULT_DPI)?;
         let fonts = FontCache::from_device(&device);
+        rollback.armed = false;
+
         let me = Self {
             inner,
-            device,
-            target,
+            pending_drops,
+            draw_list: RefCell::new(DrawList::new()),
             brushes: RefCell::new(BrushCache::new()),
             fonts: RefCell::new(fonts),
-            draw_list: RefCell::new(DrawList::new()),
-            pending_drops,
+            target,
+            device,
+            _ole_guard: ole_guard,
         };
         let _ = me.render_frame(&palette);
         Ok(me)
+    }
+
+    pub fn is_ole_drop_registered(&self) -> bool {
+        self.inner.borrow().drop_registered
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -263,17 +304,15 @@ impl FloatingDropTarget {
         (st.x, st.y)
     }
 
+    pub fn prepare_visible(&mut self, visible: bool) -> (HWND, bool) {
+        let mut st = self.inner.borrow_mut();
+        st.state.visible = visible;
+        (st.hwnd, visible)
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
-        let hwnd = {
-            let mut st = self.inner.borrow_mut();
-            st.state.visible = visible;
-            st.hwnd
-        };
-        if !hwnd.is_invalid() {
-            unsafe {
-                let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-            }
-        }
+        let (hwnd, vis) = self.prepare_visible(visible);
+        show_drop_target_unlocked(hwnd, vis);
     }
 
     pub fn update_from_snapshot(
@@ -316,6 +355,14 @@ impl FloatingDropTarget {
         )?;
         let _ = self.target.end_draw_and_present(0)?;
         Ok(())
+    }
+}
+
+pub fn show_drop_target_unlocked(hwnd: HWND, visible: bool) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
     }
 }
 

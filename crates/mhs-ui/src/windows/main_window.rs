@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,17 +22,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostMessageW, PostQuitMessage, SW_RESTORE, SetForegroundWindow, SetTimer,
-    ShowWindow, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER,
+    KillTimer, PostMessageW, PostQuitMessage, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow, WM_CHAR, WM_CLIPBOARDUPDATE,
+    WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
 };
+use windows::core::{PCWSTR, w};
 
-use super::drop_target::{DropTargetState, FloatingDropTarget};
+use super::drop_target::{DropTargetState, FloatingDropTarget, show_drop_target_unlocked};
 use super::properties_about::CompletionPopupDialog;
-use super::tray::{TrayIconController, TrayIconState, TrayMenuCommand};
-use super::{DialogId, UiRouter, WM_APP_SNAPSHOT, WM_APP_TRAY, format_bytes_compact};
+use super::tray::{
+    TrayIconController, TrayIconSnapshot, TrayIconState, TrayMenuCommand,
+    apply_tray_tooltip_unlocked, ensure_tray_added_unlocked, show_tray_balloon_unlocked,
+    show_tray_context_menu_unlocked,
+};
+use super::{
+    DialogId, ModalInteractionOutcome, UiRouter, WM_APP_SNAPSHOT, WM_APP_TRAY, format_bytes_compact,
+};
 use crate::chrome_window::{
     ChromeAction, ChromeWindow, ChromeWindowConfig, DEFAULT_CAPTION_HEIGHT_DIP, RectPx,
 };
@@ -153,6 +161,8 @@ pub struct MainWindowController {
     pub status_message: String,
     pub completion_coalescer: CompletionCoalescer,
     pub pending_commands: Vec<EngineCommand>,
+    pub last_shell_open_request: Option<PathBuf>,
+    pending_shell_open: Option<PathBuf>,
     downloads_root: PathBuf,
     layout_engine: TaffyLayoutEngine,
     layout_nodes: Option<MainLayoutNodes>,
@@ -209,6 +219,8 @@ impl MainWindowController {
             status_message: "Ready".to_string(),
             completion_coalescer: CompletionCoalescer::default(),
             pending_commands: Vec::new(),
+            last_shell_open_request: None,
+            pending_shell_open: None,
             downloads_root,
             layout_engine: TaffyLayoutEngine::with_capacity(16),
             layout_nodes: None,
@@ -219,7 +231,28 @@ impl MainWindowController {
     }
 
     pub fn set_downloads_root(&mut self, root: PathBuf) {
-        self.downloads_root = root;
+        self.downloads_root = root.clone();
+        self.router.set_paths(root, None);
+    }
+
+    pub fn set_paths(&mut self, downloads_root: PathBuf, base_dir: Option<PathBuf>) {
+        self.downloads_root = downloads_root.clone();
+        self.router.set_paths(downloads_root, base_dir);
+    }
+
+    pub fn take_pending_shell_open(&mut self) -> Option<PathBuf> {
+        self.pending_shell_open.take()
+    }
+
+    fn apply_modal_outcome(&mut self, out: ModalInteractionOutcome) -> bool {
+        if !out.commands.is_empty() {
+            self.pending_commands.extend(out.commands);
+        }
+        if let Some(req) = out.open_file_request.or(out.open_folder_request) {
+            self.last_shell_open_request = Some(req.clone());
+            self.pending_shell_open = Some(req);
+        }
+        out.needs_render || out.closed
     }
 
     #[inline]
@@ -834,7 +867,7 @@ impl MainWindowController {
 
     pub fn handle_mouse_move(&mut self, x: f32, y: f32) -> bool {
         if self.router.is_open() {
-            return false;
+            return self.router.handle_mouse_move(x, y);
         }
         let rib_hit = self.ribbon.hit_test(x, y);
         self.ribbon.set_hovered(rib_hit);
@@ -865,48 +898,66 @@ impl MainWindowController {
         rib_hit.is_some() || side_hit.is_some() || tb_hit.is_some() || grid_hit.is_some()
     }
 
+    pub fn handle_left_up(&mut self, x: f32, y: f32) -> bool {
+        if self.router.is_open() {
+            return self.router.handle_left_up(x, y);
+        }
+        false
+    }
+
     pub fn handle_left_click(
         &mut self,
         x: f32,
         y: f32,
         modifiers: GridKeyModifiers,
         cfg: &AppConfig,
-    ) {
+    ) -> bool {
+        let mut clip = Win32Clipboard;
+        self.handle_left_click_with_clipboard(x, y, modifiers, cfg, &mut clip)
+    }
+
+    pub fn handle_left_click_with_clipboard(
+        &mut self,
+        x: f32,
+        y: f32,
+        modifiers: GridKeyModifiers,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> bool {
         if self.router.is_open() {
-            if !self.router.last_bounds().contains(x, y) {
-                self.router.close();
-            }
-            return;
+            let out = self.router.handle_left_click(x, y, cfg, clipboard);
+            return self.apply_modal_outcome(out);
         }
 
         if let Some(hit) = self.ribbon.hit_test(x, y) {
             self.search_input.set_focused(false);
             self.handle_ribbon_hit(hit, cfg);
-            return;
+            return true;
         }
         self.ribbon.close_dropdown();
 
         if self.rects.search_box.contains(x, y) {
             self.search_input.set_focused(true);
-            return;
+            return true;
         }
+        let search_was_focused = self.search_input.focused();
         self.search_input.set_focused(false);
 
         if self.rects.unit_btn.contains(x, y) {
             self.toggle_speed_unit();
-            return;
+            return true;
         }
         if self.rects.batch_btn.contains(x, y) {
             self.router.open(DialogId::BatchDownload, cfg, None);
-            return;
+            return true;
         }
         if self.rects.grabber_btn.contains(x, y) {
             self.router.open(DialogId::SiteGrabber, cfg, None);
-            return;
+            return true;
         }
         if self.rects.diag_btn.contains(x, y) {
             self.router.open(DialogId::NetworkDiagnostics, cfg, None);
-            return;
+            return true;
         }
 
         if let Some(side_hit) = self.sidebar.hit_test(x, y) {
@@ -918,7 +969,7 @@ impl MainWindowController {
                     self.router.open(DialogId::SpeedLimiter, cfg, None);
                 }
             }
-            return;
+            return true;
         }
 
         if let Some(grid_hit) = self
@@ -935,12 +986,14 @@ impl MainWindowController {
                 }
                 GridHitTarget::ColumnDivider(_) => {}
             }
+            return true;
         }
+        search_was_focused
     }
 
-    pub fn handle_double_click(&mut self, x: f32, y: f32, cfg: &AppConfig) {
+    pub fn handle_double_click(&mut self, x: f32, y: f32, cfg: &AppConfig) -> bool {
         if self.router.is_open() {
-            return;
+            return false;
         }
         if let Some(GridHitTarget::Row(vis_row)) =
             self.grid
@@ -949,18 +1002,21 @@ impl MainWindowController {
             && let Some(row) = self.filtered_rows.get(data_idx).cloned()
         {
             self.router.open(DialogId::Progress, cfg, Some(&row));
+            return true;
         }
+        false
     }
 
-    pub fn handle_wheel(&mut self, delta_lines: f32) {
+    pub fn handle_wheel(&mut self, delta_lines: f32) -> bool {
         if self.router.is_open() {
-            return;
+            return self.router.handle_wheel(delta_lines);
         }
         self.grid.scroll_by(
             -delta_lines * self.grid.row_height() * 3.0,
             self.filtered_rows.len(),
             self.rects.grid,
         );
+        true
     }
 
     pub fn handle_key_down(
@@ -969,6 +1025,18 @@ impl MainWindowController {
         modifiers: GridKeyModifiers,
         shift_down: bool,
         cfg: &AppConfig,
+    ) -> bool {
+        let mut clip = Win32Clipboard;
+        self.handle_key_down_with_clipboard(vk, modifiers, shift_down, cfg, &mut clip)
+    }
+
+    pub fn handle_key_down_with_clipboard(
+        &mut self,
+        vk: u16,
+        modifiers: GridKeyModifiers,
+        shift_down: bool,
+        cfg: &AppConfig,
+        clipboard: &mut dyn ClipboardBackend,
     ) -> bool {
         const VK_RETURN: u16 = 0x0D;
         const VK_ESCAPE: u16 = 0x1B;
@@ -989,22 +1057,13 @@ impl MainWindowController {
         const VK_X: u16 = 0x58;
 
         if self.router.is_open() {
-            if vk == VK_ESCAPE {
-                self.router.close();
-                return true;
-            }
-            if vk == VK_RETURN
-                && let Some(cmds) = self.router.try_accept_default(cfg)
-            {
-                self.pending_commands.extend(cmds);
-                self.router.close();
-                return true;
-            }
-            return false;
+            let out = self
+                .router
+                .handle_key_down(vk, modifiers.ctrl, shift_down, cfg, clipboard);
+            return self.apply_modal_outcome(out);
         }
 
         if self.search_input.focused() {
-            let mut clip = Win32Clipboard;
             let key = match vk {
                 VK_LEFT => Some(TextInputKey::Left),
                 VK_RIGHT => Some(TextInputKey::Right),
@@ -1023,7 +1082,7 @@ impl MainWindowController {
                 _ => None,
             };
             if let Some(k) = key {
-                return self.search_input.handle_key(k, shift_down, &mut clip);
+                return self.search_input.handle_key(k, shift_down, clipboard);
             }
         }
 
@@ -1102,11 +1161,23 @@ impl MainWindowController {
     }
 
     pub fn handle_char(&mut self, ch: char) -> bool {
+        let mut clip = Win32Clipboard;
+        self.handle_char_with_clipboard(ch, &mut clip)
+    }
+
+    pub fn handle_char_with_clipboard(
+        &mut self,
+        ch: char,
+        clipboard: &mut dyn ClipboardBackend,
+    ) -> bool {
+        if self.router.is_open() {
+            let out = self.router.handle_char(ch, clipboard);
+            return out.needs_render;
+        }
         if self.search_input.focused() && !ch.is_control() {
-            let mut clip = Win32Clipboard;
             return self
                 .search_input
-                .handle_key(TextInputKey::Char(ch), false, &mut clip);
+                .handle_key(TextInputKey::Char(ch), false, clipboard);
         }
         false
     }
@@ -1140,16 +1211,37 @@ impl Default for MainWindowConfig {
     }
 }
 
+enum DeferredWin32Op {
+    ShowWindow {
+        hwnd: HWND,
+        cmd: SHOW_WINDOW_CMD,
+        foreground: bool,
+    },
+    DropTargetVisible {
+        hwnd: HWND,
+        visible: bool,
+    },
+    TrayEnsureAdded,
+    TrayTooltip(TrayIconSnapshot),
+    TrayBalloon {
+        snap: TrayIconSnapshot,
+        title: String,
+        body: String,
+        is_error: bool,
+    },
+    TrayContextMenu(TrayIconSnapshot),
+    ShellOpenPath(PathBuf),
+    PostQuit,
+    Invalidate(HWND),
+}
+
 struct MainWindowInner {
     hwnd: HWND,
+    live_hwnd: Arc<Mutex<isize>>,
     palette: ThemePaletteRuntime,
     controller: MainWindowController,
     latest_snapshot: Arc<UiSnapshot>,
     latest_config: Arc<AppConfig>,
-    device: D2dDeviceManager,
-    target: HwndRenderTarget,
-    brushes: BrushCache,
-    fonts: FontCache,
     draw_list: DrawList,
     tray: Option<TrayIconController>,
     drop_target: Option<FloatingDropTarget>,
@@ -1159,7 +1251,46 @@ struct MainWindowInner {
     ole_drop_registered: bool,
     timer_running: bool,
     coalesce_timer_running: bool,
+    needs_render: bool,
     exit_requested: bool,
+    // Strictly ordered BEFORE `device` and `_ole_guard` so D2D/DXGI/DirectWrite COM interfaces
+    // release completely before the D3D11/D2D device and `OleUninitialize`.
+    brushes: BrushCache,
+    fonts: FontCache,
+    target: HwndRenderTarget,
+    device: D2dDeviceManager,
+    _ole_guard: super::OleInitGuard,
+}
+
+struct MainWindowCleanupGuard {
+    hwnd: HWND,
+    clipboard_registered: bool,
+    hotkey_registered: bool,
+    ole_drop_registered: bool,
+    armed: bool,
+}
+
+impl Drop for MainWindowCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.hwnd.is_invalid() {
+            return;
+        }
+        if self.clipboard_registered {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+        }
+        if self.hotkey_registered {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), GLOBAL_HOTKEY_ID);
+            }
+        }
+        if self.ole_drop_registered {
+            unsafe {
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+        }
+    }
 }
 
 /// Real Win32 borderless DWM + Direct2D 1.1 desktop main window hosting all widgets, tray icon,
@@ -1175,6 +1306,8 @@ impl MainWindow {
         app_cfg: &AppConfig,
         palette: ThemePaletteRuntime,
     ) -> MhsResult<Self> {
+        let ole_guard = super::OleInitGuard::initialize();
+        let device = D2dDeviceManager::new(config.prefer_warp)?;
         let actually_visible = config.visible && !config.start_minimized;
         let chrome_cfg = ChromeWindowConfig {
             title: config.title,
@@ -1188,9 +1321,15 @@ impl MainWindow {
         };
         let mut chrome = ChromeWindow::new(chrome_cfg, palette.clone())?;
         let hwnd = chrome.hwnd();
+        let mut rollback = MainWindowCleanupGuard {
+            hwnd,
+            clipboard_registered: false,
+            hotkey_registered: false,
+            ole_drop_registered: false,
+            armed: true,
+        };
 
         let (client_w, client_h, dpi) = chrome.client_size_and_dpi();
-        let device = D2dDeviceManager::new(config.prefer_warp)?;
         let target = device.create_hwnd_target(hwnd, client_w, client_h, dpi)?;
         let fonts = FontCache::from_device(&device);
         let brushes = BrushCache::new();
@@ -1201,7 +1340,7 @@ impl MainWindow {
         } else {
             None
         };
-        let drop_target = if config.enable_drop_target {
+        let mut drop_target = if config.enable_drop_target {
             let mut dt = FloatingDropTarget::new(
                 app_cfg.drop_target_x,
                 app_cfg.drop_target_y,
@@ -1213,8 +1352,10 @@ impl MainWindow {
         } else {
             None
         };
+        let _ = &mut drop_target;
 
         let clipboard_registered = unsafe { AddClipboardFormatListener(hwnd).is_ok() };
+        rollback.clipboard_registered = clipboard_registered;
         let hotkey_registered = if let Some((mods, vk)) =
             parse_hotkey_spec(&app_cfg.global_hotkey_spec)
         {
@@ -1222,6 +1363,7 @@ impl MainWindow {
         } else {
             false
         };
+        rollback.hotkey_registered = hotkey_registered;
 
         let dropped_inbox = Arc::new(Mutex::new(Vec::new()));
         let inbox_cb = Arc::clone(&dropped_inbox);
@@ -1233,20 +1375,21 @@ impl MainWindow {
         }))
         .into();
         let ole_drop_registered = unsafe { RegisterDragDrop(hwnd, &ole_target) }.is_ok();
+        rollback.ole_drop_registered = ole_drop_registered;
 
         let mut controller = MainWindowController::new(app_cfg);
         controller.set_window_visibility(actually_visible, config.start_minimized);
 
+        rollback.armed = false;
+        let live_hwnd = Arc::new(Mutex::new(hwnd.0 as isize));
+
         let inner = Rc::new(RefCell::new(MainWindowInner {
             hwnd,
+            live_hwnd,
             palette,
             controller,
             latest_snapshot: Arc::new(UiSnapshot::default()),
             latest_config: Arc::new(app_cfg.clone()),
-            device,
-            target,
-            brushes,
-            fonts,
             draw_list,
             tray,
             drop_target,
@@ -1256,18 +1399,31 @@ impl MainWindow {
             ole_drop_registered,
             timer_running: false,
             coalesce_timer_running: false,
+            needs_render: actually_visible,
             exit_requested: false,
+            brushes,
+            fonts,
+            target,
+            device,
+            _ole_guard: ole_guard,
         }));
 
         let weak_inner: Weak<RefCell<MainWindowInner>> = Rc::downgrade(&inner);
-        let chrome_actions_source = chrome.hwnd();
-        let _ = chrome_actions_source;
         chrome.set_message_hook(Some(Rc::new(move |msg_hwnd, msg, wparam, lparam| {
             let strong = weak_inner.upgrade()?;
-            let Ok(mut st) = strong.try_borrow_mut() else {
-                return None;
+            let (result, ops) = {
+                let Ok(mut st) = strong.try_borrow_mut() else {
+                    return None;
+                };
+                let mut ops = Vec::new();
+                let res = st.handle_win32_message(msg_hwnd, msg, wparam, lparam, &mut ops);
+                (res, ops)
             };
-            st.handle_win32_message(msg_hwnd, msg, wparam, lparam)
+            // `RefMut<MainWindowInner>` is completely dropped BEFORE any synchronous/nested Win32 calls.
+            if !ops.is_empty() {
+                execute_deferred_win32_ops(&strong, ops);
+            }
+            result
         })));
 
         Ok(Self { inner, chrome })
@@ -1275,6 +1431,27 @@ impl MainWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.chrome.hwnd()
+    }
+
+    pub fn live_hwnd_handle(&self) -> Arc<Mutex<isize>> {
+        Arc::clone(&self.inner.borrow().live_hwnd)
+    }
+
+    pub fn is_ole_drop_registered(&self) -> bool {
+        self.inner.borrow().ole_drop_registered
+    }
+
+    pub fn needs_render(&self) -> bool {
+        self.inner.borrow().needs_render
+    }
+
+    pub fn should_present_frame(&self) -> bool {
+        let st = self.inner.borrow();
+        st.needs_render && st.controller.visible && !st.controller.minimized
+    }
+
+    pub fn mark_needs_render(&mut self) {
+        self.inner.borrow_mut().needs_render = true;
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1295,30 +1472,107 @@ impl MainWindow {
 
     pub fn apply_theme(&mut self, palette: ThemePaletteRuntime) {
         self.chrome.apply_theme(palette.clone());
-        let mut st = self.inner.borrow_mut();
-        st.palette = palette.clone();
-        if let Some(ref dt) = st.drop_target {
-            let _ = dt.render_frame(&palette);
-        }
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.palette = palette.clone();
+            st.needs_render = true;
+            if let Some(ref dt) = st.drop_target {
+                let _ = dt.render_frame(&palette);
+            }
+            st.hwnd
+        };
         unsafe {
-            let _ = InvalidateRect(Some(st.hwnd), None, false);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
 
     pub fn open_dialog(&mut self, id: DialogId, cfg: &AppConfig, row: Option<&DownloadRowView>) {
-        self.inner.borrow_mut().controller.router.open(id, cfg, row);
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.controller.router.open(id, cfg, row);
+            st.needs_render = true;
+            st.hwnd
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 
     pub fn open_add_url(&mut self, url: &str, cfg: &AppConfig) {
+        self.open_add_url_with_overrides(url, None, None, cfg, None);
+    }
+
+    pub fn set_paths(&mut self, cfg: &AppConfig, base_dir: Option<&Path>) {
         let mut st = self.inner.borrow_mut();
         let root = default_downloads_root(cfg);
-        st.controller.router.open_add_url_prefilled(cfg, url, &root);
+        st.controller
+            .set_paths(root, base_dir.map(Path::to_path_buf));
+    }
+
+    pub fn open_add_url_with_overrides(
+        &mut self,
+        url: &str,
+        save_dir: Option<&str>,
+        file_name: Option<&str>,
+        cfg: &AppConfig,
+        base_dir: Option<&Path>,
+    ) {
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            let root = default_downloads_root(cfg);
+            if let Some(dir) = base_dir {
+                st.controller
+                    .set_paths(root.clone(), Some(dir.to_path_buf()));
+            }
+            st.controller
+                .router
+                .open_add_url_with_overrides(cfg, url, &root, save_dir, file_name);
+            st.needs_render = true;
+            st.hwnd
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 
     pub fn set_snapshot_and_config(&mut self, snapshot: Arc<UiSnapshot>, cfg: Arc<AppConfig>) {
         let mut st = self.inner.borrow_mut();
         st.latest_snapshot = snapshot;
         st.latest_config = cfg;
+    }
+
+    /// Syncs controller, tray tooltip, floating drop target, and timer policy from `snapshot` + `cfg`
+    /// without automatically presenting Direct2D frames while hidden or minimized.
+    pub fn sync_snapshot_state(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
+        let (tray_tip, shell_open) = {
+            let mut st_guard = self.inner.borrow_mut();
+            let st = &mut *st_guard;
+            st.latest_snapshot = Arc::new(snapshot.clone());
+            st.latest_config = Arc::new(cfg.clone());
+            let dir = st.controller.sync_from_snapshot(snapshot, cfg);
+            let main_vis = st.controller.visible && !st.controller.minimized;
+            let dt_vis = st.drop_target.is_some() && cfg.show_floating_drop_target;
+            let unit = st.controller.speed_unit;
+            let tip = if let Some(ref mut tray) = st.tray {
+                tray.state.main_window_visible = main_vis;
+                tray.state.drop_target_visible = dt_vis;
+                tray.prepare_tooltip_update(snapshot, unit)
+            } else {
+                None
+            };
+            if let Some(ref mut dt) = st.drop_target {
+                dt.update_from_snapshot(snapshot, unit, &st.palette);
+            }
+            st.apply_timer_directive(dir);
+            st.needs_render = true;
+            (tip, st.controller.take_pending_shell_open())
+        };
+        if let Some(tip_snap) = tray_tip {
+            apply_tray_tooltip_unlocked(&tip_snap);
+        }
+        if let Some(path) = shell_open {
+            open_shell_path_unlocked(&path);
+        }
     }
 
     pub fn drain_engine_commands(&mut self) -> Vec<EngineCommand> {
@@ -1335,28 +1589,35 @@ impl MainWindow {
     }
 
     pub fn snapshot_wakeup_hook(&self) -> mhs_app::SnapshotWakeupHook {
-        let hwnd_raw = self.hwnd().0 as isize;
-        Arc::new(move |_gen| unsafe {
-            let hwnd = HWND(hwnd_raw as *mut c_void);
-            if !hwnd.is_invalid() {
-                let _ = PostMessageW(Some(hwnd), WM_APP_SNAPSHOT, WPARAM(0), LPARAM(0));
+        let live_hwnd = Arc::clone(&self.inner.borrow().live_hwnd);
+        Arc::new(move |_gen| {
+            if let Ok(guard) = live_hwnd.lock()
+                && *guard != 0
+            {
+                unsafe {
+                    let hwnd = HWND(*guard as *mut c_void);
+                    if !hwnd.is_invalid() {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_SNAPSHOT, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         })
     }
 
     pub fn show_and_activate(&mut self) {
         let hwnd = self.hwnd();
+        {
+            let mut st = self.inner.borrow_mut();
+            let directive = st.controller.set_window_visibility(true, false);
+            st.apply_timer_directive(directive);
+            st.needs_render = true;
+        }
         self.chrome.set_visible(true);
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        let directive = self
-            .inner
-            .borrow_mut()
-            .controller
-            .set_window_visibility(true, false);
-        self.inner.borrow_mut().apply_timer_directive(directive);
     }
 
     pub fn handle_chrome_actions(&mut self) {
@@ -1364,114 +1625,157 @@ impl MainWindow {
         if actions.is_empty() {
             return;
         }
-        let mut st = self.inner.borrow_mut();
-        for action in actions {
-            match action {
-                ChromeAction::BackgroundMinimize => {
-                    self.chrome.set_visible(false);
-                    let dir = st.controller.set_window_visibility(false, false);
-                    st.apply_timer_directive(dir);
-                    let show_dt = st.latest_config.show_floating_drop_target;
-                    if let Some(ref mut dt) = st.drop_target {
-                        dt.set_visible(show_dt);
-                    }
-                }
-                ChromeAction::Minimize => {
-                    let dir = st.controller.set_window_visibility(true, true);
-                    st.apply_timer_directive(dir);
-                }
-                ChromeAction::MaximizeRestore => {
-                    let dir = st.controller.set_window_visibility(true, false);
-                    st.apply_timer_directive(dir);
-                    unsafe {
-                        let _ = InvalidateRect(Some(st.hwnd), None, false);
-                    }
-                }
-                ChromeAction::Close => {
-                    if st.latest_config.close_to_tray && st.tray.is_some() {
-                        self.chrome.set_visible(false);
+        let mut ops = Vec::new();
+        let mut resize_to: Option<(u32, u32, f32)> = None;
+        let mut set_chrome_visible: Option<bool> = None;
+
+        {
+            let mut st = self.inner.borrow_mut();
+            for action in actions {
+                match action {
+                    ChromeAction::BackgroundMinimize => {
+                        set_chrome_visible = Some(false);
                         let dir = st.controller.set_window_visibility(false, false);
                         st.apply_timer_directive(dir);
-                        if let Some(ref mut tray) = st.tray {
-                            tray.show_balloon(
-                                "MHS Download Manager",
-                                "Running in the background system tray.",
-                                false,
-                            );
-                        }
-                    } else {
-                        st.exit_requested = true;
-                        unsafe {
-                            PostQuitMessage(0);
+                        let show_dt = st.latest_config.show_floating_drop_target;
+                        if let Some(ref mut dt) = st.drop_target {
+                            let (dt_hwnd, dt_vis) = dt.prepare_visible(show_dt);
+                            ops.push(DeferredWin32Op::DropTargetVisible {
+                                hwnd: dt_hwnd,
+                                visible: dt_vis,
+                            });
                         }
                     }
-                }
-                ChromeAction::DpiChanged { .. } | ChromeAction::Resized { .. } => {
-                    let (w, h, dpi) = self.chrome.client_size_and_dpi();
-                    if st.target.width() != w
-                        || st.target.height() != h
-                        || (st.target.dpi() - dpi).abs() > 0.5
-                    {
-                        let _ = st.target.resize(w, h, dpi);
+                    ChromeAction::Minimize => {
+                        let dir = st.controller.set_window_visibility(true, true);
+                        st.apply_timer_directive(dir);
+                    }
+                    ChromeAction::MaximizeRestore => {
+                        let dir = st.controller.set_window_visibility(true, false);
+                        st.apply_timer_directive(dir);
+                        st.needs_render = true;
+                        ops.push(DeferredWin32Op::Invalidate(st.hwnd));
+                    }
+                    ChromeAction::Close => {
+                        if st.latest_config.close_to_tray && st.tray.is_some() {
+                            set_chrome_visible = Some(false);
+                            let dir = st.controller.set_window_visibility(false, false);
+                            st.apply_timer_directive(dir);
+                            if let Some(ref mut tray) = st.tray
+                                && let Some(snap) = tray.prepare_balloon(
+                                    "MHS Download Manager",
+                                    "Running in the background system tray.",
+                                )
+                            {
+                                ops.push(DeferredWin32Op::TrayBalloon {
+                                    snap,
+                                    title: "MHS Download Manager".to_string(),
+                                    body: "Running in the background system tray.".to_string(),
+                                    is_error: false,
+                                });
+                            }
+                        } else {
+                            st.exit_requested = true;
+                            ops.push(DeferredWin32Op::PostQuit);
+                        }
+                    }
+                    ChromeAction::DpiChanged { .. } | ChromeAction::Resized { .. } => {
+                        let (w, h, dpi) = self.chrome.client_size_and_dpi();
+                        resize_to = Some((w, h, dpi));
+                        st.needs_render = true;
                     }
                 }
             }
+            if let Some((w, h, dpi)) = resize_to
+                && (st.target.width() != w
+                    || st.target.height() != h
+                    || (st.target.dpi() - dpi).abs() > 0.5)
+            {
+                let _ = st.target.resize(w, h, dpi);
+            }
         }
+
+        if let Some(vis) = set_chrome_visible {
+            self.chrome.set_visible(vis);
+        }
+        execute_deferred_win32_ops(&self.inner, ops);
     }
 
     pub fn render_frame(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) -> MhsResult<()> {
         let (w, h, dpi) = self.chrome.client_size_and_dpi();
-        let mut st = self.inner.borrow_mut();
-        st.render_snapshot(snapshot, cfg, &self.chrome, w, h, dpi)
+        let (res, tray_tip) = {
+            let mut st = self.inner.borrow_mut();
+            let mut tip = None;
+            let res = st.render_snapshot(snapshot, cfg, &self.chrome, w, h, dpi, &mut tip);
+            (res, tip)
+        };
+        if let Some(snap) = tray_tip {
+            apply_tray_tooltip_unlocked(&snap);
+        }
+        res
     }
 
     pub fn render_latest(&mut self) -> MhsResult<()> {
         let (w, h, dpi) = self.chrome.client_size_and_dpi();
-        let mut st = self.inner.borrow_mut();
-        let snap = Arc::clone(&st.latest_snapshot);
-        let cfg = Arc::clone(&st.latest_config);
-        st.render_snapshot(&snap, &cfg, &self.chrome, w, h, dpi)
+        let (res, tray_tip) = {
+            let mut st = self.inner.borrow_mut();
+            let snap = Arc::clone(&st.latest_snapshot);
+            let cfg = Arc::clone(&st.latest_config);
+            let mut tip = None;
+            let res = st.render_snapshot(&snap, &cfg, &self.chrome, w, h, dpi, &mut tip);
+            (res, tip)
+        };
+        if let Some(snap) = tray_tip {
+            apply_tray_tooltip_unlocked(&snap);
+        }
+        res
     }
 }
 
 impl Drop for MainWindow {
     fn drop(&mut self) {
         self.chrome.set_message_hook(None);
-        let mut st = self.inner.borrow_mut();
-        let hwnd = st.hwnd;
-        if st.timer_running && !hwnd.is_invalid() {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), REPAINT_TIMER_ID);
+        let (old_tray, old_drop) = {
+            let mut st = self.inner.borrow_mut();
+            if let Ok(mut guard) = st.live_hwnd.lock() {
+                *guard = 0;
             }
-            st.timer_running = false;
-        }
-        if st.coalesce_timer_running && !hwnd.is_invalid() {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), COMPLETION_COALESCE_TIMER_ID);
+            let hwnd = st.hwnd;
+            if st.timer_running && !hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), REPAINT_TIMER_ID);
+                }
+                st.timer_running = false;
             }
-            st.coalesce_timer_running = false;
-        }
-        if st.clipboard_registered && !hwnd.is_invalid() {
-            unsafe {
-                let _ = RemoveClipboardFormatListener(hwnd);
+            if st.coalesce_timer_running && !hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), COMPLETION_COALESCE_TIMER_ID);
+                }
+                st.coalesce_timer_running = false;
             }
-            st.clipboard_registered = false;
-        }
-        if st.hotkey_registered && !hwnd.is_invalid() {
-            unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), GLOBAL_HOTKEY_ID);
+            if st.clipboard_registered && !hwnd.is_invalid() {
+                unsafe {
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                }
+                st.clipboard_registered = false;
             }
-            st.hotkey_registered = false;
-        }
-        if st.ole_drop_registered && !hwnd.is_invalid() {
-            unsafe {
-                let _ = RevokeDragDrop(hwnd);
+            if st.hotkey_registered && !hwnd.is_invalid() {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), GLOBAL_HOTKEY_ID);
+                }
+                st.hotkey_registered = false;
             }
-            st.ole_drop_registered = false;
-        }
-        st.tray = None;
-        st.drop_target = None;
-        st.brushes.clear();
+            if st.ole_drop_registered && !hwnd.is_invalid() {
+                unsafe {
+                    let _ = RevokeDragDrop(hwnd);
+                }
+                st.ole_drop_registered = false;
+            }
+            st.brushes.clear();
+            (st.tray.take(), st.drop_target.take())
+        };
+        drop(old_tray);
+        drop(old_drop);
     }
 }
 
@@ -1485,6 +1789,7 @@ impl MainWindowInner {
         if !incoming.is_empty() {
             let cfg = Arc::clone(&self.latest_config);
             self.controller.handle_dropped_targets(incoming, &cfg);
+            self.needs_render = true;
         }
     }
 
@@ -1532,6 +1837,7 @@ impl MainWindowInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_snapshot(
         &mut self,
         snapshot: &UiSnapshot,
@@ -1540,6 +1846,7 @@ impl MainWindowInner {
         client_w: u32,
         client_h: u32,
         dpi: f32,
+        tray_tip_out: &mut Option<TrayIconSnapshot>,
     ) -> MhsResult<()> {
         let directive = self.controller.sync_from_snapshot(snapshot, cfg);
         self.apply_timer_directive(directive);
@@ -1550,7 +1857,7 @@ impl MainWindowInner {
                 .drop_target
                 .as_ref()
                 .is_some_and(|_dt| cfg.show_floating_drop_target);
-            tray.update_from_snapshot(snapshot, self.controller.speed_unit);
+            *tray_tip_out = tray.prepare_tooltip_update(snapshot, self.controller.speed_unit);
         }
         if let Some(ref mut dt) = self.drop_target {
             dt.update_from_snapshot(snapshot, self.controller.speed_unit, &self.palette);
@@ -1606,6 +1913,7 @@ impl MainWindowInner {
                 .device
                 .create_hwnd_target(self.hwnd, client_w, client_h, dpi)?;
         }
+        self.needs_render = false;
         Ok(())
     }
 
@@ -1615,10 +1923,12 @@ impl MainWindowInner {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
+        ops: &mut Vec<DeferredWin32Op>,
     ) -> Option<LRESULT> {
         if let Some(ref mut tray) = self.tray
             && tray.handle_taskbar_created(msg)
         {
+            ops.push(DeferredWin32Op::TrayEnsureAdded);
             return Some(LRESULT(0));
         }
 
@@ -1629,6 +1939,7 @@ impl MainWindowInner {
                     let _ = BeginPaint(hwnd, &mut ps);
                     let _ = EndPaint(hwnd, &ps);
                 }
+                self.needs_render = true;
                 None
             }
             WM_SIZE => {
@@ -1638,6 +1949,9 @@ impl MainWindowInner {
                     .controller
                     .set_window_visibility(self.controller.visible, minimized);
                 self.apply_timer_directive(dir);
+                if !minimized && self.controller.visible {
+                    self.needs_render = true;
+                }
                 None
             }
             WM_TIMER => {
@@ -1645,9 +1959,8 @@ impl MainWindowInner {
                     if !self.controller.should_run_repaint_timer() {
                         self.apply_timer_directive(RepaintTimerDirective::Stop);
                     } else {
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        self.needs_render = true;
+                        ops.push(DeferredWin32Op::Invalidate(hwnd));
                     }
                     Some(LRESULT(0))
                 } else if wparam.0 == COMPLETION_COALESCE_TIMER_ID {
@@ -1657,9 +1970,8 @@ impl MainWindowInner {
                         .poll_completion_coalesce(&cfg, Instant::now())
                         .is_some()
                     {
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        self.needs_render = true;
+                        ops.push(DeferredWin32Op::Invalidate(hwnd));
                     }
                     self.sync_coalesce_timer();
                     Some(LRESULT(0))
@@ -1673,30 +1985,34 @@ impl MainWindowInner {
                 let snap = Arc::clone(&self.latest_snapshot);
                 let dir = self.controller.sync_from_snapshot(&snap, &cfg);
                 self.apply_timer_directive(dir);
+                if let Some(ref mut tray) = self.tray
+                    && let Some(tip) =
+                        tray.prepare_tooltip_update(&snap, self.controller.speed_unit)
+                {
+                    ops.push(DeferredWin32Op::TrayTooltip(tip));
+                }
+                self.needs_render = true;
                 if self.controller.visible && !self.controller.minimized {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
                 Some(LRESULT(0))
             }
             WM_APP_TRAY => {
                 let event = (lparam.0 as u32) & 0xFFFF;
                 if event == WM_LBUTTONDBLCLK {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
                     let dir = self.controller.set_window_visibility(true, false);
                     self.apply_timer_directive(dir);
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::ShowWindow {
+                        hwnd,
+                        cmd: SW_RESTORE,
+                        foreground: true,
+                    });
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                     Some(LRESULT(0))
                 } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                    let selected = self
-                        .tray
-                        .as_ref()
-                        .and_then(|tray| tray.show_context_menu(None));
-                    if let Some(cmd) = selected {
-                        self.dispatch_tray_menu_command(hwnd, cmd);
+                    if let Some(ref tray) = self.tray {
+                        ops.push(DeferredWin32Op::TrayContextMenu(tray.snapshot()));
                     }
                     Some(LRESULT(0))
                 } else {
@@ -1708,13 +2024,15 @@ impl MainWindowInner {
                 if let Some(text) = clip.get_text() {
                     let cfg = Arc::clone(&self.latest_config);
                     if self.controller.handle_clipboard_text(&text, &cfg) {
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
                         let dir = self.controller.set_window_visibility(true, false);
                         self.apply_timer_directive(dir);
+                        self.needs_render = true;
+                        ops.push(DeferredWin32Op::ShowWindow {
+                            hwnd,
+                            cmd: SW_RESTORE,
+                            foreground: true,
+                        });
+                        ops.push(DeferredWin32Op::Invalidate(hwnd));
                     }
                 }
                 Some(LRESULT(0))
@@ -1723,22 +2041,23 @@ impl MainWindowInner {
                 if wparam.0 as i32 == GLOBAL_HOTKEY_ID {
                     let cfg = Arc::clone(&self.latest_config);
                     self.controller.router.open(DialogId::QuickAdd, &cfg, None);
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
                     let dir = self.controller.set_window_visibility(true, false);
                     self.apply_timer_directive(dir);
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::ShowWindow {
+                        hwnd,
+                        cmd: SW_RESTORE,
+                        foreground: true,
+                    });
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
                 let (dx, dy) = self.lparam_to_dip(lparam);
                 if self.controller.handle_mouse_move(dx, dy) {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
                 None
             }
@@ -1746,26 +2065,37 @@ impl MainWindowInner {
                 let (dx, dy) = self.lparam_to_dip(lparam);
                 let cfg = Arc::clone(&self.latest_config);
                 let mods = current_modifiers();
-                self.controller.handle_left_click(dx, dy, mods, &cfg);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                if self.controller.handle_left_click(dx, dy, mods, &cfg) {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
+                }
+                if let Some(path) = self.controller.take_pending_shell_open() {
+                    ops.push(DeferredWin32Op::ShellOpenPath(path));
                 }
                 Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                let (dx, dy) = self.lparam_to_dip(lparam);
+                if self.controller.handle_left_up(dx, dy) {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
+                }
+                None
             }
             WM_LBUTTONDBLCLK => {
                 let (dx, dy) = self.lparam_to_dip(lparam);
                 let cfg = Arc::clone(&self.latest_config);
-                self.controller.handle_double_click(dx, dy, &cfg);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                if self.controller.handle_double_click(dx, dy, &cfg) {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
                 let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
-                self.controller.handle_wheel(f32::from(delta) / 120.0);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                if self.controller.handle_wheel(f32::from(delta) / 120.0) {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                 }
                 Some(LRESULT(0))
             }
@@ -1774,10 +2104,16 @@ impl MainWindowInner {
                 let cfg = Arc::clone(&self.latest_config);
                 let mods = current_modifiers();
                 let shift = is_shift_down();
-                if self.controller.handle_key_down(vk, mods, shift, &cfg) {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                let was_open = self.controller.router.is_open();
+                let dirty = self.controller.handle_key_down(vk, mods, shift, &cfg);
+                if dirty {
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
+                }
+                if let Some(path) = self.controller.take_pending_shell_open() {
+                    ops.push(DeferredWin32Op::ShellOpenPath(path));
+                }
+                if dirty || was_open {
                     Some(LRESULT(0))
                 } else {
                     None
@@ -1787,9 +2123,8 @@ impl MainWindowInner {
                 if let Some(ch) = char::from_u32((wparam.0 & 0xFFFF) as u32)
                     && self.controller.handle_char(ch)
                 {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::Invalidate(hwnd));
                     return Some(LRESULT(0));
                 }
                 None
@@ -1799,38 +2134,55 @@ impl MainWindowInner {
         }
     }
 
-    fn dispatch_tray_menu_command(&mut self, hwnd: HWND, cmd: TrayMenuCommand) {
+    fn dispatch_tray_menu_command(
+        &mut self,
+        hwnd: HWND,
+        cmd: TrayMenuCommand,
+        ops: &mut Vec<DeferredWin32Op>,
+    ) {
         let cfg = Arc::clone(&self.latest_config);
         match cmd {
             TrayMenuCommand::ShowHide => {
                 if self.controller.visible && !self.controller.minimized {
                     let dir = self.controller.set_window_visibility(false, false);
                     self.apply_timer_directive(dir);
-                    unsafe {
-                        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
-                    }
+                    ops.push(DeferredWin32Op::ShowWindow {
+                        hwnd,
+                        cmd: SW_HIDE,
+                        foreground: false,
+                    });
                 } else {
                     let dir = self.controller.set_window_visibility(true, false);
                     self.apply_timer_directive(dir);
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
+                    self.needs_render = true;
+                    ops.push(DeferredWin32Op::ShowWindow {
+                        hwnd,
+                        cmd: SW_RESTORE,
+                        foreground: true,
+                    });
                 }
             }
             TrayMenuCommand::AddUrl => {
                 self.controller
                     .router
                     .open(DialogId::AddDownload, &cfg, None);
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                let dir = self.controller.set_window_visibility(true, false);
+                self.apply_timer_directive(dir);
+                self.needs_render = true;
+                ops.push(DeferredWin32Op::ShowWindow {
+                    hwnd,
+                    cmd: SW_RESTORE,
+                    foreground: true,
+                });
             }
             TrayMenuCommand::ToggleDropTarget => {
                 let next_vis = !cfg.show_floating_drop_target;
                 if let Some(ref mut dt) = self.drop_target {
-                    dt.set_visible(next_vis);
+                    let (dt_hwnd, vis) = dt.prepare_visible(next_vis);
+                    ops.push(DeferredWin32Op::DropTargetVisible {
+                        hwnd: dt_hwnd,
+                        visible: vis,
+                    });
                 }
                 let mut updated = (*cfg).clone();
                 updated.show_floating_drop_target = next_vis;
@@ -1861,31 +2213,35 @@ impl MainWindowInner {
                 self.controller
                     .router
                     .open(DialogId::SpeedLimiter, &cfg, None);
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                let dir = self.controller.set_window_visibility(true, false);
+                self.apply_timer_directive(dir);
+                self.needs_render = true;
+                ops.push(DeferredWin32Op::ShowWindow {
+                    hwnd,
+                    cmd: SW_RESTORE,
+                    foreground: true,
+                });
             }
             TrayMenuCommand::Options => {
                 self.controller.router.open(DialogId::Options, &cfg, None);
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                let dir = self.controller.set_window_visibility(true, false);
+                self.apply_timer_directive(dir);
+                self.needs_render = true;
+                ops.push(DeferredWin32Op::ShowWindow {
+                    hwnd,
+                    cmd: SW_RESTORE,
+                    foreground: true,
+                });
             }
             TrayMenuCommand::Exit => {
                 self.exit_requested = true;
                 self.controller
                     .pending_commands
                     .push(EngineCommand::Shutdown);
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                ops.push(DeferredWin32Op::PostQuit);
             }
         }
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
+        ops.push(DeferredWin32Op::Invalidate(hwnd));
     }
 
     fn lparam_to_dip(&self, lparam: LPARAM) -> (f32, f32) {
@@ -1893,6 +2249,103 @@ impl MainWindowInner {
         let px_y = (((lparam.0 as usize >> 16) & 0xFFFF) as u16) as i16 as f32;
         let scale = (sanitize_dpi(self.target.dpi()) / DEFAULT_DPI) * self.palette.scale_factor();
         (px_x / scale.max(0.5), px_y / scale.max(0.5))
+    }
+}
+
+fn execute_deferred_win32_ops(inner: &Rc<RefCell<MainWindowInner>>, ops: Vec<DeferredWin32Op>) {
+    let mut pending = ops;
+    let mut idx = 0;
+    while idx < pending.len() {
+        let op = std::mem::replace(&mut pending[idx], DeferredWin32Op::PostQuit);
+        match op {
+            DeferredWin32Op::ShowWindow {
+                hwnd,
+                cmd,
+                foreground,
+            } => {
+                if !hwnd.is_invalid() {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, cmd);
+                        if foreground && cmd != SW_HIDE {
+                            let _ = SetForegroundWindow(hwnd);
+                        } else if cmd == SW_SHOW {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+            }
+            DeferredWin32Op::DropTargetVisible { hwnd, visible } => {
+                show_drop_target_unlocked(hwnd, visible);
+            }
+            DeferredWin32Op::TrayEnsureAdded => {
+                let snap = {
+                    let st = inner.borrow();
+                    st.tray.as_ref().map(TrayIconController::snapshot)
+                };
+                if let Some(s) = snap {
+                    let added = ensure_tray_added_unlocked(&s);
+                    if let Ok(mut st) = inner.try_borrow_mut()
+                        && let Some(ref mut tray) = st.tray
+                    {
+                        tray.mark_added(added);
+                    }
+                }
+            }
+            DeferredWin32Op::TrayTooltip(snap) => {
+                apply_tray_tooltip_unlocked(&snap);
+            }
+            DeferredWin32Op::TrayBalloon {
+                snap,
+                title,
+                body,
+                is_error,
+            } => {
+                show_tray_balloon_unlocked(&snap, &title, &body, is_error);
+            }
+            DeferredWin32Op::TrayContextMenu(snap) => {
+                if let Some(cmd) = show_tray_context_menu_unlocked(snap.hwnd, &snap.entries, None) {
+                    let mut followups = Vec::new();
+                    if let Ok(mut st) = inner.try_borrow_mut() {
+                        st.dispatch_tray_menu_command(snap.hwnd, cmd, &mut followups);
+                    }
+                    pending.extend(followups);
+                }
+            }
+            DeferredWin32Op::ShellOpenPath(path) => {
+                open_shell_path_unlocked(&path);
+            }
+            DeferredWin32Op::PostQuit => unsafe {
+                PostQuitMessage(0);
+            },
+            DeferredWin32Op::Invalidate(hwnd) => {
+                if !hwnd.is_invalid() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn open_shell_path_unlocked(path: &Path) {
+    let Some(s) = path.to_str() else {
+        return;
+    };
+    if s.trim().is_empty() || s.chars().any(|c| c.is_control()) {
+        return;
+    }
+    let wide = crate::font_cache::to_wide_null(s);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 

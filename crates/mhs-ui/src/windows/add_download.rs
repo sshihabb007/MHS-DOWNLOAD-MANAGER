@@ -14,7 +14,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_validation_banner, validate_download_url, validate_http_only_url,
+    DialogHit, default_store_base_dir, draw_field_label, draw_validation_banner,
+    render_action_button, render_checkbox, render_dropdown, render_modal_frame_with_hits,
+    render_text_input, validate_download_url, validate_http_only_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub struct AddDownloadDialog {
     pub duplicate_notice: Option<String>,
     category_names: Vec<String>,
     queue_names: Vec<String>,
+    store_base_dir: PathBuf,
 }
 
 impl AddDownloadDialog {
@@ -148,9 +151,35 @@ impl AddDownloadDialog {
             duplicate_notice: None,
             category_names,
             queue_names,
+            store_base_dir: default_store_base_dir(),
         };
+        dlg.url_input.set_focused(true);
         dlg.auto_match_category_and_path(cfg, downloads_root);
         dlg
+    }
+
+    pub fn set_store_base_dir(&mut self, dir: PathBuf) {
+        self.store_base_dir = dir;
+    }
+
+    pub fn apply_cli_overrides(&mut self, save_dir: Option<&str>, file_name: Option<&str>) {
+        if let Some(name) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.file_name_input.set_text(name);
+        }
+        if let Some(dir) = save_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            match normalize_safe_capture_save_directory(dir, &self.store_base_dir) {
+                Some(safe) => {
+                    self.save_dir_input.set_text(&safe);
+                    self.validation_error = None;
+                }
+                None => {
+                    self.save_dir_input.set_text(dir);
+                    self.validation_error = Some(format!(
+                        "Save directory \"{dir}\" is invalid, unsafe, or protected"
+                    ));
+                }
+            }
+        }
     }
 
     pub fn new_edit(item: &DownloadRowView, cfg: &AppConfig) -> Self {
@@ -239,9 +268,10 @@ impl AddDownloadDialog {
             }
             self.remember_category_folder.checked = rule.remember_last_save_path;
             let raw_folder = rule.default_folder.trim();
-            if !raw_folder.is_empty() {
-                let normalized = normalize_safe_capture_save_directory(raw_folder, base_dir)
-                    .unwrap_or_else(|| raw_folder.to_string());
+            if !raw_folder.is_empty()
+                && let Some(normalized) =
+                    normalize_safe_capture_save_directory(raw_folder, &self.store_base_dir)
+            {
                 self.save_dir_input.set_text(&normalized);
             }
         }
@@ -305,6 +335,14 @@ impl AddDownloadDialog {
             self.validation_error = Some(msg.clone());
             return Err(msg);
         }
+        let raw_dir = self.save_dir_input.text().trim();
+        if !raw_dir.is_empty()
+            && normalize_safe_capture_save_directory(raw_dir, &self.store_base_dir).is_none()
+        {
+            let msg = format!("Save directory \"{raw_dir}\" is invalid, unsafe, or protected");
+            self.validation_error = Some(msg.clone());
+            return Err(msg);
+        }
         self.validation_error = None;
         Ok(())
     }
@@ -315,14 +353,22 @@ impl AddDownloadDialog {
         cfg: &AppConfig,
         base_dir: &Path,
     ) -> Result<EngineCommand, String> {
+        self.store_base_dir = base_dir.to_path_buf();
         self.validate(cfg)?;
         let validated_url = validate_download_url(self.url_input.text())?;
         let raw_dir = self.save_dir_input.text().trim();
         let safe_dir = if raw_dir.is_empty() {
             None
         } else {
-            normalize_safe_capture_save_directory(raw_dir, base_dir)
-                .or_else(|| Some(raw_dir.to_string()))
+            match normalize_safe_capture_save_directory(raw_dir, base_dir) {
+                Some(safe) => Some(safe),
+                None => {
+                    let msg =
+                        format!("Save directory \"{raw_dir}\" is invalid, unsafe, or protected");
+                    self.validation_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
         };
 
         let file_name = non_empty_trimmed(self.file_name_input.text());
@@ -382,6 +428,16 @@ impl AddDownloadDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let title = match &self.mode {
             AddDownloadMode::AddUrl => "Add New Download",
             AddDownloadMode::EditDownload { .. } => "Edit Download Info",
@@ -395,7 +451,8 @@ impl AddDownloadDialog {
                 Button::new("add_cancel", "Cancel", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let x_lbl = content.x + 14.0;
         let x_val = content.x + 142.0;
         let w_val = (content.width - 156.0).max(160.0);
@@ -406,8 +463,14 @@ impl AddDownloadDialog {
             RectF::new(x_lbl, y, 122.0, 26.0),
             "Address (URL):",
         );
-        self.url_input
-            .build_draw_list(RectF::new(x_val, y, w_val, 26.0), palette, draw_list);
+        render_text_input(
+            &self.url_input,
+            "add_url",
+            RectF::new(x_val, y, w_val, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 34.0;
 
         draw_field_label(
@@ -415,13 +478,25 @@ impl AddDownloadDialog {
             RectF::new(x_lbl, y, 122.0, 26.0),
             "Save Directory:",
         );
-        self.save_dir_input
-            .build_draw_list(RectF::new(x_val, y, w_val, 26.0), palette, draw_list);
+        render_text_input(
+            &self.save_dir_input,
+            "add_savedir",
+            RectF::new(x_val, y, w_val, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 34.0;
 
         draw_field_label(draw_list, RectF::new(x_lbl, y, 122.0, 26.0), "File Name:");
-        self.file_name_input
-            .build_draw_list(RectF::new(x_val, y, w_val, 26.0), palette, draw_list);
+        render_text_input(
+            &self.file_name_input,
+            "add_filename",
+            RectF::new(x_val, y, w_val, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 34.0;
 
         draw_field_label(
@@ -430,16 +505,8 @@ impl AddDownloadDialog {
             "Category / Queue:",
         );
         let half_w = ((w_val - 8.0) * 0.5).max(80.0);
-        self.category_dropdown.build_draw_list(
-            RectF::new(x_val, y, half_w, 26.0),
-            palette,
-            draw_list,
-        );
-        self.queue_dropdown.build_draw_list(
-            RectF::new(x_val + half_w + 8.0, y, half_w, 26.0),
-            palette,
-            draw_list,
-        );
+        let cat_rect = RectF::new(x_val, y, half_w, 26.0);
+        let queue_rect = RectF::new(x_val + half_w + 8.0, y, half_w, 26.0);
         y += 34.0;
 
         draw_field_label(
@@ -447,12 +514,21 @@ impl AddDownloadDialog {
             RectF::new(x_lbl, y, 122.0, 26.0),
             "Referer / Proxy:",
         );
-        self.referer_input
-            .build_draw_list(RectF::new(x_val, y, half_w, 26.0), palette, draw_list);
-        self.proxy_override_input.build_draw_list(
+        render_text_input(
+            &self.referer_input,
+            "add_referer",
+            RectF::new(x_val, y, half_w, 26.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_text_input(
+            &self.proxy_override_input,
+            "add_proxy",
             RectF::new(x_val + half_w + 8.0, y, half_w, 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 34.0;
 
@@ -461,57 +537,123 @@ impl AddDownloadDialog {
             RectF::new(x_lbl, y, 122.0, 26.0),
             "Expected Hash:",
         );
-        self.expected_checksum_input.build_draw_list(
+        render_text_input(
+            &self.expected_checksum_input,
+            "add_checksum",
             RectF::new(x_val, y, w_val, 26.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 32.0;
 
-        self.use_auth
-            .build_draw_list(RectF::new(x_lbl, y, 180.0, 22.0), palette, draw_list);
+        render_checkbox(
+            &self.use_auth,
+            "add_use_auth",
+            RectF::new(x_lbl, y, 180.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         draw_list.draw_text(
-            RectF::new(x_lbl + 190.0, y, 220.0, 22.0),
+            RectF::new(x_lbl + 190.0, y, 150.0, 22.0),
             &format!("Max Connections: {}", self.max_connections),
             TextDrawStyle::default()
                 .with_size(12.0)
                 .with_alignment(TextAlignment::Leading),
             ColorToken::TextSecondary,
         );
+        render_action_button(
+            "add_conn_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(x_lbl + 344.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "add_conn_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(x_lbl + 378.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
         y += 26.0;
 
         if self.use_auth.checked {
-            self.auth_user_input.build_draw_list(
+            render_text_input(
+                &self.auth_user_input,
+                "add_auth_user",
                 RectF::new(x_val, y, half_w, 24.0),
                 palette,
                 draw_list,
+                &mut hits,
             );
-            self.auth_pass_input.build_draw_list(
+            render_text_input(
+                &self.auth_pass_input,
+                "add_auth_pass",
                 RectF::new(x_val + half_w + 8.0, y, half_w, 24.0),
                 palette,
                 draw_list,
+                &mut hits,
             );
             y += 30.0;
         }
 
-        self.scheduler_queued.build_draw_list(
+        render_checkbox(
+            &self.scheduler_queued,
+            "add_queued",
             RectF::new(x_lbl, y, 260.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
-        self.incognito.build_draw_list(
+        render_checkbox(
+            &self.incognito,
+            "add_incognito",
             RectF::new(x_lbl + 270.0, y, 270.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 26.0;
 
-        self.auto_extract
-            .build_draw_list(RectF::new(x_lbl, y, 260.0, 22.0), palette, draw_list);
-        self.bypass_debrid.build_draw_list(
+        render_checkbox(
+            &self.auto_extract,
+            "add_auto_extract",
+            RectF::new(x_lbl, y, 260.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_checkbox(
+            &self.bypass_debrid,
+            "add_bypass_debrid",
             RectF::new(x_lbl + 270.0, y, 270.0, 22.0),
             palette,
             draw_list,
+            &mut hits,
+        );
+
+        // Paint dropdowns last so open option lists float above sibling fields cleanly.
+        render_dropdown(
+            &self.category_dropdown,
+            "add_category",
+            cat_rect,
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_dropdown(
+            &self.queue_dropdown,
+            "add_queue",
+            queue_rect,
+            palette,
+            draw_list,
+            &mut hits,
         );
 
         if let Some(ref msg) = self.validation_error {

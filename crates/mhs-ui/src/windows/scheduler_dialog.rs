@@ -9,8 +9,9 @@ use crate::widgets::{
 };
 
 use super::{
-    draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact, validate_hhmm,
-    validate_yyyy_mm_dd,
+    DialogHit, draw_field_label, draw_kv_row, draw_validation_banner, format_bytes_compact,
+    record_action_hit, render_action_button, render_checkbox, render_dropdown,
+    render_modal_frame_with_hits, render_text_input, validate_hhmm, validate_yyyy_mm_dd,
 };
 
 pub const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -261,6 +262,16 @@ impl SchedulerDialog {
         palette: &ThemePaletteRuntime,
         draw_list: &mut DrawList,
     ) -> MhsResult<()> {
+        self.render_into(bounds, palette, draw_list, None)
+    }
+
+    pub(crate) fn render_into(
+        &self,
+        bounds: RectF,
+        palette: &ThemePaletteRuntime,
+        draw_list: &mut DrawList,
+        mut hits: Option<&mut Vec<DialogHit>>,
+    ) -> MhsResult<()> {
         let frame = ModalDialogFrame::new(
             "Scheduler & Queues",
             vec![
@@ -270,7 +281,8 @@ impl SchedulerDialog {
                 Button::new("sch_close", "Close", ButtonVariant::Ghost),
             ],
         );
-        let (content, _) = frame.build_draw_list(bounds, palette, draw_list)?;
+        let (content, _) =
+            render_modal_frame_with_hits(&frame, bounds, palette, draw_list, &mut hits)?;
         let left_w = 200.0;
         let left = RectF::new(
             content.x + 12.0,
@@ -303,67 +315,113 @@ impl SchedulerDialog {
                     ColorToken::TextPrimary
                 },
             );
+            record_action_hit(&mut hits, row, format!("sch_q:{idx}"));
             qy += 30.0;
         }
 
         let mut y = right.y;
-        self.enable_start
-            .build_draw_list(RectF::new(right.x, y, 180.0, 24.0), palette, draw_list);
-        self.start_time_input.build_draw_list(
+        render_checkbox(
+            &self.enable_start,
+            "sch_en_start",
+            RectF::new(right.x, y, 180.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_text_input(
+            &self.start_time_input,
+            "sch_start_hhmm",
             RectF::new(right.x + 188.0, y, 80.0, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         draw_field_label(
             draw_list,
             RectF::new(right.x + 280.0, y, 80.0, 24.0),
             "Once Date:",
         );
-        self.once_date_input.build_draw_list(
+        render_text_input(
+            &self.once_date_input,
+            "sch_once_date",
             RectF::new(right.x + 360.0, y, (right.width - 360.0).max(80.0), 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
 
-        self.enable_stop
-            .build_draw_list(RectF::new(right.x, y, 180.0, 24.0), palette, draw_list);
-        self.stop_time_input.build_draw_list(
+        render_checkbox(
+            &self.enable_stop,
+            "sch_en_stop",
+            RectF::new(right.x, y, 180.0, 24.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_text_input(
+            &self.stop_time_input,
+            "sch_stop_hhmm",
             RectF::new(right.x + 188.0, y, 80.0, 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
-        self.start_on_startup.build_draw_list(
+        render_checkbox(
+            &self.start_on_startup,
+            "sch_startup",
             RectF::new(right.x + 280.0, y, (right.width - 280.0).max(120.0), 24.0),
             palette,
             draw_list,
+            &mut hits,
         );
         y += 30.0;
 
-        let active_days: Vec<&str> = WEEKDAY_NAMES
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| self.day_checks[i].then_some(*d))
-            .collect();
+        let day_w = ((right.width - 24.0) / 7.0).clamp(36.0, 56.0);
+        for (idx, day) in WEEKDAY_NAMES.iter().enumerate() {
+            render_action_button(
+                format!("sch_day:{idx}"),
+                day,
+                if self.day_checks[idx] {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                RectF::new(right.x + (idx as f32) * (day_w + 4.0), y, day_w, 22.0),
+                palette,
+                draw_list,
+                &mut hits,
+            );
+        }
+        y += 28.0;
         draw_kv_row(
             draw_list,
             right.x,
             y,
-            right.width,
-            "Active Days:",
-            &active_days.join(", "),
-        );
-        y += 22.0;
-        draw_kv_row(
-            draw_list,
-            right.x,
-            y,
-            right.width,
+            right.width - 70.0,
             "Concurrency / Retries:",
             &format!(
                 "{} files | {} retries | Quota {} MB",
                 self.max_concurrent, self.retries_per_file, self.quota_megabytes
             ),
+        );
+        render_action_button(
+            "sch_conc_dec",
+            "-",
+            ButtonVariant::Secondary,
+            RectF::new(right.right() - 62.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "sch_conc_inc",
+            "+",
+            ButtonVariant::Secondary,
+            RectF::new(right.right() - 30.0, y, 28.0, 22.0),
+            palette,
+            draw_list,
+            &mut hits,
         );
         y += 26.0;
         draw_field_label(
@@ -371,23 +429,41 @@ impl SchedulerDialog {
             RectF::new(right.x, y, 130.0, 24.0),
             "Power on Done:",
         );
-        self.power_action_dropdown.build_draw_list(
-            RectF::new(right.x + 136.0, y, 150.0, 24.0),
-            palette,
-            draw_list,
-        );
+        let power_rect = RectF::new(right.x + 136.0, y, 150.0, 24.0);
         y += 34.0;
 
         draw_kv_row(
             draw_list,
             right.x,
             y,
-            right.width,
+            right.width - 110.0,
             "Files in Queue:",
             &format!("{} items", self.queue_items.len()),
         );
-        y += 22.0;
-        for item in self.queue_items.iter().take(5) {
+        render_action_button(
+            "sch_item_up",
+            "Up",
+            ButtonVariant::Secondary,
+            RectF::new(right.right() - 102.0, y, 48.0, 20.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        render_action_button(
+            "sch_item_down",
+            "Down",
+            ButtonVariant::Secondary,
+            RectF::new(right.right() - 50.0, y, 48.0, 20.0),
+            palette,
+            draw_list,
+            &mut hits,
+        );
+        y += 24.0;
+        for (idx, item) in self.queue_items.iter().take(5).enumerate() {
+            let item_rect = RectF::new(right.x, y, right.width, 20.0);
+            if self.selected_item_index == Some(idx) {
+                draw_list.fill_rounded_rect(item_rect, 3.0, ColorToken::CaptionButtonHover);
+            }
             draw_kv_row(
                 draw_list,
                 right.x,
@@ -400,8 +476,19 @@ impl SchedulerDialog {
                     item.status_text
                 ),
             );
+            record_action_hit(&mut hits, item_rect, format!("sch_item:{idx}"));
             y += 20.0;
         }
+
+        // Paint dropdown last so open menu renders cleanly over queue list.
+        render_dropdown(
+            &self.power_action_dropdown,
+            "sch_power",
+            power_rect,
+            palette,
+            draw_list,
+            &mut hits,
+        );
 
         if let Some(ref e) = self.validation_error {
             draw_validation_banner(

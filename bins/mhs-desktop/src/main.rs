@@ -176,22 +176,33 @@ fn run_full_desktop_gui(
     }
 
     let _rt_guard = rt.enter();
-    let gui_res = run_desktop_gui(
-        services.kernel.clone(),
-        DesktopGuiOptions {
-            start_minimized: parsed.start_minimized,
-            from_host_stealth: parsed.from_host_stealth,
-            prefer_warp: false,
-            auto_close_ms: parsed.auto_close_ms,
-            initial_url: (!parsed.direct_url.trim().is_empty())
-                .then(|| parsed.direct_url.trim().to_string()),
-            base_dir: Some(services.kernel.store().base_dir().to_path_buf()),
-        },
-    );
+    let gui_options =
+        build_desktop_gui_options(parsed, services.kernel.store().base_dir().to_path_buf());
+    let gui_res = run_desktop_gui(services.kernel.clone(), gui_options);
 
     services.request_shutdown();
     rt.block_on(services.shutdown());
     gui_res
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn build_desktop_gui_options(
+    parsed: &ParsedCliArgs,
+    base_dir: std::path::PathBuf,
+) -> DesktopGuiOptions {
+    let interactive_add = !parsed.silent_no_prompt && !parsed.direct_url.trim().is_empty();
+    DesktopGuiOptions {
+        start_minimized: parsed.start_minimized,
+        from_host_stealth: parsed.from_host_stealth,
+        prefer_warp: false,
+        auto_close_ms: parsed.auto_close_ms,
+        initial_url: interactive_add.then(|| parsed.direct_url.trim().to_string()),
+        initial_save_dir: (interactive_add && !parsed.local_save_path.trim().is_empty())
+            .then(|| parsed.local_save_path.trim().to_string()),
+        initial_file_name: (interactive_add && !parsed.local_file_name.trim().is_empty())
+            .then(|| parsed.local_file_name.trim().to_string()),
+        base_dir: Some(base_dir),
+    }
 }
 
 #[cfg(not(feature = "gui"))]
@@ -469,5 +480,48 @@ async fn run_background_service_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_gui_options_respect_silent_no_prompt_and_forward_path_filename() {
+        let base_dir = std::path::PathBuf::from(r"C:\Users\Test\AppData\Local\ShihabMehediIDM");
+
+        let silent_args = ParsedCliArgs {
+            direct_url: "https://cdn.example.com/archive.zip".to_string(),
+            local_save_path: r"C:\Users\Test\CustomOut".to_string(),
+            local_file_name: "renamed.zip".to_string(),
+            silent_no_prompt: true,
+            ..Default::default()
+        };
+        let silent_opts = build_desktop_gui_options(&silent_args, base_dir.clone());
+        assert_eq!(silent_opts.initial_url, None);
+        assert_eq!(silent_opts.initial_save_dir, None);
+        assert_eq!(silent_opts.initial_file_name, None);
+
+        let interactive_args = ParsedCliArgs {
+            direct_url: "  https://cdn.example.com/archive.zip  ".to_string(),
+            local_save_path: r"  C:\Users\Test\CustomOut  ".to_string(),
+            local_file_name: "  renamed.zip  ".to_string(),
+            silent_no_prompt: false,
+            ..Default::default()
+        };
+        let interactive_opts = build_desktop_gui_options(&interactive_args, base_dir);
+        assert_eq!(
+            interactive_opts.initial_url.as_deref(),
+            Some("https://cdn.example.com/archive.zip")
+        );
+        assert_eq!(
+            interactive_opts.initial_save_dir.as_deref(),
+            Some(r"C:\Users\Test\CustomOut")
+        );
+        assert_eq!(
+            interactive_opts.initial_file_name.as_deref(),
+            Some("renamed.zip")
+        );
     }
 }
