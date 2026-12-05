@@ -758,3 +758,47 @@ fn uninstall_fallback_refuses_unrelated_dirs_and_preserves_non_mhs_user_files() 
     assert!(reg_removed_dir, "empty owned dir should be removed");
     assert!(!reg_dir.exists());
 }
+
+fn build_zip_with_spoofed_cdh_comp_size(
+    name: &str,
+    data: &[u8],
+    spoofed_comp_size: u32,
+) -> Vec<u8> {
+    let mut raw = build_zip_bytes([(name, data, None, false)]);
+    let pos = raw
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .expect("CDH signature");
+    raw[pos + 20..pos + 24].copy_from_slice(&spoofed_comp_size.to_le_bytes());
+    raw
+}
+
+#[test]
+fn sec08_rejects_spoofed_central_directory_compressed_size_on_large_deflate_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("SpoofedBombInstall");
+
+    // > 10 MiB (12 MiB) all-zeros payload compresses down to ~12 KiB, then spoof CDH compressed_size = u32::MAX.
+    let bomb_payload = vec![0u8; 12 * 1024 * 1024];
+    let spoofed_zip = build_zip_with_spoofed_cdh_comp_size("mdm.exe", &bomb_payload, u32::MAX);
+    assert!(spoofed_zip.len() < 128 * 1024);
+
+    let err =
+        extract_payload_zip_safely(Cursor::new(&spoofed_zip), &install_dir, &mut |_, _, _| {})
+            .expect_err("spoofed central-directory compressed_size MUST NOT bypass zip bomb guard");
+    assert!(
+        err.contains("ratio") || err.contains("Spoofed ZIP"),
+        "expected zip bomb ratio or spoofed compressed_size rejection, got: {err}"
+    );
+    assert!(!install_dir.join("mdm.exe").exists());
+
+    // Even under the 10 MiB ratio grace window, declared_comp > archive_len MUST fail closed.
+    let small_spoofed = build_zip_with_spoofed_cdh_comp_size("mdm.exe", b"hello", u32::MAX);
+    let err_small =
+        extract_payload_zip_safely(Cursor::new(&small_spoofed), &install_dir, &mut |_, _, _| {})
+            .expect_err("spoofed compressed_size > archive_len MUST fail closed");
+    assert!(
+        err_small.contains("Spoofed ZIP"),
+        "expected spoofed compressed_size error, got: {err_small}"
+    );
+}

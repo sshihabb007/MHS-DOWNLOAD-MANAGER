@@ -765,6 +765,8 @@ async fn kernel_security_savedir_status_wire_schema_config_theme_and_forget_sign
     updated_cfg.ui_scale_percent = 125;
     updated_cfg.proxy_user = "proxyuser".to_string();
     updated_cfg.proxy_password = SecretString::new_plain("proxypass".to_string());
+    updated_cfg.remote_pairing_code = "12345678".to_string();
+    updated_cfg.remote_pairing_expires_utc = "2026-12-31T23:59:59Z".to_string();
     kernel
         .dispatch(EngineCommand::update_config(updated_cfg))
         .expect("update_config");
@@ -821,9 +823,24 @@ async fn kernel_security_savedir_status_wire_schema_config_theme_and_forget_sign
         .expect("new bridge token");
     assert_ne!(old_token, new_token);
 
+    let live_cleared_cfg = kernel.config_snapshot();
+    assert!(live_cleared_cfg.remote_pairing_code.is_empty());
+    assert!(live_cleared_cfg.remote_pairing_expires_utc.is_empty());
+    let raw_cfg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(store.config_path()).expect("read persisted shihab_config.json"),
+    )
+    .expect("parse shihab_config.json");
+    assert_eq!(raw_cfg_json["ShihabRemotePairingCode"], "");
+    assert_eq!(raw_cfg_json["ShihabRemotePairingExpiresUtc"], "");
+
     let reloaded_cfg = store.load_config().expect("reload cfg");
     assert!(reloaded_cfg.proxy_user.is_empty());
     assert!(reloaded_cfg.proxy_password.is_empty());
+    assert_ne!(reloaded_cfg.remote_pairing_code, "12345678");
+    assert_ne!(
+        reloaded_cfg.remote_pairing_expires_utc,
+        "2026-12-31T23:59:59Z"
+    );
 
     let reloaded_items = store.load_downloads().expect("reload items");
     assert_eq!(reloaded_items.len(), 1);
@@ -1409,5 +1426,104 @@ async fn phase5_kernel_rss_polling_torrent_facades_and_ytdlp_wiring() {
     );
 
     srv.abort();
+    kernel.shutdown_cleanly_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn updater_launch_args_custom_dir_check_for_updates_status_and_safe_delete_parity() {
+    use mhs_app::{
+        InstallMode, UpdateInstallState, build_verified_update_launch_args_for_dir,
+        delete_item_files_safely,
+    };
+
+    // 1. Custom install-dir launch args parity for InstalledSetup vs Portable
+    let custom_dir = PathBuf::from(r"\\?\D:\Apps\My MHS");
+    let setup_args = build_verified_update_launch_args_for_dir(
+        InstallMode::InstalledSetup,
+        Some(&custom_dir),
+        "2.0.0",
+        4242,
+    );
+    assert!(setup_args.contains("/VERYSILENT"));
+    assert!(setup_args.contains("/SUPPRESSMSGBOXES"));
+    assert!(setup_args.contains("--shihab-updated-from 2.0.0"));
+    assert!(setup_args.contains("--shihab-wait-pid 4242"));
+    assert!(
+        setup_args.contains("--shihab-install-dir \"D:\\Apps\\My MHS\""),
+        "expected quoted stripped install-dir flag, got: {setup_args}"
+    );
+    assert_eq!(
+        build_verified_update_launch_args_for_dir(
+            InstallMode::Portable,
+            Some(&custom_dir),
+            "2.0.0",
+            4242,
+        ),
+        ""
+    );
+
+    // 2. delete_item_files_safely deletes target & sibling .part under save_dir, blocks escapes
+    let tmp = TempDir::new().expect("temp dir");
+    let dl_dir = tmp.path().join("dl_safe");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let target_file = dl_dir.join("clip.bin");
+    let part_file = dl_dir.join("clip.bin.mhs.part");
+    let outside_part = tmp.path().join("outside_keep.part");
+    std::fs::write(&target_file, b"payload").unwrap();
+    std::fs::write(&part_file, b"part-data").unwrap();
+    std::fs::write(&outside_part, b"keep-me").unwrap();
+
+    let item = DownloadItem {
+        file_name: "clip.bin".to_string(),
+        save_directory: dl_dir.to_string_lossy().into_owned(),
+        part_file_path: "clip.bin.mhs.part".to_string(),
+        ..Default::default()
+    };
+    delete_item_files_safely(&item);
+    assert!(!target_file.exists());
+    assert!(!part_file.exists());
+
+    let escape_item = DownloadItem {
+        file_name: "clip.bin".to_string(),
+        save_directory: dl_dir.to_string_lossy().into_owned(),
+        part_file_path: outside_part.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    delete_item_files_safely(&escape_item);
+    assert!(
+        outside_part.exists(),
+        "outside part_file_path must NEVER be deleted"
+    );
+
+    // 3. check_for_updates populates latest_update_result + UiSnapshot.update_status without touching external DNS
+    let store = make_test_store(&tmp);
+    let mut cfg = store.load_config().unwrap();
+    // Fail fast locally without external network/DNS in both debug and release builds.
+    cfg.update_api_override_url = "http://127.0.0.1:1/releases/latest".to_string();
+    cfg.update_repo_slug = "invalid slug!".to_string();
+    cfg.use_http_proxy = true;
+    cfg.proxy_address = "127.0.0.1".to_string();
+    cfg.proxy_port = 1;
+    store.save_config(&cfg).unwrap();
+
+    let kernel =
+        AppKernel::with_store(store, LoopbackPolicy::AllowLoopbackLiteral).expect("kernel init");
+    assert!(kernel.latest_update_result().is_none());
+    let res = kernel
+        .check_for_updates(true)
+        .await
+        .expect("check_for_updates completes");
+    assert!(!res.ok);
+    assert!(kernel.latest_update_result().is_some());
+    let snap = kernel.snapshot();
+    assert!(!snap.update_status.checking);
+    assert!(snap.update_status.latest_result.is_some());
+    assert!(
+        snap.update_status.last_error.is_some()
+            || matches!(
+                snap.update_status.install_state,
+                UpdateInstallState::Failed(_)
+            )
+    );
     kernel.shutdown_cleanly_async().await.expect("shutdown");
 }

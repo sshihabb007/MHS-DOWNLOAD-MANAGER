@@ -563,7 +563,7 @@ fn is_allowed_rss_item_url(url: &str) -> bool {
             .windows(12)
             .any(|w| w.eq_ignore_ascii_case(b"xt=urn:btih:"));
     }
-    let Ok(parsed) = validate_external_uri(trimmed, false) else {
+    let Ok(parsed) = validate_external_uri(trimmed, true) else {
         return false;
     };
     if !matches!(

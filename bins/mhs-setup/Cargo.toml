@@ -11,8 +11,6 @@ path = "src/main.rs"
 [dependencies]
 mhs-win32 = { workspace = true, default-features = false, features = ["installer-full"] }
 windows-sys.workspace = true
-flate2.workspace = true
-crc32fast.workspace = true
 zip.workspace = true
 
 [dev-dependencies]

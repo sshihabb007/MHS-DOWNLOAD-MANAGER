@@ -8,7 +8,8 @@ pub use cli_args::{CliCommand, CliSubcommand, LaunchMode, ParsedCliArgs};
 pub use kernel::{
     ActionOutcome, AddDownloadRequest, AppKernel, BatchCaptureRequest, BatchLinkEntry,
     StatusFilter, StatusItemView, TorrentInspectFileSummary, TorrentInspectSummary,
-    check_for_updates_blocking, create_torrent_blocking, download_verify_and_apply_update_blocking,
+    build_verified_update_launch_args_for_dir, check_for_updates_blocking, create_torrent_blocking,
+    delete_item_files_safely, download_verify_and_apply_update_blocking,
     inspect_torrent_target_blocking, install_media_helper_blocking,
     normalize_safe_capture_save_directory, probe_video_info_blocking,
     resolve_youtube_streams_blocking, try_validate_local_torrent_file_path,
@@ -20,5 +21,5 @@ pub use mhs_media::{
 };
 pub use snapshot::{
     CommandOutcome, DownloadRowView, EngineCommand, MIN_SNAPSHOT_INTERVAL, QueueSummaryView,
-    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateStatusView,
+    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateInstallState, UpdateStatusView,
 };

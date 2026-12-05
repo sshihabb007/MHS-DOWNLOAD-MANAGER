@@ -1253,3 +1253,27 @@ fn format_helpers_wildcard_bytes_speed_eta_and_redos_immunity() {
     assert_eq!(format_eta(125), "2 min 5 sec");
     assert_eq!(format_eta(3665), "1 hr 1 min");
 }
+
+#[test]
+fn saved_archive_passwords_deserialize_skips_null_elements() {
+    let with_nulls: AppConfig = serde_json::from_str(
+        r#"{"ShihabSavedArchivePasswords":[null,"aes2:secret",null,"plain"]}"#,
+    )
+    .expect("config with null elements in ShihabSavedArchivePasswords");
+    assert_eq!(
+        with_nulls.saved_archive_passwords,
+        vec![
+            SecretString::from_persisted("aes2:secret".to_string()),
+            SecretString::from_persisted("plain".to_string()),
+        ]
+    );
+
+    let only_null_elem: AppConfig =
+        serde_json::from_str(r#"{"ShihabSavedArchivePasswords":[null]}"#)
+            .expect("config with [null] element");
+    assert!(only_null_elem.saved_archive_passwords.is_empty());
+
+    let null_array: AppConfig = serde_json::from_str(r#"{"ShihabSavedArchivePasswords":null}"#)
+        .expect("config with null ShihabSavedArchivePasswords");
+    assert!(null_array.saved_archive_passwords.is_empty());
+}

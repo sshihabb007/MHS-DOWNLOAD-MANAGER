@@ -1,15 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(feature = "gui")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+#[cfg(feature = "gui")]
+use std::path::PathBuf;
+#[cfg(feature = "gui")]
+use std::process::Command;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mhs_app::{
-    AddDownloadRequest, AppKernel, EngineCommand, LaunchMode, ParsedCliArgs, UiEvent,
+    AddDownloadRequest, AppKernel, LaunchMode, ParsedCliArgs, UiEvent,
     resolve_youtube_streams_blocking,
 };
 use mhs_core::error::{MhsError, MhsResult};
@@ -22,8 +27,11 @@ use mhs_servers::{
     start_cnl2_server_with_options, start_remote_ui_server_with_options,
 };
 use mhs_storage::{SecretsVault, StateStore};
+#[cfg(feature = "gui")]
+use mhs_win32::has_reparse_point_in_path;
 use mhs_win32::{
-    InstanceMutex, attach_parent_console_if_not_redirected, run_crash_watchdog, suspend_system,
+    HeartbeatMapping, InstanceMutex, attach_parent_console_if_not_redirected, run_crash_watchdog,
+    suspend_system,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -34,7 +42,47 @@ use mhs_ui::windows::{
     run_bench_first_paint, run_desktop_gui,
 };
 
+#[cfg(feature = "gui")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(feature = "gui")]
+struct SessionRunningGuard {
+    path: PathBuf,
+}
+
+#[cfg(feature = "gui")]
+impl SessionRunningGuard {
+    fn create(data_dir: &Path) -> Option<Self> {
+        if has_reparse_point_in_path(data_dir) {
+            return None;
+        }
+        let crash_dir = data_dir.join("crashes");
+        if has_reparse_point_in_path(&crash_dir) || std::fs::create_dir_all(&crash_dir).is_err() {
+            return None;
+        }
+        if has_reparse_point_in_path(&crash_dir) {
+            return None;
+        }
+        let session_path = crash_dir.join("session.running");
+        if has_reparse_point_in_path(&session_path) {
+            return None;
+        }
+        if std::fs::write(&session_path, std::process::id().to_string()).is_ok() {
+            Some(Self { path: session_path })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+impl Drop for SessionRunningGuard {
+    fn drop(&mut self) {
+        if !has_reparse_point_in_path(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 fn main() -> ExitCode {
     #[cfg(feature = "gui")]
@@ -156,24 +204,33 @@ fn run_full_desktop_gui(
     parsed: &ParsedCliArgs,
     bridge_port: u16,
 ) -> MhsResult<i32> {
-    let services = rt.block_on(RunningServices::start(parsed, bridge_port, false))?;
+    let enable_heartbeat = parsed.auto_close_ms == 0;
+    let services = rt.block_on(RunningServices::start(
+        parsed,
+        bridge_port,
+        false,
+        enable_heartbeat,
+    ))?;
     let cfg = services.kernel.config_snapshot();
 
-    if cfg.crash_monitor_enabled
-        && parsed.auto_close_ms == 0
-        && let Ok(exe) = std::env::current_exe()
-    {
-        let pid_str = std::process::id().to_string();
+    let session_guard = if cfg.crash_monitor_enabled && parsed.auto_close_ms == 0 {
         let data_dir = services.kernel.store().base_dir().to_path_buf();
-        let _ = Command::new(exe)
-            .args([
-                "--crash-monitor".to_string(),
-                pid_str,
-                data_dir.to_string_lossy().into_owned(),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
+        let guard = SessionRunningGuard::create(&data_dir);
+        if let Ok(exe) = std::env::current_exe() {
+            let pid_str = std::process::id().to_string();
+            let _ = Command::new(exe)
+                .args([
+                    "--crash-monitor".to_string(),
+                    pid_str,
+                    data_dir.to_string_lossy().into_owned(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        guard
+    } else {
+        None
+    };
 
     let _rt_guard = rt.enter();
     let gui_options =
@@ -182,6 +239,7 @@ fn run_full_desktop_gui(
 
     services.request_shutdown();
     rt.block_on(services.shutdown());
+    drop(session_guard);
     gui_res
 }
 
@@ -230,7 +288,9 @@ fn resolve_configured_bridge_port(custom_dir: Option<&Path>) -> MhsResult<u16> {
 
 struct RunningServices {
     kernel: Arc<AppKernel>,
+    exit_requested: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
+    _heartbeat: Option<Arc<HeartbeatMapping>>,
     bridge_handle: BridgeServerHandle,
     remote_handle: Option<RemoteUiServerHandle>,
     cnl2_handle: Option<Cnl2ServerHandle>,
@@ -242,14 +302,31 @@ impl RunningServices {
         parsed: &ParsedCliArgs,
         bridge_port: u16,
         handle_auto_close_in_loop: bool,
+        enable_heartbeat: bool,
     ) -> MhsResult<Self> {
         let kernel = AppKernel::open(parsed.custom_config_dir.as_deref())?;
         let _ = kernel.store().load_or_create_bridge_token()?;
         let cfg = kernel.config_snapshot();
 
+        let heartbeat = if enable_heartbeat && cfg.crash_monitor_enabled {
+            match HeartbeatMapping::create(std::process::id()) {
+                Ok(hb) => {
+                    let _ = hb.write_now();
+                    Some(Arc::new(hb))
+                }
+                Err(err) => {
+                    eprintln!("mdm warning: failed creating crash heartbeat mapping: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let exit_requested = Arc::new(AtomicBool::new(false));
         let exit_notify = Arc::new(Notify::new());
+        let exit_hook_flag = exit_requested.clone();
         let exit_hook_notify = exit_notify.clone();
-        let exit_hook_kernel = kernel.clone();
 
         let bridge_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bridge_port);
         let bridge_handle = start_bridge_server_with_options(
@@ -258,8 +335,8 @@ impl RunningServices {
                 bind_addr: bridge_addr,
                 hooks: BridgeHooks {
                     on_exit: Some(Arc::new(move || {
-                        let _ = exit_hook_kernel.dispatch(EngineCommand::Shutdown);
-                        exit_hook_notify.notify_waiters();
+                        exit_hook_flag.store(true, Ordering::Release);
+                        exit_hook_notify.notify_one();
                     })),
                     ..Default::default()
                 },
@@ -274,16 +351,23 @@ impl RunningServices {
                 .filter(|&p| p > 0)
                 .unwrap_or(DEFAULT_REMOTE_UI_PORT);
             let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), remote_port);
-            Some(
-                start_remote_ui_server_with_options(
-                    kernel.clone(),
-                    RemoteUiServerOptions {
-                        bind_addr: remote_addr,
-                        ..Default::default()
-                    },
-                )
-                .await?,
+            match start_remote_ui_server_with_options(
+                kernel.clone(),
+                RemoteUiServerOptions {
+                    bind_addr: remote_addr,
+                    ..Default::default()
+                },
             )
+            .await
+            {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!(
+                        "mdm warning: optional LAN Remote UI server failed to bind {remote_addr}: {err}"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -294,16 +378,23 @@ impl RunningServices {
                 .filter(|&p| p > 0)
                 .unwrap_or(DEFAULT_CNL2_PORT);
             let cnl_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cnl_port);
-            Some(
-                start_cnl2_server_with_options(
-                    kernel.clone(),
-                    Cnl2ServerOptions {
-                        bind_addr: cnl_addr,
-                        ..Default::default()
-                    },
-                )
-                .await?,
+            match start_cnl2_server_with_options(
+                kernel.clone(),
+                Cnl2ServerOptions {
+                    bind_addr: cnl_addr,
+                    ..Default::default()
+                },
             )
+            .await
+            {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!(
+                        "mdm warning: optional Click'n'Load v2 server failed to bind {cnl_addr}: {err}"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -341,14 +432,25 @@ impl RunningServices {
             0
         };
         let loop_kernel = kernel.clone();
-        let loop_exit = exit_notify.clone();
+        let loop_exit_flag = exit_requested.clone();
+        let loop_exit_notify = exit_notify.clone();
+        let loop_hb = heartbeat.clone();
         let loop_task = tokio::spawn(async move {
-            run_background_service_loop(loop_kernel, loop_exit, auto_close_ms).await;
+            run_background_service_loop(
+                loop_kernel,
+                loop_exit_flag,
+                loop_exit_notify,
+                auto_close_ms,
+                loop_hb,
+            )
+            .await;
         });
 
         Ok(Self {
             kernel,
+            exit_requested,
             exit_notify,
+            _heartbeat: heartbeat,
             bridge_handle,
             remote_handle,
             cnl2_handle,
@@ -356,12 +458,15 @@ impl RunningServices {
         })
     }
 
+    #[cfg(feature = "gui")]
     fn request_shutdown(&self) {
-        self.exit_notify.notify_waiters();
+        self.exit_requested.store(true, Ordering::Release);
+        self.exit_notify.notify_one();
     }
 
     async fn shutdown(mut self) {
-        self.exit_notify.notify_waiters();
+        self.exit_requested.store(true, Ordering::Release);
+        self.exit_notify.notify_one();
         if let Some(handle) = self.loop_task.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
@@ -377,7 +482,7 @@ impl RunningServices {
 }
 
 async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsResult<i32> {
-    let mut services = RunningServices::start(parsed, bridge_port, true).await?;
+    let mut services = RunningServices::start(parsed, bridge_port, true, false).await?;
     if let Some(handle) = services.loop_task.take() {
         let _ = handle.await;
     }
@@ -387,8 +492,10 @@ async fn run_headless_daemon(parsed: &ParsedCliArgs, bridge_port: u16) -> MhsRes
 
 async fn run_background_service_loop(
     kernel: Arc<AppKernel>,
+    exit_requested: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
     auto_close_ms: u32,
+    heartbeat: Option<Arc<HeartbeatMapping>>,
 ) {
     let mut events_rx = kernel.subscribe_events();
     let mut scheduler_tick = tokio::time::interval(Duration::from_secs(5));
@@ -406,14 +513,19 @@ async fn run_background_service_loop(
     tokio::pin!(ctrl_c);
 
     loop {
+        if exit_requested.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
             biased;
             _ = &mut ctrl_c => {
-                let _ = kernel.dispatch(EngineCommand::Shutdown);
+                kernel.request_ui_shutdown();
                 break;
             }
             _ = exit_notify.notified() => {
-                break;
+                if exit_requested.load(Ordering::Acquire) {
+                    break;
+                }
             }
             _ = async {
                 if let Some(s) = auto_close_sleep.as_mut().as_pin_mut() {
@@ -422,10 +534,13 @@ async fn run_background_service_loop(
                     std::future::pending::<()>().await;
                 }
             } => {
-                let _ = kernel.dispatch(EngineCommand::Shutdown);
+                kernel.request_ui_shutdown();
                 break;
             }
             _ = scheduler_tick.tick() => {
+                if let Some(ref hb) = heartbeat {
+                    let _ = hb.write_now();
+                }
                 kernel.tick_scheduler();
 
                 rss_tick_counter = rss_tick_counter.saturating_add(1);
@@ -463,6 +578,19 @@ async fn run_background_service_loop(
             ev = events_rx.recv() => {
                 match ev {
                     Ok(UiEvent::ShutdownRequested) => break,
+                    Ok(UiEvent::UpdateCheckRequested) => {
+                        if update_polling
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let k = kernel.clone();
+                            let guard = update_polling.clone();
+                            tokio::spawn(async move {
+                                let _ = k.check_for_updates(true).await;
+                                guard.store(false, Ordering::Release);
+                            });
+                        }
+                    }
                     Ok(UiEvent::QueueCompleted(actions)) => {
                         let act = actions.system_power_action_when_done.trim();
                         if act.eq_ignore_ascii_case("Sleep") || act.eq_ignore_ascii_case("Standby") {
@@ -471,7 +599,13 @@ async fn run_background_service_loop(
                             let _ = suspend_system(true);
                         }
                         if actions.exit_app_when_done {
-                            let _ = kernel.dispatch(EngineCommand::Shutdown);
+                            kernel.request_ui_shutdown();
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        eprintln!("mdm warning: background event loop lagged by {skipped} event(s)");
+                        if exit_requested.load(Ordering::Acquire) {
                             break;
                         }
                     }

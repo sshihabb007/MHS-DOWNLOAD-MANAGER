@@ -4,22 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mhs_app::{
-    check_for_updates_blocking, inspect_torrent_target_blocking, probe_video_info_blocking,
-    try_validate_local_torrent_file_path,
+    check_for_updates_blocking, delete_item_files_safely, inspect_torrent_target_blocking,
+    probe_video_info_blocking, try_validate_local_torrent_file_path,
 };
 use mhs_core::error::MhsResult;
 use mhs_core::format::format_bytes;
 use mhs_core::models::{AppConfig, CategoryRule, DownloadItem, DownloadStatus};
-use mhs_core::path_safety::{
-    is_unc_or_device_path, resolve_path_strictly_under_root, sanitize_file_name,
-    strip_verbatim_prefix,
-};
+use mhs_core::path_safety::sanitize_file_name;
 use mhs_core::secret::SecretString;
 use mhs_core::ssrf::validate_external_uri;
 use mhs_engine::MAIN_QUEUE_NAME;
 use mhs_net::{NetworkPolicyManager, extract_filename_from_url};
 use mhs_storage::StateStore;
-use mhs_win32::{get_available_disk_bytes, get_long_path_no_verbatim, has_reparse_point_in_path};
+use mhs_win32::get_available_disk_bytes;
 use serde_json::{Value, json};
 
 use crate::bridge_http::validate_external_http_url;
@@ -35,6 +32,7 @@ pub const MCP_SERVER_NAME: &str = "mhs-download-manager-mcp";
 pub const COMPATIBLE_YTDLP_FORMAT: &str = "bv*[vcodec^=avc]+ba[acodec^=mp4a]/b[ext=mp4]/b";
 
 const LIVE_BRIDGE_TIMEOUT: Duration = Duration::from_millis(2500);
+pub(crate) const VIDEO_INFO_LIVE_BRIDGE_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// Optional Phase 5 hook for probing video or playlist metadata (`url`, `is_playlist`).
 pub type McpVideoInfoFn = Arc<dyn Fn(&str, bool) -> Result<String, String> + Send + Sync>;
@@ -616,12 +614,13 @@ fn execute_mcp_tool_call(
             }
             let payload =
                 json!({ "url": safe_url.as_str(), "isPlaylist": is_playlist }).to_string();
-            match try_call_live_bridge(
+            match try_call_live_bridge_with_timeout(
                 &store,
                 bridge_port,
                 "POST",
                 "/shihab/video-info",
                 Some(&payload),
+                VIDEO_INFO_LIVE_BRIDGE_TIMEOUT,
             ) {
                 Ok((code, body)) if (200..300).contains(&code) => return body,
                 Ok((code, body)) => {
@@ -765,6 +764,24 @@ pub(crate) fn try_call_live_bridge(
     path_and_query: &str,
     json_body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    try_call_live_bridge_with_timeout(
+        store,
+        port,
+        method,
+        path_and_query,
+        json_body,
+        LIVE_BRIDGE_TIMEOUT,
+    )
+}
+
+pub(crate) fn try_call_live_bridge_with_timeout(
+    store: &StateStore,
+    port: u16,
+    method: &str,
+    path_and_query: &str,
+    json_body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
     if port == 0
         || !path_and_query.starts_with('/')
         || path_and_query.contains('\r')
@@ -779,7 +796,7 @@ pub(crate) fn try_call_live_bridge(
         path_and_query,
         token.as_deref(),
         json_body.map(str::as_bytes),
-        LIVE_BRIDGE_TIMEOUT,
+        timeout,
     )
 }
 
@@ -1244,32 +1261,7 @@ fn matches_download_id_strict(
     if candidate_id.eq_ignore_ascii_case(trimmed) {
         return true;
     }
-    trimmed.chars().count() >= 8 && starts_with_ascii_ci(candidate_id, trimmed)
-}
-
-fn delete_item_files_safely(it: &DownloadItem) {
-    let raw_dir = it.save_directory.trim().trim_matches('"');
-    if raw_dir.is_empty() || is_unc_or_device_path(raw_dir) {
-        return;
-    }
-    let Ok(long_dir) = get_long_path_no_verbatim(Path::new(raw_dir)) else {
-        return;
-    };
-    let Some(long_str) = long_dir.to_str().map(strip_verbatim_prefix) else {
-        return;
-    };
-    let clean_dir = PathBuf::from(long_str.trim_end_matches(['\\', '/']));
-    if has_reparse_point_in_path(&clean_dir) {
-        return;
-    }
-    let safe_name = sanitize_file_name(&it.file_name);
-    if let Ok(target) = resolve_path_strictly_under_root(&clean_dir, &safe_name)
-        && !has_reparse_point_in_path(&target)
-        && std::fs::symlink_metadata(&target)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-    {
-        let _ = std::fs::remove_file(target);
-    }
+    trimmed.chars().count() >= 6 && starts_with_ascii_ci(candidate_id, trimmed)
 }
 
 fn resolve_offline_category(cfg: &AppConfig, file_name: &str, base_dir: &Path) -> CategoryRule {

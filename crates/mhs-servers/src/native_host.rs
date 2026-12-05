@@ -383,6 +383,10 @@ pub(crate) fn http_loopback_request(
     if port == 0 {
         return Err("invalid bridge port 0".to_string());
     }
+    if path_and_query.chars().any(|c| c.is_control()) {
+        return Err("bridge request path contains disallowed control characters".to_string());
+    }
+    let deadline = std::time::Instant::now() + timeout;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream =
         TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect failed: {e}"))?;
@@ -395,10 +399,14 @@ pub(crate) fn http_loopback_request(
         req,
         "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
     );
-    if let Some(tok) = token
-        && !tok.trim().is_empty()
-    {
-        let _ = write!(req, "X-MHS-Bridge-Token: {}\r\n", tok.trim());
+    if let Some(tok) = token {
+        let trimmed = tok.trim();
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("bridge token contains disallowed control characters".to_string());
+        }
+        if !trimmed.is_empty() {
+            let _ = write!(req, "X-MHS-Bridge-Token: {trimmed}\r\n");
+        }
     }
     if let Some(payload) = body {
         let _ = write!(
@@ -425,6 +433,12 @@ pub(crate) fn http_loopback_request(
     let mut status_code: u16 = 0;
 
     loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err("read failed: timed out waiting for bridge HTTP response".to_string());
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(rem));
         let n = match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
@@ -735,4 +749,86 @@ fn read_exact_payload<R: Read>(reader: &mut R, dst: &mut [u8]) -> MhsResult<bool
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn http_loopback_request_rejects_control_chars_in_token_and_path() {
+        let crlf_tok = http_loopback_request(
+            45779,
+            "GET",
+            "/shihab/ping",
+            Some("tok\r\nX-Evil: 1"),
+            None,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            crlf_tok.contains("control characters"),
+            "expected control char error, got {crlf_tok}"
+        );
+
+        let crlf_path = http_loopback_request(
+            45779,
+            "GET",
+            "/shihab/ping\r\nEvil: 1",
+            Some("clean-token"),
+            None,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(
+            crlf_path.contains("control characters"),
+            "expected control char error on path, got {crlf_path}"
+        );
+    }
+
+    #[test]
+    fn http_loopback_request_enforces_overall_deadline_across_trickle_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle server");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                // Trickle chunks every 45ms indefinitely past a 120ms client deadline:
+                // per-read timeouts never expire, so only an overall Instant deadline stops it promptly.
+                for _ in 0..15 {
+                    if stream.write_all(b"HTTP/1.1 ").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let err = http_loopback_request(
+            port,
+            "GET",
+            "/shihab/ping",
+            None,
+            None,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "trickle response bypassed overall timeout deadline ({elapsed:?}): {err}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("timed out")
+                || err.to_ascii_lowercase().contains("10060"),
+            "expected timeout error, got {err}"
+        );
+        let _ = srv.join();
+    }
 }

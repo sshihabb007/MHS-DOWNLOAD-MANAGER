@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use mhs_uninstall::{
     CleanupOutcome, UninstallOptions, cleanup_install_directory,
-    cleanup_install_directory_with_scheduler, cleanup_user_data_directory, is_safe_install_dir,
-    parse_args, send_graceful_exit_request,
+    cleanup_install_directory_with_scheduler, cleanup_user_data_directory, execute_uninstall,
+    is_safe_install_dir, parse_args, run_uninstaller, send_graceful_exit_request,
 };
 
 static JUNCTION_GATE: Mutex<()> = Mutex::new(());
@@ -573,4 +573,44 @@ fn uninstall_binary_pe_manifest_and_sec11_hygiene() {
             "IsDebuggerPresent"
         ));
     }
+
+    // Hard cleanup failure (non-directory install target) MUST fail closed with Err & non-zero exit code
+    let not_a_dir = tmp.path().join("regular_file_not_dir.txt");
+    std::fs::write(&not_a_dir, b"preserve-file").unwrap();
+    let fail_opts = UninstallOptions {
+        silent: true,
+        no_registry: true,
+        install_dir: Some(not_a_dir.clone()),
+        ..UninstallOptions::default()
+    };
+    assert!(
+        execute_uninstall(&not_a_dir, None, &fail_opts).is_err(),
+        "execute_uninstall must return Err on hard cleanup failure"
+    );
+    let rc_direct = run_uninstaller(&[
+        OsString::from("Uninstall.exe"),
+        OsString::from("--shihab-silent"),
+        OsString::from("--shihab-no-registry"),
+        OsString::from("--shihab-install-dir"),
+        not_a_dir.as_os_str().to_os_string(),
+    ]);
+    assert_eq!(
+        rc_direct, 1,
+        "run_uninstaller must return 1 on hard cleanup failure"
+    );
+    let fail_proc = Command::new(exe_path)
+        .args([
+            "--shihab-silent",
+            "--shihab-no-registry",
+            "--shihab-install-dir",
+        ])
+        .arg(&not_a_dir)
+        .status()
+        .expect("run Uninstall.exe on non-dir failure");
+    assert_eq!(
+        fail_proc.code(),
+        Some(1),
+        "Uninstall.exe must exit 1 when cleanup fails"
+    );
+    assert!(not_a_dir.exists(), "regular file must remain intact");
 }

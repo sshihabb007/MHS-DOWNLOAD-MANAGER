@@ -18,3 +18,14 @@ where
     let opt = Option::<T>::deserialize(deserializer)?;
     Ok(opt.unwrap_or_default())
 }
+
+/// Deserializes a `Vec<T>` where `null` maps to an empty `Vec` and any explicit `null` array
+/// elements (e.g. C# `DataContractJsonSerializer` `[null, "..."]`) are filtered out cleanly.
+pub fn deserialize_vec_skip_null_elements<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let outer = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
+    Ok(outer.unwrap_or_default().into_iter().flatten().collect())
+}

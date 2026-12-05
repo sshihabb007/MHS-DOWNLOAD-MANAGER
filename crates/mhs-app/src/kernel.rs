@@ -48,10 +48,11 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::snapshot::{
     CommandOutcome, DownloadRowView, EngineCommand, FREE_DISK_CACHE_TTL_MS, QueueSummaryView,
-    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateStatusView,
+    SnapshotBus, SnapshotWakeupHook, UiEvent, UiSnapshot, UpdateInstallState, UpdateStatusView,
 };
 
 const MAX_LOCAL_TORRENT_BYTES: u64 = 32 * 1024 * 1024;
@@ -386,6 +387,9 @@ pub struct AppKernel {
     snapshot_bus: Arc<SnapshotBus>,
     free_disk_cache: FreeDiskCache,
     update_status: RwLock<UpdateStatusView>,
+    latest_update_result: RwLock<Option<UpdateCheckResult>>,
+    update_check_in_flight: AtomicBool,
+    update_install_in_flight: AtomicBool,
     persist_debouncer: PersistDebouncer,
     persist_lock: Mutex<()>,
     shutting_down: AtomicBool,
@@ -475,6 +479,9 @@ impl AppKernel {
             snapshot_bus: Arc::new(SnapshotBus::new(UiSnapshot::default())),
             free_disk_cache,
             update_status: RwLock::new(update_status),
+            latest_update_result: RwLock::new(None),
+            update_check_in_flight: AtomicBool::new(false),
+            update_install_in_flight: AtomicBool::new(false),
             persist_debouncer: PersistDebouncer::new(),
             persist_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
@@ -578,6 +585,20 @@ impl AppKernel {
         &self.auto_updater
     }
 
+    /// Returns the most recent full [`UpdateCheckResult`] produced by [`Self::check_for_updates`].
+    pub fn latest_update_result(&self) -> Option<UpdateCheckResult> {
+        self.latest_update_result
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Emits [`UiEvent::ShutdownRequested`] so UI loops exit cleanly and `RunningServices::shutdown()`
+    /// can perform the sole async transfer drain via [`Self::shutdown_cleanly_async`].
+    pub fn request_ui_shutdown(&self) {
+        self.snapshot_bus.emit_event(UiEvent::ShutdownRequested);
+    }
+
     #[cfg(feature = "torrent")]
     pub fn torrent_service(&self) -> &Arc<TorrentService> {
         &self.torrent_service
@@ -659,6 +680,45 @@ impl AppKernel {
             }
             EngineCommand::TriggerUpdateCheck => {
                 self.snapshot_bus.emit_event(UiEvent::UpdateCheckRequested);
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::CheckForUpdates { force } => {
+                if let (Some(rt), Some(kernel)) =
+                    (self.effective_runtime_handle(), self.upgrade_self())
+                {
+                    if self
+                        .update_check_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        rt.spawn(async move {
+                            let _guard = AtomicFlagResetGuard(&kernel.update_check_in_flight);
+                            let _ = kernel.check_for_updates(force).await;
+                        });
+                    }
+                } else {
+                    self.snapshot_bus.emit_event(UiEvent::UpdateCheckRequested);
+                }
+                Ok(CommandOutcome::None)
+            }
+            EngineCommand::ApplyVerifiedUpdate => {
+                let (Some(rt), Some(kernel)) =
+                    (self.effective_runtime_handle(), self.upgrade_self())
+                else {
+                    return Err(MhsError::Internal(
+                        "background runtime unavailable for update installation".into(),
+                    ));
+                };
+                if self
+                    .update_install_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    rt.spawn(async move {
+                        let _guard = AtomicFlagResetGuard(&kernel.update_install_in_flight);
+                        let _ = kernel.apply_verified_update_async().await;
+                    });
+                }
                 Ok(CommandOutcome::None)
             }
             EngineCommand::ShowMainWindow => {
@@ -1984,8 +2044,20 @@ impl AppKernel {
 
     /// Queries GitHub Releases for updates, updates `UpdateStatusView`, and stamps `last_update_check_utc`.
     pub async fn check_for_updates(&self, ignore_skipped: bool) -> MhsResult<UpdateCheckResult> {
+        let prev_status = self
+            .update_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.set_update_status(UpdateStatusView {
+            checking: true,
+            last_error: None,
+            install_state: UpdateInstallState::Idle,
+            ..prev_status
+        });
+
         let cfg = self.config_snapshot();
-        let res = self
+        let res = match self
             .auto_updater
             .check_for_updates(
                 &cfg,
@@ -1994,7 +2066,30 @@ impl AppKernel {
                     include_prereleases: None,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = err.to_string();
+                let current_status = self
+                    .update_status
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.set_update_status(UpdateStatusView {
+                    checking: false,
+                    last_error: Some(msg.clone()),
+                    install_state: UpdateInstallState::Failed(msg),
+                    ..current_status
+                });
+                return Err(err);
+            }
+        };
+
+        *self
+            .latest_update_result
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(res.clone());
 
         self.set_update_status(UpdateStatusView {
             update_available: res.update_available,
@@ -2003,11 +2098,142 @@ impl AppKernel {
             latest_html_url: (!res.html_url.is_empty()).then(|| res.html_url.clone()),
             checking: false,
             last_error: (!res.error_message.is_empty()).then(|| res.error_message.clone()),
+            latest_result: Some(res.clone()),
+            install_state: if res.ok {
+                UpdateInstallState::Idle
+            } else {
+                UpdateInstallState::Failed(res.error_message.clone())
+            },
         });
         let _ = self.modify_config(|live_cfg| {
             stamp_last_update_check_utc(live_cfg);
         });
         Ok(res)
+    }
+
+    /// Downloads, verifies SHA-256 over a pinned handle (`SEC-10`), and launches the verified
+    /// update installer asynchronously while streaming progress into [`UpdateStatusView`].
+    pub async fn apply_verified_update_async(&self) -> MhsResult<String> {
+        let cfg = self.config_snapshot();
+        let check = if let Some(cached) = self
+            .latest_update_result()
+            .filter(|r| r.ok && r.update_available && r.primary_asset.is_some())
+        {
+            cached
+        } else {
+            self.check_for_updates(true).await?
+        };
+
+        if !check.ok {
+            let msg = if check.error_message.is_empty() {
+                "Update check failed".to_string()
+            } else {
+                check.error_message.clone()
+            };
+            self.set_update_install_state(
+                UpdateInstallState::Failed(msg.clone()),
+                Some(msg.clone()),
+            );
+            return Err(MhsError::Internal(msg));
+        }
+
+        if !check.update_available {
+            self.set_update_install_state(UpdateInstallState::Idle, None);
+            return Ok(format!(
+                "Already running latest version v{}.",
+                check.current_version
+            ));
+        }
+
+        let total_expected = check
+            .primary_asset
+            .as_ref()
+            .and_then(|a| u64::try_from(a.size).ok())
+            .unwrap_or(0);
+        self.set_update_install_state(
+            UpdateInstallState::Downloading {
+                bytes_received: 0,
+                total_bytes: total_expected,
+            },
+            None,
+        );
+
+        let kernel_weak = self.self_weak.get().cloned();
+        let progress_cb = move |bytes_received: u64, total_bytes: u64| {
+            if let Some(ref weak) = kernel_weak
+                && let Some(kernel) = weak.upgrade()
+            {
+                {
+                    let mut st = kernel
+                        .update_status
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.install_state = UpdateInstallState::Downloading {
+                        bytes_received,
+                        total_bytes,
+                    };
+                    st.last_error = None;
+                }
+                kernel.publish_snapshot_coalesced();
+            }
+        };
+
+        let pinned = match self
+            .auto_updater
+            .download_and_verify_with_progress(
+                &check,
+                &cfg,
+                self.store.base_dir(),
+                Some(&progress_cb),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = err.to_string();
+                self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+                return Err(err);
+            }
+        };
+
+        self.set_update_install_state(UpdateInstallState::VerifyingSha256, None);
+
+        let launch_args =
+            build_verified_update_launch_args(check.install_mode, &check.current_version);
+        if let Err(err) = pinned.launch_with(|exe| {
+            spawn_detached_shell_execute(exe, &launch_args, false)
+                .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))
+        }) {
+            let msg = err.to_string();
+            self.set_update_install_state(UpdateInstallState::Failed(msg.clone()), Some(msg));
+            return Err(err);
+        }
+
+        self.set_update_install_state(UpdateInstallState::ReadyToRestart, None);
+        self.request_ui_shutdown();
+        Ok(format!(
+            "Update v{} verified ({}) and launched.",
+            check.latest_version,
+            pinned.path().display()
+        ))
+    }
+
+    fn set_update_install_state(
+        &self,
+        install_state: UpdateInstallState,
+        last_error: Option<String>,
+    ) {
+        {
+            let mut st = self
+                .update_status
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            st.checking = false;
+            st.install_state = install_state;
+            st.last_error = last_error;
+        }
+        self.snapshot_bus.advance_state_epoch();
+        self.publish_snapshot_immediate();
     }
 
     /// Polls due RSS subscriptions, persists updated tracking/dedup state, and enqueues matched items.
@@ -2164,7 +2390,7 @@ impl AppKernel {
                     entry.live_stop_signal = Some(live_stop.clone());
                 }
             }
-            let cookies_plain = work_item.cookies.expose().to_string();
+            let cookies_plain = Zeroizing::new(work_item.cookies.expose().to_string());
             let rate_limit_bps = resolve_ytdlp_rate_limit_bps(work_item, work_cfg);
             let helper_cb =
                 self.make_helper_progress_callback(item_id.clone(), run_id, progress_cb.clone());
@@ -3423,6 +3649,18 @@ fn ensure_safe_directory_exists(dir: &Path) -> MhsResult<()> {
     Ok(())
 }
 
+/// Safely removes the target file and any sibling `.part` file strictly contained inside
+/// `it.save_directory`, skipping UNC/device paths and NTFS reparse points.
+pub fn delete_item_files_safely(it: &DownloadItem) {
+    let mut files_to_delete = Vec::new();
+    collect_safe_item_delete_targets(it, &mut files_to_delete);
+    for path in files_to_delete {
+        if is_safe_regular_file_for_delete(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn collect_safe_item_delete_targets(it: &DownloadItem, out: &mut Vec<PathBuf>) {
     let Some(norm_dir) = normalize_delete_root_dir(&it.save_directory) else {
         return;
@@ -3764,6 +4002,59 @@ pub fn check_for_updates_blocking(
     })?
 }
 
+/// Builds command-line arguments for launching a verified update package (`InstalledSetup` passes
+/// `--shihab-install-dir`, `--shihab-updated-from`, and `--shihab-wait-pid` alongside Inno flags).
+pub fn build_verified_update_launch_args_for_dir(
+    install_mode: mhs_media::InstallMode,
+    install_dir: Option<&Path>,
+    current_version: &str,
+    current_pid: u32,
+) -> String {
+    match install_mode {
+        mhs_media::InstallMode::InstalledSetup => {
+            let pid_str = current_pid.to_string();
+            let dir_str = install_dir
+                .and_then(|p| p.to_str())
+                .map(strip_verbatim_prefix)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut args: Vec<&str> = vec![
+                "/VERYSILENT",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/RESTARTAPPLICATIONS",
+                "/SUPPRESSMSGBOXES",
+                "--shihab-updated-from",
+                current_version,
+                "--shihab-wait-pid",
+                &pid_str,
+            ];
+            if let Some(ref dir) = dir_str {
+                args.push("--shihab-install-dir");
+                args.push(dir);
+            }
+            mhs_win32::build_windows_command_line(&args)
+        }
+        mhs_media::InstallMode::Portable => String::new(),
+    }
+}
+
+fn build_verified_update_launch_args(
+    install_mode: mhs_media::InstallMode,
+    current_version: &str,
+) -> String {
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    build_verified_update_launch_args_for_dir(
+        install_mode,
+        exe_parent.as_deref(),
+        current_version,
+        std::process::id(),
+    )
+}
+
 /// Checks for updates, downloads & pins the release package with SHA-256 verification (`SEC-10`),
 /// and either stops cleanly when `verify_only == true` or launches the verified installer while held pinned.
 pub fn download_verify_and_apply_update_blocking(
@@ -3811,15 +4102,11 @@ pub fn download_verify_and_apply_update_blocking(
                     pinned.path().display()
                 ));
             }
-            let launch_args = match check.install_mode {
-                mhs_media::InstallMode::InstalledSetup => {
-                    "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /SUPPRESSMSGBOXES"
-                }
-                mhs_media::InstallMode::Portable => "",
-            };
+            let launch_args =
+                build_verified_update_launch_args(check.install_mode, &check.current_version);
             pinned
                 .launch_with(|exe| {
-                    spawn_detached_shell_execute(exe, launch_args, false)
+                    spawn_detached_shell_execute(exe, &launch_args, false)
                         .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))
                 })
                 .map_err(|e| e.to_string())?;
@@ -3836,10 +4123,8 @@ pub fn download_verify_and_apply_update_blocking(
 pub fn validate_torrent_payload_bytes(raw: &[u8]) -> Result<(), String> {
     #[cfg(not(feature = "torrent"))]
     {
-        if raw.first() != Some(&b'd') {
-            return Err("Invalid or truncated bencoded .torrent dictionary.".to_string());
-        }
-        Ok(())
+        let _ = raw;
+        Err("BitTorrent support is disabled in this build".to_string())
     }
     #[cfg(feature = "torrent")]
     {
@@ -3979,6 +4264,14 @@ fn status_canonical_label(st: DownloadStatus) -> &'static str {
         DownloadStatus::Completed => "Completed",
         DownloadStatus::Error => "Error",
         DownloadStatus::WaitingRefresh => "WaitingRefresh",
+    }
+}
+
+struct AtomicFlagResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

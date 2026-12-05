@@ -380,7 +380,7 @@ impl SecretsVault {
         secret: &mut SecretString,
         strict: bool,
     ) -> MhsResult<()> {
-        let Some(raw) = secret.raw_persisted().map(str::to_owned) else {
+        let Some(raw) = secret.raw_persisted().map(|s| Zeroizing::new(s.to_owned())) else {
             return Ok(());
         };
         if raw.is_empty() {
@@ -508,6 +508,8 @@ impl SecretsVault {
             acct.account_status = "Not signed in".to_string();
         }
         cfg.paired_remote_devices.clear();
+        cfg.remote_pairing_code.clear();
+        cfg.remote_pairing_expires_utc.clear();
         cfg.saved_archive_passwords.clear();
         cfg.local_bridge_token
             .set_plain(generate_secure_random_hex_token(32));

@@ -7,8 +7,16 @@ param(
     [string]$SignToolPath = ''
 )
 $ErrorActionPreference = 'Stop'
-$shihabAppVersion = '2.0.0'
 $shihabProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$cargoTomlRaw = Get-Content -LiteralPath (Join-Path $shihabProjectRoot 'Cargo.toml') -Raw
+$verMatch = [regex]::Match($cargoTomlRaw, '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) {
+    throw "Failed to parse [workspace.package] version from Cargo.toml"
+}
+$shihabAppVersion = $verMatch.Groups[1].Value.Trim()
+if ($shihabAppVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid SemVer version in Cargo.toml: $shihabAppVersion"
+}
 $mehediBinDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $shihabProjectRoot 'bin' } else { $OutDir }
 $shihabObjDir = Join-Path $shihabProjectRoot 'obj'
 $shihabAssetsDir = Join-Path $shihabProjectRoot 'assets'

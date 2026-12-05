@@ -1421,3 +1421,109 @@ fn open_pinned_read_only_no_inherit_blocks_write_delete_and_junctions() {
         Err(Win32Error::ReparsePointDetected(_))
     ));
 }
+
+#[test]
+fn reg_delete_tree_rejects_empty_and_trailing_backslash_without_deleting_parent() {
+    let parent_subkey = format!(
+        r"Software\ShihabMehediIDM_Win32EmptyLeafTest_{}",
+        std::process::id()
+    );
+    let child_subkey = format!(r"{parent_subkey}\Child");
+    struct RegCleanup(String);
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let _ = reg_delete_tree(RegHive::CurrentUser, RegView::Default, &self.0);
+        }
+    }
+    let _cleanup = RegCleanup(parent_subkey.clone());
+
+    reg_write_sz(
+        RegHive::CurrentUser,
+        RegView::Default,
+        &parent_subkey,
+        None,
+        "keep-parent-default",
+    )
+    .expect("seed parent key");
+    reg_write_sz(
+        RegHive::CurrentUser,
+        RegView::Default,
+        &child_subkey,
+        Some("Leaf"),
+        "keep-child-val",
+    )
+    .expect("seed child key");
+
+    for invalid in [
+        String::new(),
+        "   ".to_string(),
+        r"\".to_string(),
+        format!(r"{parent_subkey}\"),
+        format!(r"\{parent_subkey}"),
+    ] {
+        let err = reg_delete_tree(RegHive::CurrentUser, RegView::Default, &invalid).unwrap_err();
+        assert!(
+            matches!(err, Win32Error::InvalidArgument(_)),
+            "expected InvalidArgument for {invalid:?}, got {err:?}"
+        );
+    }
+
+    assert_eq!(
+        reg_read_sz(RegHive::CurrentUser, RegView::Default, &parent_subkey, None).unwrap(),
+        Some("keep-parent-default".to_string())
+    );
+    assert_eq!(
+        reg_read_sz(
+            RegHive::CurrentUser,
+            RegView::Default,
+            &child_subkey,
+            Some("Leaf")
+        )
+        .unwrap(),
+        Some("keep-child-val".to_string())
+    );
+}
+
+#[cfg(feature = "full")]
+#[test]
+fn scoped_process_try_wait_distinguishes_exit_code_259_still_active() {
+    let job = ScopedJobObject::new().expect("ScopedJobObject::new");
+
+    // 1. A child that actually exits with status 259 (STILL_ACTIVE) MUST report Ok(Some(259)), not None.
+    let mut proc_259 = job
+        .spawn_command_in_job(
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &["/C".to_string(), "exit /B 259".to_string()],
+            &[],
+            None,
+        )
+        .expect("spawn cmd exit 259");
+    let waited = proc_259.wait_timeout(5000).expect("wait_timeout 259");
+    assert_eq!(waited, Some(259));
+    assert_eq!(
+        proc_259.try_wait().expect("try_wait after exit 259"),
+        Some(259)
+    );
+
+    // 2. A running child MUST still report Ok(None) while running, then Ok(Some(_)) after kill.
+    let exe = std::env::current_exe().unwrap();
+    let mut sleeper = job
+        .spawn_command_in_job(
+            &exe,
+            &[
+                "--exact".to_string(),
+                "job_child_helper_noop_unless_env_set".to_string(),
+                "--nocapture".to_string(),
+            ],
+            &[(
+                "MHS_WIN32_CHILD_MODE".to_string(),
+                "grandchild_sleep".to_string(),
+            )],
+            None,
+        )
+        .expect("spawn sleeping child");
+    assert_eq!(sleeper.try_wait().expect("try_wait while alive"), None);
+    sleeper.kill().expect("kill sleeper");
+    let killed_code = sleeper.wait().expect("wait sleeper");
+    assert_ne!(killed_code, 0);
+}

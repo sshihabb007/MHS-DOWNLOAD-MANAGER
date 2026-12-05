@@ -3,7 +3,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -496,7 +496,7 @@ pub fn run_crash_watchdog(parent_pid: u32, data_dir: &Path) -> i32 {
     loop {
         // SAFETY: `parent_handle` is a valid process handle with `SYNCHRONIZE`.
         let wait_res = unsafe { WaitForSingleObject(parent_handle.as_raw(), 5000) };
-        if wait_res == WAIT_OBJECT_0 {
+        if wait_res != WAIT_TIMEOUT {
             break;
         }
 

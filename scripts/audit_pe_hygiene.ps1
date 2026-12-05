@@ -345,11 +345,20 @@ public static class ShihabPeHygieneAuditor
         }
         else
         {
-            int len = (int)Math.Min((long)textSec.RawSize, (long)bytes.Length - textSec.RawPtr);
-            row.TextEntropy = ComputeShannonEntropy(bytes, (int)textSec.RawPtr, len);
-            if (row.TextEntropy >= 6.5)
+            int len = textSec.RawPtr < (uint)bytes.Length
+                ? (int)Math.Min((long)textSec.RawSize, (long)bytes.Length - textSec.RawPtr)
+                : 0;
+            if (len <= 0)
             {
-                row.Failures.Add(string.Format(".text Shannon entropy {0:F4} >= 6.5000.", row.TextEntropy));
+                row.Failures.Add(".text section has zero or out-of-bounds raw length.");
+            }
+            else
+            {
+                row.TextEntropy = ComputeShannonEntropy(bytes, (int)textSec.RawPtr, len);
+                if (row.TextEntropy >= 6.5)
+                {
+                    row.Failures.Add(string.Format(".text Shannon entropy {0:F4} >= 6.5000.", row.TextEntropy));
+                }
             }
         }
 
@@ -395,11 +404,12 @@ public static class ShihabPeHygieneAuditor
 
         string ascii = Encoding.GetEncoding(28591).GetString(bytes);
         string u16 = Encoding.Unicode.GetString(bytes);
+        string u16Odd = bytes.Length > 1 ? Encoding.Unicode.GetString(bytes, 1, bytes.Length - 1) : string.Empty;
 
         string[] devPaths = new[] { @"C:\Users\", @"D:\xampp\", @"\Shihab\" };
         for (int i = 0; i < devPaths.Length; i++)
         {
-            if (ContainsCi(ascii, devPaths[i]) || ContainsCi(u16, devPaths[i]))
+            if (ContainsCi(ascii, devPaths[i]) || ContainsCi(u16, devPaths[i]) || ContainsCi(u16Odd, devPaths[i]))
             {
                 row.DevPathMatches++;
                 row.Failures.Add("Dev machine path leaked: " + devPaths[i]);
@@ -410,15 +420,17 @@ public static class ShihabPeHygieneAuditor
         {
             "cmd.exe /c",
             "powershell.exe",
+            "powershell",
             "WScript.Shell",
             "VirtualAllocEx",
             "WriteProcessMemory",
             "CreateRemoteThread",
-            "NtUnmapViewOfSection"
+            "NtUnmapViewOfSection",
+            "CreateProcessWithTokenW"
         };
         for (int i = 0; i < forbidden.Length; i++)
         {
-            if (ContainsCi(ascii, forbidden[i]) || ContainsCi(u16, forbidden[i]))
+            if (ContainsCi(ascii, forbidden[i]) || ContainsCi(u16, forbidden[i]) || ContainsCi(u16Odd, forbidden[i]))
             {
                 row.ForbiddenMatches++;
                 row.Failures.Add("Forbidden SEC-11 string present: " + forbidden[i]);
@@ -427,15 +439,19 @@ public static class ShihabPeHygieneAuditor
 
         // Verify IsDebuggerPresent never appears in .text and any occurrence in the file
         // is strictly an IMAGE_IMPORT_BY_NAME entry in the PE Import Table (from static MSVC CRT).
-        if (textSec != null)
+        if (textSec != null && textSec.RawPtr < (uint)bytes.Length)
         {
             int tLen = (int)Math.Min((long)textSec.RawSize, (long)bytes.Length - textSec.RawPtr);
-            string textAscii = Encoding.GetEncoding(28591).GetString(bytes, (int)textSec.RawPtr, tLen);
-            string textU16 = Encoding.Unicode.GetString(bytes, (int)textSec.RawPtr, tLen);
-            if (ContainsCi(textAscii, "IsDebuggerPresent") || ContainsCi(textU16, "IsDebuggerPresent"))
+            if (tLen > 0)
             {
-                row.IsDebuggerPresentInText = true;
-                row.Failures.Add("IsDebuggerPresent found inside .text.");
+                string textAscii = Encoding.GetEncoding(28591).GetString(bytes, (int)textSec.RawPtr, tLen);
+                string textU16 = Encoding.Unicode.GetString(bytes, (int)textSec.RawPtr, tLen);
+                string textU16Odd = tLen > 1 ? Encoding.Unicode.GetString(bytes, (int)textSec.RawPtr + 1, tLen - 1) : string.Empty;
+                if (ContainsCi(textAscii, "IsDebuggerPresent") || ContainsCi(textU16, "IsDebuggerPresent") || ContainsCi(textU16Odd, "IsDebuggerPresent"))
+                {
+                    row.IsDebuggerPresentInText = true;
+                    row.Failures.Add("IsDebuggerPresent found inside .text.");
+                }
             }
         }
 
@@ -456,7 +472,7 @@ public static class ShihabPeHygieneAuditor
             }
             searchPos = idx + dbgNeedle.Length;
         }
-        if (ContainsCi(u16, dbgNeedle))
+        if (ContainsCi(u16, dbgNeedle) || ContainsCi(u16Odd, dbgNeedle))
         {
             row.IsDebuggerPresentOutsideIat = true;
             row.Failures.Add("UTF-16 IsDebuggerPresent string found in binary.");

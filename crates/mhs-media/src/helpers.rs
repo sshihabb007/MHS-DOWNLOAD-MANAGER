@@ -23,7 +23,7 @@ use mhs_win32::{
 };
 use regex::Regex;
 use reqwest::Method;
-use reqwest::header::{ACCEPT, HeaderValue};
+use reqwest::header::{ACCEPT, HeaderValue, LOCATION};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -165,8 +165,14 @@ impl TempSecretFile {
 
         let mut file = create_restricted_file(&path)
             .map_err(|e| MhsError::Io(std::io::Error::other(e.to_string())))?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+        if let Err(err) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(MhsError::Io(err));
+        }
 
         Ok(Some(Self {
             path,
@@ -518,14 +524,51 @@ impl MediaHelpersManager {
         Ok(())
     }
 
+    async fn send_helper_origin_checked_redirects(
+        &self,
+        initial_url: &str,
+        accept: Option<HeaderValue>,
+    ) -> MhsResult<reqwest::Response> {
+        const MAX_HELPER_REDIRECTS: usize = 5;
+        let mut current = self.validate_helper_source_url(initial_url)?;
+        for _hop in 0..=MAX_HELPER_REDIRECTS {
+            let mut spec = HttpRequestSpec::new(Method::GET, current.to_string());
+            if let Some(ref val) = accept {
+                spec.headers.insert(ACCEPT, val.clone());
+            }
+            let resp = self.http.send_no_redirects(spec).await?;
+            let code = resp.status().as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MhsError::InvalidUrl("helper redirect missing Location header".into())
+                    })?;
+                let next = current.join(loc).map_err(|e| {
+                    MhsError::InvalidUrl(format!("malformed helper redirect URI {loc:?}: {e}"))
+                })?;
+                current = self.validate_helper_source_url(next.as_str())?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(MhsError::Io(std::io::Error::other(format!(
+            "too many helper HTTP redirects (> {MAX_HELPER_REDIRECTS})"
+        ))))
+    }
+
     async fn fetch_expected_sha256_from_sidecar(
         &self,
         sums_url: &str,
         asset_name: &str,
     ) -> MhsResult<String> {
-        let validated = self.validate_helper_source_url(sums_url)?;
-        let spec = HttpRequestSpec::new(Method::GET, validated.to_string());
-        let resp = self.http.send(spec).await?;
+        let resp = self
+            .send_helper_origin_checked_redirects(sums_url, None)
+            .await?;
         let status = resp.status();
         let bytes = read_bounded_bytes(resp, MAX_TEXT_RESPONSE_BYTES, "helper sums").await?;
         if !status.is_success() {
@@ -548,13 +591,12 @@ impl MediaHelpersManager {
         api_url: &str,
         asset_name: &str,
     ) -> MhsResult<String> {
-        let validated = self.validate_helper_source_url(api_url)?;
-        let mut spec = HttpRequestSpec::new(Method::GET, validated.to_string());
-        spec.headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/vnd.github+json"),
-        );
-        let resp = self.http.send(spec).await?;
+        let resp = self
+            .send_helper_origin_checked_redirects(
+                api_url,
+                Some(HeaderValue::from_static("application/vnd.github+json")),
+            )
+            .await?;
         let status = resp.status();
         let bytes = read_bounded_bytes(resp, MAX_TEXT_RESPONSE_BYTES, "github release").await?;
         if !status.is_success() {
@@ -648,9 +690,7 @@ impl MediaHelpersManager {
                 "refusing unverified helper download without SHA-256 digest".into(),
             ));
         }
-        let validated = self.validate_helper_source_url(url)?;
-        let spec = HttpRequestSpec::new(Method::GET, validated.to_string());
-        let resp = self.http.send(spec).await?;
+        let resp = self.send_helper_origin_checked_redirects(url, None).await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(MhsError::HttpStatus {
@@ -802,13 +842,22 @@ impl MediaHelpersManager {
         }
 
         let save_dir = PathBuf::from(item.save_directory.trim());
-        if save_dir.as_os_str().is_empty() || has_reparse_point_in_path(&save_dir) {
+        if save_dir.as_os_str().is_empty()
+            || !save_dir.is_absolute()
+            || has_reparse_point_in_path(&save_dir)
+        {
             return Err(MhsError::PathUnsafe(format!(
                 "invalid or unsafe save directory: {}",
                 item.save_directory
             )));
         }
         std::fs::create_dir_all(&save_dir)?;
+        if !save_dir.is_absolute() || has_reparse_point_in_path(&save_dir) {
+            return Err(MhsError::PathUnsafe(format!(
+                "unsafe save directory after creation: {}",
+                save_dir.display()
+            )));
+        }
 
         let ffmpeg_exe = self.tool_executable_path("ffmpeg");
         let has_ffmpeg = ffmpeg_exe.is_file();
@@ -874,22 +923,25 @@ impl MediaHelpersManager {
             argv.push(eff_audio_fmt.clone());
             argv.push("--audio-quality".to_string());
             argv.push("0".to_string());
-        } else if !item.ytdlp_format_selector.trim().is_empty() {
+        } else {
             let mut sel = strip_control_chars(&item.ytdlp_format_selector)
                 .trim()
                 .to_string();
             if sel.eq_ignore_ascii_case("compatible") {
                 sel = COMPATIBLE_FORMAT_SELECTOR.to_string();
             }
-            argv.push("-f".to_string());
-            argv.push(sel);
-            if has_ffmpeg {
-                argv.push("--merge-output-format".to_string());
-                argv.push("mp4".to_string());
+            if !sel.is_empty() {
+                if sel.starts_with('-') {
+                    return Err(MhsError::Internal(
+                        "yt-dlp format selector must not start with '-'".into(),
+                    ));
+                }
+                argv.push("-f".to_string());
+                argv.push(sel);
+            } else {
+                argv.push("-f".to_string());
+                argv.push("bv*+ba/b".to_string());
             }
-        } else {
-            argv.push("-f".to_string());
-            argv.push("bv*+ba/b".to_string());
             if has_ffmpeg {
                 argv.push("--merge-output-format".to_string());
                 argv.push("mp4".to_string());
@@ -899,22 +951,32 @@ impl MediaHelpersManager {
         if item.embed_chapters && has_ffmpeg && eff_audio_fmt.is_empty() {
             argv.push("--embed-chapters".to_string());
         }
-        if !item.subtitle_languages.trim().is_empty() {
+        let clean_subs = strip_control_chars(&item.subtitle_languages)
+            .trim()
+            .to_string();
+        if !clean_subs.is_empty() {
+            if clean_subs.starts_with('-') {
+                return Err(MhsError::Internal(
+                    "subtitle languages selector must not start with '-'".into(),
+                ));
+            }
             argv.push("--write-subs".to_string());
             argv.push("--write-auto-subs".to_string());
             argv.push("--sub-langs".to_string());
-            argv.push(strip_control_chars(&item.subtitle_languages));
+            argv.push(clean_subs);
             if item.embed_subtitles && has_ffmpeg {
                 argv.push("--embed-subs".to_string());
             }
         }
-        if !item.referer.trim().is_empty() {
+        let clean_referer = strip_control_chars(&item.referer).trim().to_string();
+        if !clean_referer.is_empty() {
             argv.push("--referer".to_string());
-            argv.push(strip_control_chars(&item.referer));
+            argv.push(clean_referer);
         }
-        if !item.user_agent.trim().is_empty() {
+        let clean_ua = strip_control_chars(&item.user_agent).trim().to_string();
+        if !clean_ua.is_empty() {
             argv.push("--user-agent".to_string());
-            argv.push(strip_control_chars(&item.user_agent));
+            argv.push(clean_ua);
         }
 
         // Write cookies strictly via TempSecretFile (`--config-locations`), NEVER on argv!
@@ -1123,7 +1185,10 @@ impl MediaHelpersManager {
         }
 
         let save_dir = PathBuf::from(item.save_directory.trim());
-        if save_dir.as_os_str().is_empty() || has_reparse_point_in_path(&save_dir) {
+        if save_dir.as_os_str().is_empty()
+            || !save_dir.is_absolute()
+            || has_reparse_point_in_path(&save_dir)
+        {
             return Err(MhsError::PathUnsafe(
                 "invalid gallery save directory".into(),
             ));
@@ -1137,6 +1202,14 @@ impl MediaHelpersManager {
         let target_folder = resolve_path_strictly_under_root(&save_dir, &stem)
             .unwrap_or_else(|_| save_dir.join("Image_Gallery"));
         std::fs::create_dir_all(&target_folder)?;
+        if !save_dir.is_absolute()
+            || has_reparse_point_in_path(&save_dir)
+            || has_reparse_point_in_path(&target_folder)
+        {
+            return Err(MhsError::PathUnsafe(
+                "unsafe gallery directory after creation".into(),
+            ));
+        }
 
         let tools_dir = self.tools_dir()?;
         let gdl_exe = self.tool_executable_path("gallery-dl");
@@ -1317,6 +1390,14 @@ impl MediaHelpersManager {
         input_path: &Path,
         save_dir: &Path,
     ) -> MhsResult<PathBuf> {
+        if !save_dir.is_absolute()
+            || has_reparse_point_in_path(save_dir)
+            || has_reparse_point_in_path(input_path)
+        {
+            return Err(MhsError::PathUnsafe(
+                "refusing relative or reparse path for ffmpeg remux".into(),
+            ));
+        }
         let mut leaf = input_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1328,18 +1409,21 @@ impl MediaHelpersManager {
         let stem = Path::new(&leaf)
             .file_stem()
             .and_then(|s| s.to_str())
+            .map(|s| s.trim_start_matches('-'))
             .filter(|s| !s.is_empty())
             .unwrap_or("live_recording");
         let target_mp4 = resolve_unique_child_file(save_dir, &format!("{stem}.mp4"))?;
+        let in_arg = safe_ffmpeg_file_arg(input_path);
+        let out_arg = safe_ffmpeg_file_arg(&target_mp4);
         let args = vec![
             "-y".to_string(),
             "-i".to_string(),
-            input_path.to_string_lossy().into_owned(),
+            in_arg,
             "-c".to_string(),
             "copy".to_string(),
             "-movflags".to_string(),
             "+faststart".to_string(),
-            target_mp4.to_string_lossy().into_owned(),
+            out_arg,
         ];
         let cfg = self.policy.config_snapshot();
         let cancel = CancellationToken::new();
@@ -2057,6 +2141,15 @@ fn resolve_unique_child_file(dir: &Path, file_name: &str) -> MhsResult<PathBuf> 
         }
     }
     Err(MhsError::Internal("too many filename collisions".into()))
+}
+
+fn safe_ffmpeg_file_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with('-') {
+        format!(".{}{raw}", std::path::MAIN_SEPARATOR)
+    } else {
+        raw.into_owned()
+    }
 }
 
 fn parse_unit_bytes(val: f64, unit: &str) -> i64 {

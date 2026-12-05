@@ -25,7 +25,6 @@ use mhs_core::error::{MhsError, MhsResult};
 use mhs_engine::MAIN_QUEUE_NAME;
 use mhs_win32::disable_handle_inheritance;
 use regex::Regex;
-use socket2::SockRef;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -316,7 +315,6 @@ async fn serve_cnl2_connection(
     permit: OwnedSemaphorePermit,
 ) {
     let _permit = permit;
-    let _ = SockRef::from(&stream).set_linger(Some(Duration::from_secs(2)));
     let io = TokioIo::new(TimeoutWriteStream::new(stream, state.write_timeout));
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = state.clone();

@@ -351,6 +351,7 @@ pub struct ChromeWindowConfig {
     pub resizable: bool,
     pub visible: bool,
     pub intercept_close: bool,
+    pub intercept_minimize: bool,
 }
 
 impl Default for ChromeWindowConfig {
@@ -366,6 +367,7 @@ impl Default for ChromeWindowConfig {
             resizable: true,
             visible: true,
             intercept_close: false,
+            intercept_minimize: false,
         }
     }
 }
@@ -1527,14 +1529,15 @@ fn dispatch_caption_button_click(
                 .push(ChromeAction::BackgroundMinimize);
         }
         CaptionButton::Minimize => {
-            {
-                inner
-                    .borrow_mut()
-                    .pending_actions
-                    .push(ChromeAction::Minimize);
-            }
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let intercept = {
+                let mut st = inner.borrow_mut();
+                st.pending_actions.push(ChromeAction::Minimize);
+                st.config.intercept_minimize
+            };
+            if !intercept {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
             }
         }
         CaptionButton::MaximizeRestore => {

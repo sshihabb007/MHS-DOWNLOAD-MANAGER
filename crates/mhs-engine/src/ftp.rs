@@ -1,5 +1,6 @@
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::windows::io::AsRawSocket as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +18,11 @@ use mhs_core::ssrf::validate_external_uri;
 use mhs_net::{
     IpFamily, NetworkPolicyManager, ResolvedNicBinding, dial_tcp_bound, lookup_geoip_code,
 };
-use mhs_win32::{check_disk_preflight, has_reparse_point_in_path, write_zone_identifier};
+use mhs_win32::{
+    check_disk_preflight, disable_handle_inheritance, has_reparse_point_in_path,
+    write_zone_identifier,
+};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
@@ -1026,7 +1031,19 @@ impl FtpControlSession {
                 Ok(FtpStream::Plain(data_tcp))
             }
         } else {
-            let listener = TcpListener::bind(SocketAddr::new(self.local_ip, 0)).await?;
+            let domain = if self.local_ip.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            };
+            let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+            sock.set_no_inherit(true)?;
+            let _ = disable_handle_inheritance(sock.as_raw_socket() as isize);
+            sock.set_nonblocking(true)?;
+            sock.bind(&SocketAddr::new(self.local_ip, 0).into())?;
+            sock.listen(1)?;
+            let std_listener: std::net::TcpListener = sock.into();
+            let listener = TcpListener::from_std(std_listener)?;
             let local_port = listener.local_addr()?.port();
             self.send_active_port_cmd(local_port, cancel).await?;
 
@@ -1055,6 +1072,7 @@ impl FtpControlSession {
                     res.map_err(|_| MhsError::Io(io::Error::new(ErrorKind::TimedOut, "FTP active data accept timed out")))??
                 }
             };
+            let _ = disable_handle_inheritance(data_tcp.as_raw_socket() as isize);
             if accepted_peer.ip() != self.peer_ip {
                 return Err(MhsError::SsrfBlocked(format!(
                     "blocked unexpected active FTP data peer {} (expected {})",

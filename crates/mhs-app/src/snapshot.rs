@@ -76,6 +76,20 @@ pub struct QueueSummaryView {
     pub enable_periodic_sync: bool,
 }
 
+/// Installation/download progress state for [`UpdateStatusView`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateInstallState {
+    #[default]
+    Idle,
+    Downloading {
+        bytes_received: u64,
+        total_bytes: u64,
+    },
+    VerifyingSha256,
+    ReadyToRestart,
+    Failed(String),
+}
+
 /// Auto-update status summary reflected in [`UiSnapshot`] and `BridgeStatusReply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStatusView {
@@ -85,6 +99,10 @@ pub struct UpdateStatusView {
     pub latest_html_url: Option<String>,
     pub checking: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub latest_result: Option<mhs_media::UpdateCheckResult>,
+    #[serde(default)]
+    pub install_state: UpdateInstallState,
 }
 
 impl Default for UpdateStatusView {
@@ -96,6 +114,8 @@ impl Default for UpdateStatusView {
             latest_html_url: None,
             checking: false,
             last_error: None,
+            latest_result: None,
+            install_state: UpdateInstallState::Idle,
         }
     }
 }
@@ -170,6 +190,8 @@ pub enum EngineCommand {
     UpdateConfig(Box<AppConfig>),
     ToggleIntegration,
     TriggerUpdateCheck,
+    CheckForUpdates { force: bool },
+    ApplyVerifiedUpdate,
     ShowMainWindow,
     OpenUpdater,
     Shutdown,

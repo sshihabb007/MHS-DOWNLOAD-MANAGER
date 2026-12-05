@@ -3294,6 +3294,7 @@ async fn query_dht_peers(
     let mut found = Vec::new();
     let mut seen_peers = HashSet::new();
     let mut queried = HashSet::new();
+    let mut pending_tx: HashMap<SocketAddr, [u8; 2]> = HashMap::new();
     let mut tokens: HashMap<SocketAddr, Vec<u8>> = HashMap::new();
 
     for round in 0..2u8 {
@@ -3309,6 +3310,7 @@ async fn query_dht_peers(
             let tx = [b'd', (round * 16 + idx as u8) & 0x7F];
             let pkt = build_dht_get_peers(&tx, &self_node_id, info_hash);
             if sock.send_to(&pkt, ep).await.is_ok() {
+                pending_tx.insert(ep, tx);
                 sent += 1;
             }
         }
@@ -3329,6 +3331,13 @@ async fn query_dht_peers(
                     if root.dict_get_str("y").and_then(BencodeNode::as_bytes) != Some(b"r") {
                         continue;
                     }
+                    let Some(expected_tx) = pending_tx.get(&from_ep).copied() else {
+                        continue;
+                    };
+                    if root.dict_get_str("t").and_then(BencodeNode::as_bytes) != Some(&expected_tx) {
+                        continue;
+                    }
+                    pending_tx.remove(&from_ep);
                     let Some(r) = root.dict_get_str("r") else { continue; };
                     if let Some(tok) = r.dict_get_str("token").and_then(BencodeNode::as_bytes)
                         && !tok.is_empty()
@@ -3336,14 +3345,16 @@ async fn query_dht_peers(
                         tokens.insert(from_ep, tok.to_vec());
                     }
                     if let Some(vals) = r.dict_get_str("values").and_then(BencodeNode::as_list) {
+                        let mut batch = Vec::new();
                         for item in vals {
                             if let Some(pb) = item.as_bytes()
                                 && pb.len() == 6
                             {
-                                parse_compact_ipv4_peers(pb, loopback_policy, &blocklist, &mut found);
+                                parse_compact_ipv4_peers(pb, loopback_policy, &blocklist, &mut batch);
                             }
                         }
-                        found.retain(|p| seen_peers.insert(*p) || true);
+                        batch.retain(|p| seen_peers.insert(*p));
+                        found.extend(batch);
                     }
                     if let Some(nb) = r.dict_get_str("nodes").and_then(BencodeNode::as_bytes) {
                         for &chunk in nb.as_chunks::<26>().0.iter().take(32) {
@@ -3774,6 +3785,8 @@ async fn fetch_magnet_metadata_from_peer(
                 if peer_ut_meta_id == 0 || metadata_size == 0 || metadata_size > 4 * 1024 * 1024 {
                     return Ok(None);
                 }
+                received_count = 0;
+                next_to_req = 0;
                 assembled = vec![0u8; metadata_size];
                 total_meta_pieces = metadata_size.div_ceil(BLOCK_SIZE);
                 received = vec![false; total_meta_pieces];
@@ -4570,7 +4583,7 @@ async fn run_session_lifecycle(
         || !meta.direct_peer_hints.is_empty()
         || !meta.web_seeds.is_empty();
     let mut completed_announced = false;
-    let seed_start = Instant::now();
+    let mut seed_start: Option<Instant> = None;
 
     'reconfigure: loop {
         config_rx.borrow_and_update();
@@ -4946,6 +4959,7 @@ async fn run_session_lifecycle(
 
         // 8. Optional seeding phase bounded by ratio / duration / cancel / live NIC or config change.
         if req.keep_seeding && listen_port > 0 && !cancel.is_cancelled() {
+            let seeding_started = *seed_start.get_or_insert_with(Instant::now);
             let target_ratio = if req.target_share_ratio > 0.0 {
                 req.target_share_ratio
             } else {
@@ -4973,7 +4987,7 @@ async fn run_session_lifecycle(
                     break;
                 }
                 if let Some(limit) = max_duration
-                    && seed_start.elapsed() >= limit
+                    && seeding_started.elapsed() >= limit
                 {
                     break;
                 }

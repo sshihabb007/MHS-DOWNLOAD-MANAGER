@@ -242,6 +242,9 @@ jobs:
           if ($UninstProc.ExitCode -ne 0) {
             throw "Silent uninstall smoke test failed with exit code $($UninstProc.ExitCode)"
           }
+          if (Test-Path -LiteralPath $VerifyInstallDir) {
+            throw "Silent uninstall smoke test left behind install directory: $VerifyInstallDir"
+          }
           foreach ($d in @($VerifyInstallDir, $VerifyCfgDir)) {
             if (Test-Path -LiteralPath $d) {
               Remove-Item -LiteralPath $d -Recurse -Force

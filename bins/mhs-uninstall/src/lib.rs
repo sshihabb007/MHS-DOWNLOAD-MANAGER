@@ -750,7 +750,12 @@ pub fn run_uninstaller(args: &[OsString]) -> i32 {
         return 1;
     }
 
-    if !path_exists(&install_dir) {
+    let Ok(install_w) = to_wide_null(install_dir.as_os_str()) else {
+        return 1;
+    };
+    // SAFETY: `install_w` is NUL-terminated UTF-16.
+    let install_attrs = unsafe { GetFileAttributesW(install_w.as_ptr()) };
+    if install_attrs == INVALID_FILE_ATTRIBUTES {
         if !opts.silent && !opts.elevated_worker {
             show_message_box(
                 "MHS Uninstaller",
@@ -759,6 +764,18 @@ pub fn run_uninstaller(args: &[OsString]) -> i32 {
             );
         }
         return 0;
+    }
+    if (install_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (install_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        if !opts.silent && !opts.elevated_worker {
+            show_message_box(
+                "MHS Uninstaller",
+                "Refused unsafe or non-directory uninstall target.",
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        return 1;
     }
 
     let data_dir = get_app_data_dir();
@@ -843,7 +860,16 @@ pub fn run_uninstaller(args: &[OsString]) -> i32 {
         return code;
     }
 
-    execute_uninstall(&install_dir, data_dir.as_deref(), &opts);
+    if let Err(err) = execute_uninstall(&install_dir, data_dir.as_deref(), &opts) {
+        if !opts.silent && !opts.elevated_worker {
+            show_message_box(
+                "MHS Uninstaller",
+                &format!("Uninstall did not complete cleanly: {err}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        return 1;
+    }
 
     if !opts.silent && !opts.elevated_worker {
         show_message_box(
@@ -898,7 +924,11 @@ fn resolve_install_dir(opts: &UninstallOptions) -> Option<PathBuf> {
 }
 
 #[inline(never)]
-fn execute_uninstall(install_dir: &Path, data_dir: Option<&Path>, opts: &UninstallOptions) {
+pub fn execute_uninstall(
+    install_dir: &Path,
+    data_dir: Option<&Path>,
+    opts: &UninstallOptions,
+) -> Result<(), &'static str> {
     let _installer_mutex = acquire_installer_mutex().ok().flatten();
 
     let bridge_port = resolve_configured_bridge_port(data_dir);
@@ -933,13 +963,15 @@ fn execute_uninstall(install_dir: &Path, data_dir: Option<&Path>, opts: &Uninsta
     let self_exe = current_module_path();
     let cleanup_res = cleanup_install_directory(install_dir, self_exe.as_deref());
 
-    if opts.remove_data
+    let data_res = if opts.remove_data
         && let Some(dd) = data_dir
     {
-        let _ = cleanup_user_data_directory(dd);
-    }
+        cleanup_user_data_directory(dd)
+    } else {
+        Ok(())
+    };
 
-    if let Err(_) = cleanup_res
+    if cleanup_res.is_err()
         && let Some(ref exe) = self_exe
         && wide_is_equal_or_under_ci(
             &normalize_wide_no_trailing(exe),
@@ -949,6 +981,13 @@ fn execute_uninstall(install_dir: &Path, data_dir: Option<&Path>, opts: &Uninsta
     {
         let _ = schedule_delete_on_reboot(install_dir);
     }
+
+    let outcome = cleanup_res?;
+    if outcome.failures > 0 && !outcome.scheduled_reboot {
+        return Err("failed to remove one or more installed files");
+    }
+    data_res?;
+    Ok(())
 }
 
 #[inline(never)]
@@ -967,7 +1006,11 @@ fn stop_running_mdm(install_dir: &Path, data_dir: Option<&Path>, bridge_port: u1
         return;
     }
 
-    let proc_wait = open_process_handle(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION);
+    let proc_wait = open_process_handle(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        .filter(|h| {
+            query_handle_image_path(h.0)
+                .is_some_and(|p| wide_eq_ci(&normalize_wide_no_trailing(&p), &expected_norm))
+        });
     let token = read_bridge_token(data_dir);
     let _ = send_graceful_exit_request(bridge_port, token.as_deref());
 

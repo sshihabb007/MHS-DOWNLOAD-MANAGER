@@ -1811,3 +1811,93 @@ async fn round1_ssrf_blocked_on_video_info_ytdlp_gallery_and_remote_ui() {
     remote_handle.shutdown_wait().await;
     bridge.shutdown_wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_video_and_playlist_info_succeed_above_2_5s_via_35s_live_bridge_timeout() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (store, kernel) = make_test_kernel(&tmp);
+
+    let hooks = BridgeHooks {
+        video_info_resolver: Some(Arc::new(|url, is_pl| {
+            Box::pin(async move {
+                // Exceeds fast 2.5s `LIVE_BRIDGE_TIMEOUT`, well within 35s `VIDEO_INFO_LIVE_BRIDGE_TIMEOUT`.
+                tokio::time::sleep(Duration::from_millis(2750)).await;
+                Ok(json!({
+                    "ok": true,
+                    "url": url,
+                    "isPlaylist": is_pl,
+                    "slowLiveBridge": true
+                }))
+            })
+        })),
+        ..Default::default()
+    };
+
+    let bridge = start_bridge_server_with_options(
+        kernel.clone(),
+        BridgeServerOptions {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            use_ambient_app_paths: false,
+            hooks,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let bridge_port = bridge.port();
+
+    // 1. MCP `playlist_info` succeeds over live bridge at ~2.75s without hitting 2.5s fallback
+    let mcp_opts = McpServerOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        ..Default::default()
+    };
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 901,
+        "method": "tools/call",
+        "params": {
+            "name": "playlist_info",
+            "arguments": { "url": "https://video.example.com/playlist?list=PL123" }
+        }
+    })
+    .to_string();
+    let mcp_raw =
+        tokio::task::spawn_blocking(move || handle_mcp_line(&mcp_req, &mcp_opts).unwrap())
+            .await
+            .expect("mcp spawn_blocking");
+    let mcp_val: Value = serde_json::from_str(&mcp_raw).unwrap();
+    let mcp_txt = mcp_val["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let mcp_body: Value = serde_json::from_str(mcp_txt).expect("valid bridge JSON from MCP");
+    assert_eq!(mcp_body["slowLiveBridge"], json!(true));
+    assert_eq!(mcp_body["isPlaylist"], json!(true));
+
+    // 2. CLI `video-info` succeeds over live bridge at ~2.75s without hitting 2.5s fallback
+    let cli_opts = CliExecOptions {
+        custom_config_dir: Some(store.base_dir().to_path_buf()),
+        store: Some(store.clone()),
+        bridge_port_override: Some(bridge_port),
+        ..Default::default()
+    };
+    let (rc, out_bytes) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let cmd = CliCommand::from_raw_args(&[
+            "video-info".to_string(),
+            "https://video.example.com/watch?v=slow".to_string(),
+        ]);
+        let rc = run_cli_subcommand_with_io(&cmd, &cli_opts, &mut out, &mut err).unwrap();
+        (rc, out)
+    })
+    .await
+    .expect("cli spawn_blocking");
+    assert_eq!(rc, 0);
+    let cli_body: Value = serde_json::from_slice(&out_bytes).expect("valid bridge JSON from CLI");
+    assert_eq!(cli_body["slowLiveBridge"], json!(true));
+    assert_eq!(cli_body["isPlaylist"], json!(false));
+
+    bridge.shutdown_wait().await;
+}

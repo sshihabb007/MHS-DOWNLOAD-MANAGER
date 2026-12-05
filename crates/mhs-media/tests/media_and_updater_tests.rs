@@ -1097,6 +1097,32 @@ async fn rss_parser_atom_torznab_dedup_regex_ssrf_and_xxe_rejection() {
     assert!(torz.download_url.starts_with("magnet:?xt=urn:btih:"));
     assert_eq!(torz.size_bytes, 2_147_483_648);
 
+    // 3b. FTP / FTPS items are permitted in RSS feeds while internal/loopback FTP SSRF is blocked
+    let ftp_rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Mirror Feed</title>
+  <item><title>Public FTP</title><guid>ftp-1</guid><link>ftp://ftp.example.com/pub/release.tar.gz</link></item>
+  <item><title>Public FTPS</title><guid>ftps-1</guid><enclosure url="ftps://ftp.example.com/pub/release.sig" length="512" /></item>
+  <item><title>SSRF FTP Loopback</title><guid>ftp-ssrf</guid><link>ftp://127.0.0.1/secret.bin</link></item>
+</channel></rss>"#;
+    let parsed_ftp = RssFeedManager::parse_feed_xml(ftp_rss_xml.as_bytes()).expect("parse FTP RSS");
+    assert_eq!(
+        parsed_ftp.items.len(),
+        2,
+        "ftp:// and ftps:// public URLs must be allowed while loopback ftp:// is filtered"
+    );
+    assert!(
+        parsed_ftp
+            .items
+            .iter()
+            .any(|i| i.guid_id == "ftp-1" && i.download_url.starts_with("ftp://"))
+    );
+    assert!(
+        parsed_ftp
+            .items
+            .iter()
+            .any(|i| i.guid_id == "ftps-1" && i.download_url.starts_with("ftps://"))
+    );
+
     // 4. Parse Atom feed (preferring rel="enclosure")
     let parsed_atom = RssFeedManager::parse_feed_xml(atom_xml.as_bytes()).expect("parse Atom");
     assert_eq!(parsed_atom.feed_title, "Nightly Builds Atom");
@@ -1744,4 +1770,67 @@ async fn round1_sha256sums_conflict_mega_debrid_redaction_and_bounded_stdout() {
         2500,
         "every \\r-delimited line should dispatch to on_stdout_line"
     );
+}
+
+#[tokio::test]
+async fn ytdlp_flag_injection_and_temp_secret_file_error_handling() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = AppConfig::default();
+    let policy = make_test_policy(cfg.clone());
+    let mgr = MediaHelpersManager::new(tmp.path(), policy);
+
+    let tools_dir = mgr.tools_dir().expect("tools_dir");
+    std::fs::write(tools_dir.join("yt-dlp.exe"), b"MZ-DUMMY").unwrap();
+
+    let dl_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // Leading `-` in ytdlp_format_selector MUST fail closed before spawning yt-dlp.exe
+    let bad_fmt_item = mhs_core::models::DownloadItem {
+        url: "https://example.com/watch?v=dQw4w9WgXcQ".to_string(),
+        save_directory: dl_dir.to_string_lossy().into_owned(),
+        file_name: "video.mp4".to_string(),
+        ytdlp_format_selector: "--exec calc.exe".to_string(),
+        ..Default::default()
+    };
+    let fmt_err = mgr
+        .execute_ytdlp_download(&bad_fmt_item, &cfg, "", 0, None, &cancel, None)
+        .await
+        .expect_err("leading '-' in ytdlp_format_selector must fail closed");
+    assert!(
+        fmt_err.to_string().contains("start with '-'"),
+        "unexpected error: {fmt_err}"
+    );
+
+    // Leading `-` in subtitle_languages MUST fail closed before spawning yt-dlp.exe
+    let bad_sub_item = mhs_core::models::DownloadItem {
+        url: "https://example.com/watch?v=dQw4w9WgXcQ".to_string(),
+        save_directory: dl_dir.to_string_lossy().into_owned(),
+        file_name: "video.mp4".to_string(),
+        subtitle_languages: "-o evil".to_string(),
+        ..Default::default()
+    };
+    let sub_err = mgr
+        .execute_ytdlp_download(&bad_sub_item, &cfg, "", 0, None, &cancel, None)
+        .await
+        .expect_err("leading '-' in subtitle_languages must fail closed");
+    assert!(
+        sub_err.to_string().contains("start with '-'"),
+        "unexpected error: {sub_err}"
+    );
+
+    // TempSecretFile creates restricted cookie file and wipes + unlinks cleanly on drop
+    let cookie_path = {
+        let sf = TempSecretFile::create_ytdlp_cookie_config(&tools_dir, "sid=secret123")
+            .expect("create_ytdlp_cookie_config")
+            .expect("cookie file present");
+        let p = sf.path().to_path_buf();
+        assert!(p.is_file());
+        let dacl = inspect_file_dacl(&p).expect("inspect cookie file DACL");
+        assert!(dacl.is_protected);
+        assert_eq!(dacl.aces.len(), 2);
+        p
+    };
+    assert!(!cookie_path.exists(), "TempSecretFile must unlink on drop");
 }

@@ -817,7 +817,7 @@ impl Drop for StageDirGuard {
 /// NTFS junctions, > 200:1 bombs above 10 MiB, > 256 MiB total) fail closed without mutating `dest_root`.
 #[inline(never)]
 pub fn extract_payload_zip_safely<R, F>(
-    reader: R,
+    mut reader: R,
     dest_root: &Path,
     progress_cb: &mut F,
 ) -> Result<u64, String>
@@ -831,6 +831,13 @@ where
             dest_root.display()
         ));
     }
+
+    let archive_len = reader
+        .seek(std::io::SeekFrom::End(0))
+        .map_err(|e| format!("Failed sizing payload ZIP: {e}"))?;
+    reader
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("Failed rewinding payload ZIP: {e}"))?;
 
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("Invalid payload ZIP: {e}"))?;
     if archive.len() > MAX_ZIP_ENTRIES {
@@ -877,13 +884,19 @@ where
             continue;
         }
         let is_dir = entry.is_dir();
-        let comp = entry.compressed_size();
+        let declared_comp = entry.compressed_size();
+        let comp = declared_comp.min(archive_len);
         if !is_dir {
             let uncomp = entry.size();
             total_declared = total_declared
                 .checked_add(uncomp)
                 .ok_or_else(|| "Archive declared size overflow".to_string())?;
             check_zip_bomb_bounds(uncomp, comp, total_declared)?;
+            if declared_comp > archive_len {
+                return Err(format!(
+                    "Spoofed ZIP entry compressed_size ({declared_comp} > {archive_len}) for {raw_name}"
+                ));
+            }
         }
 
         plans.push(PlannedEntry {
@@ -2051,8 +2064,10 @@ where
         &format!("Waiting for running mdm.exe (PID {pid}) to exit..."),
     );
     if let Some(wait_h) = open_process_handle(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        && query_handle_image_path(wait_h.0)
+            .is_some_and(|p| wide_eq_ci(&normalize_wide_no_trailing(&p), &expected_norm))
     {
-        // SAFETY: `wait_h.0` is an open process handle with `SYNCHRONIZE` right.
+        // SAFETY: `wait_h.0` has been re-verified to belong to `<install_dir>\mdm.exe`.
         if unsafe { WaitForSingleObject(wait_h.0, 15_000) } != WAIT_TIMEOUT {
             return;
         }
@@ -2094,7 +2109,11 @@ fn stop_running_mdm<F>(
     }
 
     progress_cb(10, "Requesting graceful shutdown of running mdm.exe...");
-    let proc_wait = open_process_handle(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION);
+    let proc_wait = open_process_handle(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+        .filter(|h| {
+            query_handle_image_path(h.0)
+                .is_some_and(|p| wide_eq_ci(&normalize_wide_no_trailing(&p), &expected_norm))
+        });
     let token = read_bridge_token(data_dir);
     let _ = send_graceful_exit_request(bridge_port, token.as_deref());
 
@@ -2734,7 +2753,7 @@ fn run_silent_install(opts: &SetupOptions) -> i32 {
             Err(err) => {
                 if err == ERROR_CANCELLED && opts.relaunch && opts.update_mode {
                     let existing_exe = clean_dir.join("mdm.exe");
-                    if existing_exe.is_file() {
+                    if existing_exe.is_file() && !has_reparse_point_in_path(&existing_exe) {
                         let _ = spawn_detached_shell_execute(&existing_exe, "", false);
                     }
                 }

@@ -361,7 +361,18 @@ pub fn reg_delete_value(
 
 /// Recursively deletes `subkey` and all descendants under `hive` in `view`, ignoring missing keys.
 pub fn reg_delete_tree(hive: RegHive, view: RegView, subkey: &str) -> Win32Result<()> {
-    if let Some((parent_path, leaf)) = subkey.rsplit_once('\\') {
+    let trimmed = subkey.trim();
+    if trimmed.is_empty() || trimmed.starts_with('\\') || trimmed.ends_with('\\') {
+        return Err(Win32Error::InvalidArgument(
+            "registry subkey must be non-empty without leading or trailing backslash".into(),
+        ));
+    }
+    if let Some((parent_path, leaf)) = trimmed.rsplit_once('\\') {
+        if parent_path.is_empty() || leaf.is_empty() {
+            return Err(Win32Error::InvalidArgument(
+                "registry subkey must not have empty parent or leaf".into(),
+            ));
+        }
         let Some(parent_key) = open_subkey(hive, view, parent_path, KEY_ALL_ACCESS)? else {
             return Ok(());
         };
@@ -377,7 +388,7 @@ pub fn reg_delete_tree(hive: RegHive, view: RegView, subkey: &str) -> Win32Resul
         return Err(Win32Error::from_win32_code("RegDeleteTreeW", status));
     }
 
-    let subkey_w = str_to_wide_null(subkey)?;
+    let subkey_w = str_to_wide_null(trimmed)?;
     if view == RegView::Default {
         // SAFETY: `hive.as_raw()` is a valid predefined root key and `subkey_w` is NUL-terminated.
         let status = unsafe { RegDeleteTreeW(hive.as_raw(), subkey_w.as_ptr()) };

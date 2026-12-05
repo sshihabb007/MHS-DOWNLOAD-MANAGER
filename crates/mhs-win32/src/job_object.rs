@@ -7,8 +7,8 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::JobObjects::{
@@ -434,16 +434,7 @@ impl ManagedChild {
 
     /// Polls whether the child has exited without blocking.
     pub fn try_wait(&mut self) -> Win32Result<Option<u32>> {
-        let mut code = 0u32;
-        // SAFETY: `self.process` is a valid process handle.
-        if unsafe { GetExitCodeProcess(self.process.as_raw(), &mut code) } == 0 {
-            return Err(Win32Error::from_last_error("GetExitCodeProcess"));
-        }
-        if code == STILL_ACTIVE as u32 {
-            Ok(None)
-        } else {
-            Ok(Some(code))
-        }
+        self.wait_timeout(0)
     }
 
     /// Terminates this specific child process via `TerminateProcess`.

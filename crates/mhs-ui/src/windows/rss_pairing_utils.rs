@@ -426,9 +426,7 @@ fn ensure_fresh_pairing_code_on_config(cfg: &mut AppConfig, force_rotate: bool) 
     {
         return cfg.remote_pairing_code.clone();
     }
-    let hasher = std::collections::hash_map::RandomState::new();
-    let rnd = std::hash::BuildHasher::hash_one(&hasher, now.timestamp_nanos_opt().unwrap_or(0));
-    let code = format!("{:08}", rnd % 100_000_000);
+    let code = mhs_storage::generate_random_eight_digit_code();
     cfg.remote_pairing_code = code.clone();
     cfg.remote_pairing_expires_utc = (now + ChronoDuration::minutes(10)).to_rfc3339();
     code

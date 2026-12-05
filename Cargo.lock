@@ -17,6 +17,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -308,6 +309,7 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1300,6 +1302,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1354,6 +1357,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2 0.5.10",
  "tempfile",
  "tokio",
  "tokio-native-tls",
@@ -1472,8 +1476,6 @@ dependencies = [
 name = "mhs-setup"
 version = "2.0.0"
 dependencies = [
- "crc32fast",
- "flate2",
  "mhs-win32",
  "tempfile",
  "windows-sys 0.59.0",

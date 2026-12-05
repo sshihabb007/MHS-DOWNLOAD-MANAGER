@@ -1503,6 +1503,10 @@ async fn post_processor_drm_checksum_rename_motw_timestamp_mux_zip_and_av() {
     let muxed_probe = inspect_media_file(&mux_outcome.final_path).unwrap();
     assert_eq!(muxed_probe.container, ContainerKind::Mp4);
     assert!(muxed_probe.has_video && muxed_probe.has_audio);
+    assert!(
+        !video_only_part.exists(),
+        "intermediate primary part must be deleted after successful Stage 4 companion mux"
+    );
 
     // G. Antivirus CLI scanner validation: reject UNC/relative paths, run rooted .exe inside ScopedJobObject
     let scan_target = tmp.path().join("scan_me.bin.mhs.part");

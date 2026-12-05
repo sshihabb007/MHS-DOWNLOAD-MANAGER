@@ -1444,3 +1444,185 @@ fn live_modal_input_hit_testing_dropdown_slider_and_options_rollback() {
     }
     let _ = opt_tabs;
 }
+
+#[test]
+fn pairing_live_sync_registration_update_and_updater_live_progress_stages() {
+    use mhs_app::{UpdateInstallState, UpdateStatusView};
+    use mhs_ui::widgets::RibbonActionId;
+
+    let mut cfg = AppConfig {
+        categories: AppConfig::default_categories(&PathBuf::from("C:\\Users\\Test\\Downloads")),
+        queues: AppConfig::default_queues(),
+        debrid_accounts: AppConfig::default_debrid_accounts(),
+        ..Default::default()
+    };
+    let palette =
+        ThemePaletteRuntime::from_registry(&ThemeRegistry::default(), "Obsidian Dark", 100);
+    let snap = sample_snapshot(0);
+    let mut ctrl = MainWindowController::new(&cfg);
+    let client_bounds = mhs_ui::RectF::new(0.0, 0.0, 1180.0, 760.0);
+    let mods = GridKeyModifiers::default();
+    let mut clip = MemoryClipboard::default();
+    let mut dl = DrawList::new();
+
+    // 1. Opening LanRemotePairing with empty code generates CSPRNG code & queues immediate UpdateConfig
+    assert!(cfg.remote_pairing_code.is_empty());
+    ctrl.dispatch_ribbon_action(RibbonActionId::RemoteLan, &cfg);
+    assert_eq!(ctrl.router.active_id(), Some(DialogId::LanRemotePairing));
+    let initial_pairing_code = match ctrl.pending_commands.as_slice() {
+        [EngineCommand::UpdateConfig(updated)] => {
+            assert_eq!(updated.remote_pairing_code.len(), 8);
+            assert!(
+                updated
+                    .remote_pairing_code
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+            );
+            assert!(!updated.remote_pairing_expires_utc.trim().is_empty());
+            updated.remote_pairing_code.clone()
+        }
+        other => panic!("expected immediate UpdateConfig on pairing open, got {other:?}"),
+    };
+    ctrl.pending_commands.clear();
+
+    // Clicking "rem_regen" immediately rotates CSPRNG code and emits UpdateConfig without closing modal
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let regen_btn = ctrl
+        .router
+        .find_hit_rect("rem_regen")
+        .expect("rem_regen hitbox")
+        .center();
+    let mut saw_distinct_regen = false;
+    let mut prev_code = initial_pairing_code;
+    for _ in 0..3 {
+        ctrl.pending_commands.clear();
+        assert!(ctrl.handle_left_click_with_clipboard(
+            regen_btn.x,
+            regen_btn.y,
+            mods,
+            &cfg,
+            &mut clip
+        ));
+        assert!(ctrl.router.is_open());
+        match ctrl.pending_commands.as_slice() {
+            [EngineCommand::UpdateConfig(updated)] => {
+                assert_eq!(updated.remote_pairing_code.len(), 8);
+                assert!(
+                    updated
+                        .remote_pairing_code
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                );
+                if updated.remote_pairing_code != prev_code {
+                    saw_distinct_regen = true;
+                }
+                prev_code = updated.remote_pairing_code.clone();
+                cfg = (**updated).clone();
+            }
+            other => panic!("expected UpdateConfig on rem_regen, got {other:?}"),
+        }
+    }
+    assert!(
+        saw_distinct_regen,
+        "CSPRNG pairing regeneration must produce fresh distinct codes"
+    );
+    ctrl.pending_commands.clear();
+    ctrl.router.close();
+
+    // 2. Registration "reg_upd" emits TriggerUpdateCheck + OpenUpdater and closes dialog
+    ctrl.router.open(DialogId::Registration, &cfg, None);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &snap, &palette, &mut dl)
+        .unwrap();
+    let reg_upd = ctrl
+        .router
+        .find_hit_rect("reg_upd")
+        .expect("reg_upd hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(reg_upd.x, reg_upd.y, mods, &cfg, &mut clip));
+    assert!(!ctrl.router.is_open());
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [
+            EngineCommand::TriggerUpdateCheck,
+            EngineCommand::OpenUpdater
+        ]
+    ));
+    ctrl.pending_commands.clear();
+
+    // 3. Opening AutoUpdater before any update check starts in Checking and queues CheckForUpdates { force: true }
+    ctrl.router.open(DialogId::AutoUpdater, &cfg, None);
+    let open_cmds = ctrl.router.take_pending_commands();
+    assert!(matches!(
+        open_cmds.as_slice(),
+        [EngineCommand::CheckForUpdates { force: true }]
+    ));
+
+    // Syncing snapshot with live UpdateCheckResult updates the open dialog to UpdateAvailable & shows real version
+    let live_res = UpdateCheckResult {
+        ok: true,
+        update_available: true,
+        current_version: "2.0.0".to_string(),
+        latest_version: "2.5.0".to_string(),
+        tag_name: "v2.5.0".to_string(),
+        release_title: "MHS Download Manager v2.5.0".to_string(),
+        install_mode: InstallMode::InstalledSetup,
+        primary_asset: Some(GitHubReleaseAsset {
+            name: "MHS-Download-Manager-Setup.exe".to_string(),
+            size: 4_000_000,
+            browser_download_url: "https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/download/v2.5.0/Setup.exe".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut upd_snap = sample_snapshot(0);
+    upd_snap.update_status = UpdateStatusView {
+        update_available: true,
+        current_version: "2.0.0".to_string(),
+        latest_version: Some("2.5.0".to_string()),
+        checking: false,
+        latest_result: Some(live_res.clone()),
+        install_state: UpdateInstallState::Idle,
+        ..Default::default()
+    };
+    ctrl.sync_from_snapshot(&upd_snap, &cfg);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &upd_snap, &palette, &mut dl)
+        .unwrap();
+    let dl_text = format!("{dl:?}");
+    assert!(
+        dl_text.contains("2.5.0"),
+        "AutoUpdaterDialog must render real synced version v2.5.0"
+    );
+
+    // Clicking "upd_now" emits EngineCommand::ApplyVerifiedUpdate and enters Downloading stage
+    let upd_now = ctrl
+        .router
+        .find_hit_rect("upd_now")
+        .expect("upd_now hitbox")
+        .center();
+    assert!(ctrl.handle_left_click_with_clipboard(upd_now.x, upd_now.y, mods, &cfg, &mut clip));
+    assert!(matches!(
+        ctrl.pending_commands.as_slice(),
+        [EngineCommand::ApplyVerifiedUpdate]
+    ));
+    ctrl.pending_commands.clear();
+
+    // Snapshot updates drive VerifyingSha256 & Failed live UI text cleanly
+    upd_snap.update_status.install_state = UpdateInstallState::VerifyingSha256;
+    ctrl.sync_from_snapshot(&upd_snap, &cfg);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &upd_snap, &palette, &mut dl)
+        .unwrap();
+    assert!(format!("{dl:?}").contains("SHA-256"));
+
+    upd_snap.update_status.install_state = UpdateInstallState::Failed("hash mismatch".to_string());
+    upd_snap.update_status.last_error = Some("hash mismatch".to_string());
+    ctrl.sync_from_snapshot(&upd_snap, &cfg);
+    dl.clear();
+    ctrl.build_draw_list(client_bounds, &upd_snap, &palette, &mut dl)
+        .unwrap();
+    assert!(format!("{dl:?}").contains("hash mismatch"));
+}

@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 use crate::bridge_http::validate_external_http_url;
 use crate::mcp_stdio::{
     ActionDispatchResult, COMPATIBLE_YTDLP_FORMAT, DispatchAddInput, McpCheckUpdatesFn,
-    McpTorrentInfoFn, McpVideoInfoFn, apply_action_live_or_offline, build_offline_status_rows_json,
-    build_status_query_string, extract_error_or_fallback, filter_offline_items,
-    is_allowed_target_for_kind, is_magnet_or_torrent_input, queue_or_dispatch_item,
-    resolve_effective_bridge_port, try_call_live_bridge,
+    McpTorrentInfoFn, McpVideoInfoFn, VIDEO_INFO_LIVE_BRIDGE_TIMEOUT, apply_action_live_or_offline,
+    build_offline_status_rows_json, build_status_query_string, extract_error_or_fallback,
+    filter_offline_items, is_allowed_target_for_kind, is_magnet_or_torrent_input,
+    queue_or_dispatch_item, resolve_effective_bridge_port, try_call_live_bridge,
+    try_call_live_bridge_with_timeout,
 };
 use crate::remote_ui::{get_primary_lan_ip, is_pairing_code_valid_not_expired, render_qr_unicode};
 
@@ -205,12 +206,13 @@ pub fn run_cli_subcommand_with_io<W1: Write, W2: Write>(
             }
             let payload =
                 json!({ "url": safe_url.as_str(), "isPlaylist": is_playlist }).to_string();
-            match try_call_live_bridge(
+            match try_call_live_bridge_with_timeout(
                 &store,
                 bridge_port,
                 "POST",
                 "/shihab/video-info",
                 Some(&payload),
+                VIDEO_INFO_LIVE_BRIDGE_TIMEOUT,
             ) {
                 Ok((code, body)) if (200..300).contains(&code) => {
                     writeln!(out, "{body}")?;

@@ -280,6 +280,11 @@ impl DownloadPostProcessor {
             }
             mux_outcome = Some(outcome);
             drop(work_guard);
+            if !same_windows_path(primary_assembled_path, &final_target_path)
+                && !has_reparse_point_in_path(primary_assembled_path)
+            {
+                let _ = std::fs::remove_file(primary_assembled_path);
+            }
         } else if !same_windows_path(primary_assembled_path, &final_target_path) {
             // Stage 5a: Atomic move
             finalize_move(primary_assembled_path, &final_target_path)?;

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use mhs_app::{DownloadRowView, EngineCommand, UiSnapshot};
+use mhs_app::{DownloadRowView, EngineCommand, UiSnapshot, UpdateCheckResult};
 use mhs_core::error::MhsResult;
 use mhs_core::format::format_speed;
 use mhs_core::models::{AppConfig, DownloadStatus};
@@ -24,8 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, PostMessageW, PostQuitMessage, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow, WM_CHAR, WM_CLIPBOARDUPDATE,
+    KillTimer, PostMessageW, PostQuitMessage, SHOW_WINDOW_CMD, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, ShowWindow, WM_CHAR, WM_CLIPBOARDUPDATE,
     WM_CLOSE, WM_CONTEXTMENU, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
 };
@@ -574,6 +574,8 @@ impl MainWindowController {
             }
             RibbonActionId::RemoteLan => {
                 self.router.open(DialogId::LanRemotePairing, cfg, None);
+                self.pending_commands
+                    .extend(self.router.take_pending_commands());
             }
         }
     }
@@ -1317,6 +1319,7 @@ impl MainWindow {
             min_height_dip: 460.0,
             visible: actually_visible,
             intercept_close: true,
+            intercept_minimize: true,
             ..Default::default()
         };
         let mut chrome = ChromeWindow::new(chrome_cfg, palette.clone())?;
@@ -1490,6 +1493,20 @@ impl MainWindow {
         let hwnd = {
             let mut st = self.inner.borrow_mut();
             st.controller.router.open(id, cfg, row);
+            let pending = st.controller.router.take_pending_commands();
+            st.controller.pending_commands.extend(pending);
+            st.needs_render = true;
+            st.hwnd
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    pub fn open_updater(&mut self, info: UpdateCheckResult) {
+        let hwnd = {
+            let mut st = self.inner.borrow_mut();
+            st.controller.router.open_updater(info);
             st.needs_render = true;
             st.hwnd
         };
@@ -1578,7 +1595,9 @@ impl MainWindow {
     pub fn drain_engine_commands(&mut self) -> Vec<EngineCommand> {
         let mut st = self.inner.borrow_mut();
         st.drain_dropped_inbox();
-        std::mem::take(&mut st.controller.pending_commands)
+        let mut cmds = st.controller.router.take_pending_commands();
+        cmds.extend(std::mem::take(&mut st.controller.pending_commands));
+        cmds
     }
 
     pub fn on_download_completed(&mut self, row: DownloadRowView, now: Instant) {
@@ -1647,8 +1666,19 @@ impl MainWindow {
                         }
                     }
                     ChromeAction::Minimize => {
-                        let dir = st.controller.set_window_visibility(true, true);
-                        st.apply_timer_directive(dir);
+                        if st.latest_config.minimize_to_tray && st.tray.is_some() {
+                            set_chrome_visible = Some(false);
+                            let dir = st.controller.set_window_visibility(false, false);
+                            st.apply_timer_directive(dir);
+                        } else {
+                            let dir = st.controller.set_window_visibility(true, true);
+                            st.apply_timer_directive(dir);
+                            ops.push(DeferredWin32Op::ShowWindow {
+                                hwnd: st.hwnd,
+                                cmd: SW_MINIMIZE,
+                                foreground: false,
+                            });
+                        }
                     }
                     ChromeAction::MaximizeRestore => {
                         let dir = st.controller.set_window_visibility(true, false);
@@ -2235,9 +2265,6 @@ impl MainWindowInner {
             }
             TrayMenuCommand::Exit => {
                 self.exit_requested = true;
-                self.controller
-                    .pending_commands
-                    .push(EngineCommand::Shutdown);
                 ops.push(DeferredWin32Op::PostQuit);
             }
         }

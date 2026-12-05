@@ -30,7 +30,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mhs_app::{AppKernel, DownloadRowView, EngineCommand, UiEvent, UiSnapshot, UpdateCheckResult};
+use mhs_app::{
+    AppKernel, DownloadRowView, EngineCommand, UiEvent, UiSnapshot, UpdateCheckResult,
+    UpdateStatusView,
+};
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
 use mhs_core::ssrf::validate_external_uri;
@@ -136,6 +139,8 @@ pub struct UiRouter {
     active_slider_drag: Option<(String, RectF)>,
     downloads_root: PathBuf,
     base_dir: Option<PathBuf>,
+    latest_update_status: UpdateStatusView,
+    pending_commands: Vec<EngineCommand>,
 }
 
 impl Default for UiRouter {
@@ -158,12 +163,18 @@ impl UiRouter {
             active_slider_drag: None,
             downloads_root: PathBuf::from("Downloads"),
             base_dir: None,
+            latest_update_status: UpdateStatusView::default(),
+            pending_commands: Vec::new(),
         }
     }
 
     pub fn set_paths(&mut self, downloads_root: PathBuf, base_dir: Option<PathBuf>) {
         self.downloads_root = downloads_root;
         self.base_dir = base_dir;
+    }
+
+    pub fn take_pending_commands(&mut self) -> Vec<EngineCommand> {
+        std::mem::take(&mut self.pending_commands)
     }
 
     fn store_base_dir(&self) -> PathBuf {
@@ -344,7 +355,14 @@ impl UiRouter {
             }
             DialogId::LanRemotePairing => {
                 let mut tmp = cfg.clone();
-                ActiveDialog::LanRemotePairing(Box::new(LanRemotePairingDialog::new(&mut tmp)))
+                let dlg = LanRemotePairingDialog::new(&mut tmp);
+                if tmp.remote_pairing_code != cfg.remote_pairing_code
+                    || tmp.remote_pairing_expires_utc != cfg.remote_pairing_expires_utc
+                {
+                    self.pending_commands
+                        .push(EngineCommand::update_config(tmp));
+                }
+                ActiveDialog::LanRemotePairing(Box::new(dlg))
             }
             DialogId::NetworkDiagnostics => {
                 ActiveDialog::NetworkDiagnostics(Box::new(NetworkDiagnosticsDialog::new(cfg, true)))
@@ -355,24 +373,17 @@ impl UiRouter {
                 CrashRecoveryDialog::new(selected_row.into_iter().cloned().collect()),
             )),
             DialogId::AutoUpdater => {
-                let info = UpdateCheckResult {
-                    ok: true,
-                    update_available: false,
-                    current_version: env!("CARGO_PKG_VERSION").to_string(),
-                    latest_version: env!("CARGO_PKG_VERSION").to_string(),
-                    tag_name: format!("v{}", env!("CARGO_PKG_VERSION")),
-                    release_title: format!("v{}", env!("CARGO_PKG_VERSION")),
-                    release_notes: String::new(),
-                    html_url: String::new(),
-                    published_at: String::new(),
-                    is_prerelease: false,
-                    install_mode: mhs_app::InstallMode::Portable,
-                    primary_asset: None,
-                    sha256_sums_asset: None,
-                    extension_zip_asset: None,
-                    error_message: String::new(),
+                let mut dlg = if let Some(ref info) = self.latest_update_status.latest_result {
+                    AutoUpdaterDialog::new(info.clone())
+                } else {
+                    if !self.latest_update_status.checking {
+                        self.pending_commands
+                            .push(EngineCommand::CheckForUpdates { force: true });
+                    }
+                    AutoUpdaterDialog::checking()
                 };
-                ActiveDialog::AutoUpdater(Box::new(AutoUpdaterDialog::new(info)))
+                dlg.apply_update_status(&self.latest_update_status);
+                ActiveDialog::AutoUpdater(Box::new(dlg))
             }
         });
         self.after_dialog_opened();
@@ -429,18 +440,33 @@ impl UiRouter {
     }
 
     pub fn open_updater(&mut self, info: UpdateCheckResult) {
+        self.latest_update_status.latest_result = Some(info.clone());
+        self.latest_update_status.update_available = info.update_available;
+        self.latest_update_status.current_version = info.current_version.clone();
+        self.latest_update_status.latest_version =
+            (!info.latest_version.is_empty()).then(|| info.latest_version.clone());
+        self.latest_update_status.latest_html_url =
+            (!info.html_url.is_empty()).then(|| info.html_url.clone());
+        self.latest_update_status.checking = false;
+        self.latest_update_status.last_error =
+            (!info.error_message.is_empty()).then(|| info.error_message.clone());
+
+        let mut dlg = AutoUpdaterDialog::new(info);
+        dlg.apply_update_status(&self.latest_update_status);
         self.active_id = Some(DialogId::AutoUpdater);
-        self.active = Some(ActiveDialog::AutoUpdater(Box::new(AutoUpdaterDialog::new(
-            info,
-        ))));
+        self.active = Some(ActiveDialog::AutoUpdater(Box::new(dlg)));
         self.after_dialog_opened();
     }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &UiSnapshot, cfg: &AppConfig) {
+        self.latest_update_status = snapshot.update_status.clone();
         if let Some(ActiveDialog::Progress(ref mut dlg)) = self.active
             && let Some(row) = snapshot.items.iter().find(|r| r.id == dlg.download_id)
         {
             dlg.update_from_row(row, None);
+        }
+        if let Some(ActiveDialog::AutoUpdater(ref mut dlg)) = self.active {
+            dlg.apply_update_status(&snapshot.update_status);
         }
         let _ = cfg;
     }
@@ -1023,6 +1049,7 @@ impl UiRouter {
             ActiveDialog::Registration(d) => {
                 if btn_id == "reg_upd" {
                     outcome.commands.push(d.check_updates_command());
+                    outcome.commands.push(EngineCommand::OpenUpdater);
                     close_now = true;
                 }
             }
@@ -1182,6 +1209,7 @@ impl UiRouter {
                 "rem_regen" => {
                     let mut updated = cfg.clone();
                     d.regenerate_code(&mut updated);
+                    outcome.commands.push(EngineCommand::update_config(updated));
                 }
                 "rem_save" => {
                     if let Ok(cmd) = d.apply_to_config(cfg) {
@@ -1215,8 +1243,16 @@ impl UiRouter {
                     outcome.commands.push(d.skip_this_version(&mut updated));
                     close_now = true;
                 }
-                "upd_now" => {
+                "upd_now"
+                    if !matches!(
+                        d.stage,
+                        AutoUpdaterStage::Downloading { .. }
+                            | AutoUpdaterStage::VerifyingSha256
+                            | AutoUpdaterStage::ReadyToRestart
+                    ) =>
+                {
                     d.start_install_and_restart();
+                    outcome.commands.push(EngineCommand::ApplyVerifiedUpdate);
                 }
                 _ => {}
             },
@@ -2149,7 +2185,17 @@ pub fn run_desktop_gui(kernel: Arc<AppKernel>, options: DesktopGuiOptions) -> Mh
                 }
                 Ok(UiEvent::OpenUpdaterRequested) => {
                     let latest_cfg = kernel.config_snapshot();
-                    main_win.open_dialog(DialogId::AutoUpdater, &latest_cfg, None);
+                    if let Some(info) = kernel.latest_update_result() {
+                        main_win.open_updater(info);
+                    } else {
+                        main_win.open_dialog(DialogId::AutoUpdater, &latest_cfg, None);
+                    }
+                    for cmd in main_win.drain_engine_commands() {
+                        if matches!(cmd, EngineCommand::Shutdown) {
+                            main_win.request_exit();
+                        }
+                        let _ = kernel.dispatch(cmd);
+                    }
                     main_win.show_and_activate();
                 }
                 Ok(UiEvent::DownloadCompleted { id, .. }) => {

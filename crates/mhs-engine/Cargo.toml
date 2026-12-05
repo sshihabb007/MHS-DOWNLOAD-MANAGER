@@ -21,6 +21,7 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+socket2.workspace = true
 zeroize.workspace = true
 native-tls = "0.2"
 tokio-native-tls = "0.3"

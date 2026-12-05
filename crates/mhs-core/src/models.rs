@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::format::wildcard_matches;
 use crate::secret::SecretString;
-use crate::serde_compat::deserialize_null_default;
+use crate::serde_compat::{deserialize_null_default, deserialize_vec_skip_null_elements};
 
 pub const DEFAULT_AUTO_CAPTURE_EXTENSIONS: &str = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TORRENT WAV WEBM WMA WMV XZ Z ZIP";
 pub const DEFAULT_EXCLUDED_SITES: &str = "*.update.microsoft.com download.windowsupdate.com *.download.windowsupdate.com siteseal.thawte.com ecom.cimetz.com *.voice2page.com localhost 127.0.0.1 *.local";
@@ -1570,7 +1570,7 @@ pub struct AppConfig {
     #[serde(
         rename = "ShihabSavedArchivePasswords",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_vec_skip_null_elements"
     )]
     pub saved_archive_passwords: Vec<SecretString>,
     #[serde(rename = "ShihabUseHatchZipInPlace", default)]

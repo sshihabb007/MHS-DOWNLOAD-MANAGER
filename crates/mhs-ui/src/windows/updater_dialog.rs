@@ -1,4 +1,4 @@
-use mhs_app::{EngineCommand, UpdateCheckResult};
+use mhs_app::{EngineCommand, UpdateCheckResult, UpdateInstallState, UpdateStatusView};
 use mhs_core::error::MhsResult;
 use mhs_core::models::AppConfig;
 
@@ -9,6 +9,7 @@ use super::{DialogHit, draw_kv_row, format_bytes_compact, render_modal_frame_wit
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoUpdaterStage {
+    Checking,
     UpdateAvailable,
     Downloading {
         bytes_received: u64,
@@ -28,17 +29,122 @@ pub struct AutoUpdaterDialog {
 }
 
 impl AutoUpdaterDialog {
+    pub fn checking() -> Self {
+        let ver = env!("CARGO_PKG_VERSION").to_string();
+        Self {
+            update_info: UpdateCheckResult {
+                ok: true,
+                update_available: false,
+                current_version: ver.clone(),
+                latest_version: ver.clone(),
+                tag_name: format!("v{ver}"),
+                release_title: format!("v{ver}"),
+                ..Default::default()
+            },
+            stage: AutoUpdaterStage::Checking,
+            progress_percent: 0.0,
+            status_text: "Checking GitHub Releases for updates...".to_string(),
+        }
+    }
+
     pub fn new(update_info: UpdateCheckResult) -> Self {
-        let sha_note = if update_info.sha256_sums_asset.is_some() {
-            "SHA256SUMS.txt verification ready before restart."
+        let (stage, status_text) = if !update_info.ok {
+            let err = if update_info.error_message.trim().is_empty() {
+                "Update check failed.".to_string()
+            } else {
+                update_info.error_message.clone()
+            };
+            (AutoUpdaterStage::Failed(err.clone()), err)
+        } else if !update_info.update_available {
+            (
+                AutoUpdaterStage::UpdateAvailable,
+                format!(
+                    "Already running the latest version (v{}).",
+                    update_info.current_version
+                ),
+            )
         } else {
-            "Ready to download and verify release package."
+            let sha_note = if update_info.sha256_sums_asset.is_some() {
+                "SHA256SUMS.txt verification ready before restart."
+            } else {
+                "Ready to download and verify release package."
+            };
+            (AutoUpdaterStage::UpdateAvailable, sha_note.to_string())
         };
         Self {
             update_info,
-            stage: AutoUpdaterStage::UpdateAvailable,
+            stage,
             progress_percent: 0.0,
-            status_text: sha_note.to_string(),
+            status_text,
+        }
+    }
+
+    pub fn apply_update_status(&mut self, status: &UpdateStatusView) {
+        if let Some(ref res) = status.latest_result {
+            let preserve_active_install = matches!(
+                self.stage,
+                AutoUpdaterStage::Downloading { .. }
+                    | AutoUpdaterStage::VerifyingSha256
+                    | AutoUpdaterStage::ReadyToRestart
+            );
+            if !preserve_active_install
+                && (matches!(self.stage, AutoUpdaterStage::Checking) || &self.update_info != res)
+            {
+                *self = Self::new(res.clone());
+            }
+        }
+        match &status.install_state {
+            UpdateInstallState::Idle => {
+                if status.checking {
+                    self.stage = AutoUpdaterStage::Checking;
+                    self.progress_percent = 0.0;
+                    self.status_text = "Checking GitHub Releases for updates...".to_string();
+                } else if let Some(ref err) = status.last_error {
+                    self.stage = AutoUpdaterStage::Failed(err.clone());
+                    self.status_text = err.clone();
+                } else if let Some(ref res) = status.latest_result
+                    && !res.update_available
+                    && matches!(self.stage, AutoUpdaterStage::Downloading { .. })
+                {
+                    *self = Self::new(res.clone());
+                }
+            }
+            UpdateInstallState::Downloading {
+                bytes_received,
+                total_bytes,
+            } => {
+                self.set_progress(*bytes_received, *total_bytes);
+                self.status_text = if *total_bytes > 0 {
+                    format!(
+                        "Downloading v{} ({} / {})...",
+                        self.update_info.latest_version,
+                        format_bytes_compact(*bytes_received as i64),
+                        format_bytes_compact(*total_bytes as i64)
+                    )
+                } else {
+                    format!(
+                        "Downloading v{} ({})...",
+                        self.update_info.latest_version,
+                        format_bytes_compact(*bytes_received as i64)
+                    )
+                };
+            }
+            UpdateInstallState::VerifyingSha256 => {
+                self.stage = AutoUpdaterStage::VerifyingSha256;
+                self.progress_percent = 100.0;
+                self.status_text =
+                    "Verifying SHA-256 checksum and pinning verified package...".to_string();
+            }
+            UpdateInstallState::ReadyToRestart => {
+                self.stage = AutoUpdaterStage::ReadyToRestart;
+                self.progress_percent = 100.0;
+                self.status_text =
+                    "Verified update launched. Restarting MHS Download Manager...".to_string();
+            }
+            UpdateInstallState::Failed(err) => {
+                self.stage = AutoUpdaterStage::Failed(err.clone());
+                self.status_text = err.clone();
+            }
         }
     }
 

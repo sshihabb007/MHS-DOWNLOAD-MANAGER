@@ -541,8 +541,22 @@ impl AutoUpdater {
     pub async fn download_and_verify(
         &self,
         check_res: &UpdateCheckResult,
+        cfg: &AppConfig,
+        data_dir: &Path,
+    ) -> MhsResult<PinnedVerifiedInstaller> {
+        self.download_and_verify_with_progress(check_res, cfg, data_dir, None)
+            .await
+    }
+
+    /// Downloads the update EXE + `SHA256SUMS.txt` with optional `(bytes_received, total_bytes)`
+    /// progress callbacks, verifies SHA-256 in constant time, applies restricted user ACL, and
+    /// pins the installer under a non-inheritable `FILE_SHARE_READ` lock (`SEC-10`).
+    pub async fn download_and_verify_with_progress(
+        &self,
+        check_res: &UpdateCheckResult,
         _cfg: &AppConfig,
         data_dir: &Path,
+        progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> MhsResult<PinnedVerifiedInstaller> {
         let Some(ref primary) = check_res.primary_asset else {
             return Err(MhsError::NotFound(
@@ -624,6 +638,7 @@ impl AutoUpdater {
             &expected_primary_sha,
             primary.size,
             MAX_RELEASE_ASSET_BYTES,
+            progress_cb,
         )
         .await?;
         let _ = apply_restricted_file_acl(&final_verified);
@@ -647,6 +662,7 @@ impl AutoUpdater {
                     &ext_hash,
                     ext_asset.size,
                     MAX_EXTENSION_ASSET_BYTES,
+                    None,
                 )
                 .await
                 .is_ok()
@@ -679,6 +695,7 @@ impl AutoUpdater {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_verified_asset(
         &self,
         url: &str,
@@ -687,6 +704,7 @@ impl AutoUpdater {
         expected_sha256: &str,
         known_size: i64,
         max_bytes: u64,
+        progress_cb: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> MhsResult<()> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
@@ -707,7 +725,7 @@ impl AutoUpdater {
             known_size,
             max_bytes,
             None,
-            None,
+            progress_cb,
         )
         .await?;
         move_file_atomic(temp_part, final_dest)
