@@ -4,15 +4,17 @@ on:
   push:
     branches:
       - main
+      - rust-v2
     tags:
       - "v*"
   pull_request:
     branches:
       - main
+      - rust-v2
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish/refresh GitHub Release for current manifest version (main branch only)"
+        description: "Publish/refresh GitHub Release for current Cargo.toml version (main branch only)"
         required: false
         default: false
         type: boolean
@@ -43,10 +45,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate Browser Extension Manifest & JS Syntax
+      - name: Install Rust Stable Toolchain (x86_64-pc-windows-msvc + clippy + rustfmt)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path -LiteralPath $cargoBin) {
+            "$cargoBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$cargoBin;$env:PATH"
+          }
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy,rustfmt
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Validate Workspace Version & Browser Extension MV3 Manifest + JS Syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $CargoTomlRaw = Get-Content -LiteralPath (Join-Path $PWD "Cargo.toml") -Raw
+          $VerMatch = [regex]::Match($CargoTomlRaw, '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"')
+          if (-not $VerMatch.Success) {
+            throw "Failed to parse [workspace.package] version from Cargo.toml"
+          }
+          $WorkspaceVer = $VerMatch.Groups[1].Value.Trim()
+          if ($WorkspaceVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid SemVer version in Cargo.toml: $WorkspaceVer"
+          }
+          if ($env:GITHUB_REF_NAME -like 'v*') {
+            $ExpectedTagVer = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($WorkspaceVer -ne $ExpectedTagVer) {
+              throw "Tag version ($ExpectedTagVer) does not match Cargo.toml workspace version ($WorkspaceVer)"
+            }
+          }
+
           $ManifestPath = Join-Path $PWD "extension\manifest.json"
           $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
           if ($Manifest.manifest_version -ne 3) {
@@ -63,12 +95,6 @@ jobs:
           if ($FirefoxManifest.version -ne $Manifest.version) {
             throw "Firefox manifest version ($($FirefoxManifest.version)) does not match Chrome manifest version ($($Manifest.version))"
           }
-          if ($env:GITHUB_REF_NAME -like 'v*') {
-            $ExpectedTagVer = $env:GITHUB_REF_NAME.TrimStart('v')
-            if ($Manifest.version -ne $ExpectedTagVer) {
-              throw "Tag version ($ExpectedTagVer) does not match extension/manifest.json version ($($Manifest.version))"
-            }
-          }
           Get-ChildItem -Path (Join-Path $PWD "extension") -Recurse -Filter "*.js" | ForEach-Object {
             Write-Host "Checking syntax: $($_.FullName)"
             node --check $_.FullName
@@ -77,7 +103,24 @@ jobs:
             }
           }
 
-      - name: Compile mdm.exe, Uninstall.exe & Setup Installer (with Optional Authenticode Signing)
+      - name: Run Rust Format, Clippy & Workspace Test Gates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo fmt --all -- --check failed"
+          }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo clippy --locked --workspace --all-targets -- -D warnings failed"
+          }
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test --locked --workspace failed"
+          }
+
+      - name: Build mdm.exe, Uninstall.exe & Setup Installer (with Optional Authenticode Signing)
         shell: pwsh
         env:
           SIGN_CERT_PFX_B64: ${{ secrets.MHS_CODESIGN_PFX_BASE64 }}
@@ -111,7 +154,16 @@ jobs:
             }
           }
 
-      - name: Smoke-Test Setup Installer, CLI, PE Hygiene & Extension Layout
+      - name: Audit PE Hygiene (SEC-11)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\audit_pe_hygiene.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "scripts/audit_pe_hygiene.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Smoke-Test Setup Installer, CLI Status & Uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -121,8 +173,11 @@ jobs:
           }
 
           $VerifyInstallDir = Join-Path $env:RUNNER_TEMP "mhs_setup_smoke_verify"
-          if (Test-Path -LiteralPath $VerifyInstallDir) {
-            Remove-Item -LiteralPath $VerifyInstallDir -Recurse -Force
+          $VerifyCfgDir = Join-Path $env:RUNNER_TEMP "mhs_setup_smoke_cfg"
+          foreach ($d in @($VerifyInstallDir, $VerifyCfgDir)) {
+            if (Test-Path -LiteralPath $d) {
+              Remove-Item -LiteralPath $d -Recurse -Force
+            }
           }
 
           Write-Host "Running silent Setup smoke test into: $VerifyInstallDir"
@@ -163,19 +218,19 @@ jobs:
             }
           }
 
-          # Ensure Uninstall.exe is the dedicated tiny payload-free binary (not a self-copy of Setup.exe)
+          # Ensure Uninstall.exe is the dedicated tiny payload-free binary (< 450 KB and < Setup.exe)
           $UninstSize = (Get-Item -LiteralPath (Join-Path $VerifyInstallDir "Uninstall.exe")).Length
-          if ($UninstSize -ge $SetupExe.Length) {
-            throw "Expected dedicated payload-free Uninstall.exe ($UninstSize bytes < $($SetupExe.Length) bytes)"
+          if ($UninstSize -ge (450 * 1024) -or $UninstSize -ge $SetupExe.Length) {
+            throw "Expected dedicated payload-free Uninstall.exe ($UninstSize bytes < 450 KB and < $($SetupExe.Length) bytes)"
           }
 
           $InstalledExe = Join-Path $VerifyInstallDir "mdm.exe"
-          $CliOut = & $InstalledExe --cli status 2>&1 | Out-String
+          $CliOut = & $InstalledExe --shihab-config-dir $VerifyCfgDir --cli status --json 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($CliOut)) {
-            throw "Installed mdm.exe --cli status failed (exit=$LASTEXITCODE): $CliOut"
+            throw "Installed mdm.exe --cli status --json failed (exit=$LASTEXITCODE): $CliOut"
           }
 
-          Write-Host "Verified $($RequiredInstalledFiles.Count) installed files, dedicated Uninstall.exe ($UninstSize bytes), and mdm.exe --cli status"
+          Write-Host "Verified $($RequiredInstalledFiles.Count) installed files, dedicated Uninstall.exe ($UninstSize bytes), and mdm.exe --cli status --json"
 
           $UninstProc = Start-Process -FilePath $SetupExe.FullName -ArgumentList @(
             "--shihab-uninstall",
@@ -187,8 +242,10 @@ jobs:
           if ($UninstProc.ExitCode -ne 0) {
             throw "Silent uninstall smoke test failed with exit code $($UninstProc.ExitCode)"
           }
-          if (Test-Path -LiteralPath $VerifyInstallDir) {
-            Remove-Item -LiteralPath $VerifyInstallDir -Recurse -Force
+          foreach ($d in @($VerifyInstallDir, $VerifyCfgDir)) {
+            if (Test-Path -LiteralPath $d) {
+              Remove-Item -LiteralPath $d -Recurse -Force
+            }
           }
 
       - name: Stage Official Release Assets & SHA-256 Manifest
@@ -201,8 +258,13 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path "release-dist" | Out-Null
 
-          $Manifest = Get-Content -LiteralPath (Join-Path $PWD "extension\manifest.json") -Raw | ConvertFrom-Json
-          $VerClean = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { $Manifest.version }
+          $CargoTomlRaw = Get-Content -LiteralPath (Join-Path $PWD "Cargo.toml") -Raw
+          $VerMatch = [regex]::Match($CargoTomlRaw, '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"')
+          if (-not $VerMatch.Success) {
+            throw "Failed to parse [workspace.package] version from Cargo.toml"
+          }
+          $WorkspaceVer = $VerMatch.Groups[1].Value.Trim()
+          $VerClean = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { $WorkspaceVer }
           if ($VerClean -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid SemVer release version: $VerClean"
           }
@@ -210,6 +272,7 @@ jobs:
 
           $SetupExeName = "MHS-Download-Manager-Setup-$VerClean-x64.exe"
           $PortableExeName = "MHS-Download-Manager-Portable-$VerClean-x64.exe"
+          $PortableZipName = "MHS-Download-Manager-Portable-$VerClean-x64.zip"
           $ExtArchiveName = "MHS-Browser-Extension-$VerClean.zip"
 
           $BuiltSetup = Join-Path $PWD "bin\MHS-Download-Manager-Setup-$VerClean-x64.exe"
@@ -220,13 +283,18 @@ jobs:
           if (-not (Test-Path -LiteralPath $BuiltPortable)) {
             throw "Compiled portable binary bin\mdm.exe was not found"
           }
+          $BuiltPortableZip = Join-Path $PWD "bin\$PortableZipName"
 
           $StagedSetupExe = Join-Path $PWD "release-dist\$SetupExeName"
           $StagedPortableExe = Join-Path $PWD "release-dist\$PortableExeName"
+          $StagedPortableZip = Join-Path $PWD "release-dist\$PortableZipName"
           $StagedExtZip = Join-Path $PWD "release-dist\$ExtArchiveName"
 
           Copy-Item -LiteralPath $BuiltSetup -Destination $StagedSetupExe -Force
           Copy-Item -LiteralPath $BuiltPortable -Destination $StagedPortableExe -Force
+          if (Test-Path -LiteralPath $BuiltPortableZip) {
+            Copy-Item -LiteralPath $BuiltPortableZip -Destination $StagedPortableZip -Force
+          }
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           if (Test-Path -LiteralPath $StagedExtZip) {
@@ -253,7 +321,12 @@ jobs:
             "$PortableSha  $PortableExeName",
             "$ExtZipSha  $ExtArchiveName"
           )
-          Set-Content -Path (Join-Path $PWD "release-dist\SHA256SUMS.txt") -Value ($ShaLines -join "`n") -Encoding UTF8
+          $PortableZipSha = ''
+          if (Test-Path -LiteralPath $StagedPortableZip) {
+            $PortableZipSha = (Get-FileHash -LiteralPath $StagedPortableZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $ShaLines += "$PortableZipSha  $PortableZipName"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release-dist\SHA256SUMS.txt"), ($ShaLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
           $NotesLines = @(
             "## MHS Download Manager $TagVer — Official Windows x64 Release (Mehedi Hasan Shihab)",
@@ -263,6 +336,7 @@ jobs:
             "### Release Downloads",
             "- **``$SetupExeName``** *(Recommended)* — Official Windows x64 Setup Installer. Installs ``mdm.exe``, dedicated ``Uninstall.exe``, shortcuts, Native Messaging host, and keeps the ready-to-load **``extension\``** folder directly inside your installation directory (``<InstallDir>\extension``).",
             "- **``$PortableExeName``** — Standalone Portable Windows x64 Executable (``mdm.exe``). Run directly from any folder with zero installation.",
+            "- **``$PortableZipName``** — Portable Bundle ZIP (``mdm.exe`` + ``extension\`` + ``README.md`` + ``LICENSE``).",
             "- **``$ExtArchiveName``** — Standalone Unpacked Browser Extension ZIP (for Portable users; Setup Installer users already get ``<InstallDir>\extension`` automatically).",
             "- **``SHA256SUMS.txt``** — Official SHA-256 verification checksums (plus GitHub SLSA Build Provenance Attestations).",
             "",
@@ -294,7 +368,12 @@ jobs:
             "| :--- | :--- | :--- |",
             "| ``$SetupExeName`` | Windows x64 Setup Installer (includes ``mdm.exe`` + ``Uninstall.exe`` + ``<InstallDir>\extension``) | ``$SetupSha`` |",
             "| ``$PortableExeName`` | Standalone Portable x64 Executable (zero-install ``mdm.exe``) | ``$PortableSha`` |",
-            "| ``$ExtArchiveName`` | Unpacked Browser Extension Archive (Chrome / Brave / Edge / Opera) | ``$ExtZipSha`` |",
+            "| ``$ExtArchiveName`` | Unpacked Browser Extension Archive (Chrome / Brave / Edge / Opera) | ``$ExtZipSha`` |"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($PortableZipSha)) {
+            $NotesLines += "| ``$PortableZipName`` | Portable Bundle Archive (``mdm.exe`` + ``extension/`` + docs) | ``$PortableZipSha`` |"
+          }
+          $NotesLines += @(
             "",
             "---",
             "",
@@ -329,6 +408,7 @@ jobs:
           path: |
             release-dist/MHS-Download-Manager-Setup-*-x64.exe
             release-dist/MHS-Download-Manager-Portable-*-x64.exe
+            release-dist/MHS-Download-Manager-Portable-*-x64.zip
             release-dist/MHS-Browser-Extension-*.zip
             release-dist/SHA256SUMS.txt
             release-dist/RELEASE_NOTES.md
@@ -359,6 +439,7 @@ jobs:
           subject-path: |
             release-dist/MHS-Download-Manager-Setup-*-x64.exe
             release-dist/MHS-Download-Manager-Portable-*-x64.exe
+            release-dist/MHS-Download-Manager-Portable-*-x64.zip
             release-dist/MHS-Browser-Extension-*.zip
             release-dist/SHA256SUMS.txt
 
@@ -382,5 +463,6 @@ jobs:
           files: |
             release-dist/MHS-Download-Manager-Setup-*-x64.exe
             release-dist/MHS-Download-Manager-Portable-*-x64.exe
+            release-dist/MHS-Download-Manager-Portable-*-x64.zip
             release-dist/MHS-Browser-Extension-*.zip
             release-dist/SHA256SUMS.txt

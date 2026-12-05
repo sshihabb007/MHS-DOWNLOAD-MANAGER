@@ -1222,9 +1222,12 @@ pub struct OptionsDialog {
 impl OptionsDialog {
     pub fn new(live_config: &AppConfig, base_dir: Option<&Path>) -> Self {
         let mut draft = live_config.clone();
-        let downloads_root = base_dir
-            .map(|p| p.join("Downloads"))
-            .unwrap_or_else(|| PathBuf::from("C:\\Users\\Public\\Downloads"));
+        let downloads_root = base_dir.map(|p| p.join("Downloads")).unwrap_or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|p| p.join("Downloads"))
+                .unwrap_or_else(|| PathBuf::from("Downloads"))
+        });
         if draft.categories.is_empty() {
             draft.categories = AppConfig::default_categories(&downloads_root);
         }

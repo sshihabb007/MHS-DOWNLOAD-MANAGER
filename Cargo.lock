@@ -1475,6 +1475,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "mhs-win32",
+ "tempfile",
  "windows-sys 0.59.0",
  "zip",
 ]

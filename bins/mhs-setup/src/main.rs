@@ -1,3 +1,10 @@
 #![windows_subsystem = "windows"]
 
-fn main() {}
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let code = mhs_setup::run_setup(&args);
+    ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+}
