@@ -191,7 +191,8 @@ namespace ShihabMehediIDM
                     "• General: Browser integration, startup launch, shortcut keys & web player panels\n" +
                     "• File types: Auto-captured extensions (wildcards like R0* supported), site & URL exclusions\n" +
                     "• Save to: Category folders, extensions, server creation/modification dates & temp directory\n" +
-                    "• Downloads / Connection / Proxy / Sites Logins / Dial Up / Sounds: Full transfer control.",
+                    "• Downloads / Connection / Proxy / Sites Logins / Dial Up / Sounds: Full transfer control\n" +
+                    "• Updates & P2P: Smart auto-updater (4-day / 1x rollback cadence), Version Manager & Rollback, BitTorrent & Crash Monitor.",
                     "MHS Download Manager Help",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);

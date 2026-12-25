@@ -7,15 +7,16 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using ShihabMehediShared;
 
-[assembly: AssemblyTitle("MHS Download Manager 1.2.4 (Mehedi Hasan Shihab)")]
-[assembly: AssemblyDescription("MHS Download Manager 1.2.4 (Mehedi Hasan Shihab) — Multi-Segment Download Accelerator, BitTorrent P2P & Browser Video Suite")]
+[assembly: AssemblyTitle("MHS Download Manager 1.3.0 (Mehedi Hasan Shihab)")]
+[assembly: AssemblyDescription("MHS Download Manager 1.3.0 (Mehedi Hasan Shihab) — Multi-Segment Download Accelerator, BitTorrent P2P & Browser Video Suite")]
 [assembly: AssemblyCompany("Mehedi Hasan Shihab (sshihabb007)")]
-[assembly: AssemblyProduct("MHS Download Manager 1.2.4 (Mehedi Hasan Shihab)")]
+[assembly: AssemblyProduct("MHS Download Manager 1.3.0 (Mehedi Hasan Shihab)")]
 [assembly: AssemblyCopyright("Copyright © Mehedi Hasan Shihab — https://sshihabb007.github.io/")]
-[assembly: AssemblyVersion("1.2.4.0")]
-[assembly: AssemblyFileVersion("1.2.4.0")]
-[assembly: AssemblyInformationalVersion("1.2.4")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
 [assembly: NeutralResourcesLanguage("en-US")]
 
 namespace ShihabMehediIDM
@@ -129,7 +130,9 @@ namespace ShihabMehediIDM
             Application.SetCompatibleTextRenderingDefault(false);
 
             // Tidy up any old .old portable executable or stale update staging files
-            ShihabAutoUpdater.TidyOldUpdateArtifacts(shihabStore.MehediBaseDirectory);
+            ShihabAutoUpdater.TidyOldUpdateArtifacts(
+                ShihabProcessAndPathSafety.CurrentExePath,
+                shihabStore.MehediBaseDirectory);
 
             bool shihabCreatedNewMutex = false;
             string mehediMutexName = "Local\\ShihabMehediIDM_Instance_" + mehediConfig.MehediLocalBridgePort;
@@ -238,7 +241,44 @@ namespace ShihabMehediIDM
                                     {
                                         try
                                         {
-                                            ShihabAutoUpdater.CheckForUpdates(mehediConfig, false);
+                                            ShihabUpdateCheckResult res = ShihabAutoUpdater.CheckForUpdates(mehediConfig, false);
+                                            if (res != null && res.Ok)
+                                            {
+                                                shihabStore.SaveMehediConfig(mehediConfig);
+                                                string remoteVer = !string.IsNullOrWhiteSpace(res.LatestVersion) ? res.LatestVersion : res.CurrentVersion;
+                                                if (res.UpdateAvailable || ShihabAutoUpdater.CompareVersions(remoteVer, res.CurrentVersion) <= 0)
+                                                {
+                                                    ShihabVersionHistoryFile history = ShihabAutoUpdater.LoadVersionHistory(shihabStore.MehediBaseDirectory);
+                                                    bool prevRolledBack = history.RolledBackMode;
+                                                    string prevBaseline = history.RollbackBaselineVersion ?? "";
+                                                    string prevRbNotified = history.RollbackNotifiedVersion ?? "";
+                                                    string prevLastUtc = history.LastUpdateNotificationUtc ?? "";
+                                                    string prevLastVer = history.LastNotifiedVersion ?? "";
+
+                                                    ShihabUpdateNotificationDecision decision = ShihabAutoUpdater.EvaluateAutoUpdateNotification(
+                                                        history,
+                                                        res.CurrentVersion,
+                                                        remoteVer,
+                                                        DateTime.UtcNow,
+                                                        false);
+
+                                                    bool historyChanged =
+                                                        history.RolledBackMode != prevRolledBack ||
+                                                        !string.Equals(history.RollbackBaselineVersion ?? "", prevBaseline, StringComparison.Ordinal) ||
+                                                        !string.Equals(history.RollbackNotifiedVersion ?? "", prevRbNotified, StringComparison.Ordinal) ||
+                                                        !string.Equals(history.LastUpdateNotificationUtc ?? "", prevLastUtc, StringComparison.Ordinal) ||
+                                                        !string.Equals(history.LastNotifiedVersion ?? "", prevLastVer, StringComparison.Ordinal);
+
+                                                    if (historyChanged)
+                                                    {
+                                                        ShihabAutoUpdater.SaveVersionHistory(shihabStore.MehediBaseDirectory, history);
+                                                    }
+                                                    if (res.UpdateAvailable && decision != ShihabUpdateNotificationDecision.Notify)
+                                                    {
+                                                        ShihabAutoUpdater.SuppressLastCachedUpdateNotification();
+                                                    }
+                                                }
+                                            }
                                         }
                                         catch { }
                                         finally

@@ -9,7 +9,7 @@
 Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshihabb007`)
 
 [![Latest Release](https://img.shields.io/github/v/release/sshihabb007/MHS-DOWNLOAD-MANAGER?label=Release&color=0D74E7&style=for-the-badge&logo=github)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
-[![All Releases](https://img.shields.io/badge/Releases-v1.2.4%20%E2%86%92%20v1.0.0-7C3AED?style=for-the-badge&logo=github)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+[![All Releases](https://img.shields.io/badge/Releases-v1.3.0%20%E2%86%92%20v1.0.0-7C3AED?style=for-the-badge&logo=github)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/sshihabb007/MHS-DOWNLOAD-MANAGER/build.yml?branch=main&label=Build&color=10B981&style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-06B6D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
 [![Zero Dependencies](https://img.shields.io/badge/.NET%204.8-Zero%20Dependencies-3B82F6?style=for-the-badge&logo=dotnet&logoColor=white)](#build-from-source)
@@ -17,9 +17,9 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 
 <br />
 
-[![Download Setup Installer](https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD%20SETUP%20INSTALLER%20(x64%20Recommended)-v1.2.4-0D74E7?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.2.4-x64.exe)
-[![Download Portable EXE](https://img.shields.io/badge/%E2%AC%87%20Download%20Portable%20EXE%20(x64)-v1.2.4-1E293B?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.2.4-x64.exe)
-[![Download Extension ZIP](https://img.shields.io/badge/%E2%AC%87%20Browser%20Extension%20ZIP-v1.2.4-7C3AED?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.2.4.zip)
+[![Download Setup Installer](https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD%20SETUP%20INSTALLER%20(x64%20Recommended)-v1.3.0-0D74E7?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.3.0-x64.exe)
+[![Download Portable EXE](https://img.shields.io/badge/%E2%AC%87%20Download%20Portable%20EXE%20(x64)-v1.3.0-1E293B?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.3.0-x64.exe)
+[![Download Extension ZIP](https://img.shields.io/badge/%E2%AC%87%20Browser%20Extension%20ZIP-v1.3.0-7C3AED?style=for-the-badge&logo=googlechrome&logoColor=white)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.3.0.zip)
 
 [**⬇ Download Setup Installer**](#download-installer) · [**🌐 Add Browser Extension**](#extension-setup) · [**🔄 Auto-Updater**](#auto-updater) · [**✨ Key Features**](#key-features) · [**📜 Release History**](#release-history) · [**⌨️ CLI & MCP**](#cli-reference) · [**👨‍💻 Developer**](#developer)
 
@@ -28,29 +28,29 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 ---
 
 <a id="download-installer"></a>
-## ⬇️ Download MHS Download Manager `v1.2.4` (Windows x64)
+## ⬇️ Download MHS Download Manager `v1.3.0` (Windows x64)
 
 > [!TIP]
-> ### ⭐ Recommended: Official Windows x64 Setup Installer (`v1.2.4`)
+> ### ⭐ Recommended: Official Windows x64 Setup Installer (`v1.3.0`)
 >
-> 👉 **[Download `MHS-Download-Manager-Setup-1.2.4-x64.exe` (Latest Official Setup Installer)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.2.4-x64.exe)**
+> 👉 **[Download `MHS-Download-Manager-Setup-1.3.0-x64.exe` (Latest Official Setup Installer)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.3.0-x64.exe)**
 >
-> - **All-in-One Program Files Setup:** Installs cleanly into `C:\Program Files (x86)\MHS Download Manager` (requests Windows UAC Administrator permission on install) with `mdm.exe`, dedicated `Uninstall.exe`, Desktop & Start Menu shortcuts, `magnet:` & `.torrent` file associations, 14+ browser Native Messaging host, and keeps the ready-to-load **`<InstallDir>\extension`** folder automatically refreshed atomically in place on every upgrade.
-> - **Built-in SHA-256 Auto-Updater & SLSA Provenance:** Checks GitHub Releases automatically (`REST API` + rate-limit-free `GitHub Web` fallback), verifies `SHA256SUMS.txt` under an active file lock, and upgrades silently in place with one click. See [docs/CODE_SIGNING_AND_TRUST.md](docs/CODE_SIGNING_AND_TRUST.md) for Authenticode signing and SmartScreen trust setup.
+> - **All-in-One Program Files Setup:** Installs cleanly into `C:\Program Files (x86)\MHS Download Manager` (requests Windows UAC Administrator permission on install) with `mdm.exe`, dedicated `Uninstall.exe`, `install_manifest.json` orphan pruning, Desktop & Start Menu shortcuts, `magnet:` & `.torrent` file associations, 14+ browser Native Messaging host, and keeps the ready-to-load **`<InstallDir>\extension`** folder automatically refreshed atomically in place on every upgrade or rollback.
+> - **Built-in SHA-256 Version Manager, Rollback & SLSA Provenance:** Checks GitHub Releases automatically (`REST API` + rate-limit-free `GitHub Web` fallback), verifies `SHA256SUMS.txt` under an active pinned file lock, supports zero-bloat (`0 B`) upgrades/rollbacks/reinstalls, and enforces smart notification cadence (4-day gap for latest users; 1× per brand-new release for rolled-back users). See [docs/CODE_SIGNING_AND_TRUST.md](docs/CODE_SIGNING_AND_TRUST.md) for Authenticode signing and SmartScreen trust setup.
 
 ### Official Release Downloads
 
-| Release Asset | Recommended For | Direct Download (`v1.2.4`) | What It Contains |
+| Release Asset | Recommended For | Direct Download (`v1.3.0`) | What It Contains |
 | :--- | :--- | :--- | :--- |
-| **`MHS-Download-Manager-Setup-1.2.4-x64.exe`** | **⭐ Standard Desktop Install *(Recommended)*** | [**⬇ Download Setup `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.2.4-x64.exe) | Graphical Windows x64 Setup Wizard (`mdm.exe` + unpacked `<InstallDir>\extension\` + dedicated `Uninstall.exe` + shortcuts + `magnet:`/`.torrent` associations + Native Messaging). |
-| **`MHS-Download-Manager-Portable-1.2.4-x64.exe`** | **Portable / USB / Zero-Install** | [**⬇ Download Portable `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.2.4-x64.exe) | Standalone single-file `mdm.exe` executable. Run from any folder with no installer required (auto-registers per-user Native Messaging for browser integration). |
-| **`MHS-Browser-Extension-1.2.4.zip`** | **Portable Users Only** | [**⬇ Download Extension `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.2.4.zip) | Unpacked Manifest V3 browser extension archive *(Setup `.exe` users already get `<InstallDir>\extension` automatically)*. |
-| **`SHA256SUMS.txt`** | **Cryptographic Integrity Check** | [**⬇ View `SHA256SUMS.txt`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/SHA256SUMS.txt) | Official SHA-256 checksums used both for manual verification and the built-in fail-closed Auto-Updater. |
+| **`MHS-Download-Manager-Setup-1.3.0-x64.exe`** | **⭐ Standard Desktop Install *(Recommended)*** | [**⬇ Download Setup `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.3.0-x64.exe) | Graphical Windows x64 Setup Wizard (`mdm.exe` + unpacked `<InstallDir>\extension\` + dedicated `Uninstall.exe` + `install_manifest.json` + shortcuts + `magnet:`/`.torrent` associations + Native Messaging). |
+| **`MHS-Download-Manager-Portable-1.3.0-x64.exe`** | **Portable / USB / Zero-Install** | [**⬇ Download Portable `.exe`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.3.0-x64.exe) | Standalone single-file `mdm.exe` executable. Run from any folder with no installer required (auto-registers per-user Native Messaging for browser integration). |
+| **`MHS-Browser-Extension-1.3.0.zip`** | **Portable Users Only** | [**⬇ Download Extension `.zip`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.3.0.zip) | Unpacked Manifest V3 browser extension archive *(Setup `.exe` users already get `<InstallDir>\extension` automatically)*. |
+| **`SHA256SUMS.txt`** | **Cryptographic Integrity Check** | [**⬇ View `SHA256SUMS.txt`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/SHA256SUMS.txt) | Official SHA-256 checksums used both for manual verification and the built-in fail-closed Auto-Updater & Version Manager. |
 
 ### Option A — Install Using the Setup `.exe` *(Recommended)*
 
-1. Download **[`MHS-Download-Manager-Setup-1.2.4-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.2.4-x64.exe)** from [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases).
-2. Double-click `MHS-Download-Manager-Setup-1.2.4-x64.exe` to launch the Setup Wizard.
+1. Download **[`MHS-Download-Manager-Setup-1.3.0-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Setup-1.3.0-x64.exe)** from [**GitHub Releases**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases).
+2. Double-click `MHS-Download-Manager-Setup-1.3.0-x64.exe` to launch the Setup Wizard.
 3. Choose your installation folder (or keep the standard Windows Program Files directory):
    ```text
    C:\Program Files (x86)\MHS Download Manager
@@ -59,7 +59,7 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 4. Click **Install Now**. Setup installs the desktop app and places the ready-to-load browser extension right inside `<InstallDir>\extension\`:
    ```text
    <InstallDir>\
-   ├── mdm.exe                      # MHS Download Manager 1.2.4 (x64 Desktop App)
+   ├── mdm.exe                      # MHS Download Manager 1.3.0 (x64 Desktop App)
    ├── extension\                   # Unpacked Browser Extension (load this folder in your browser!)
    │   ├── manifest.json            # Chromium MV3 manifest (Chrome / Brave / Edge / Opera / Vivaldi)
    │   ├── manifest.firefox.json    # Firefox / Gecko MV3 manifest
@@ -68,17 +68,18 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
    │   ├── shihab_background.js     # Gesture guard, Incognito isolation, Relay & multi-server sync
    │   ├── shihab_popup.html        # Toolbar popup UI, server switcher & update banner
    │   └── images\                  # 3D Extension & developer icons
+   ├── install_manifest.json        # Clean-state manifest for orphan pruning on upgrade/rollback
    ├── Uninstall.exe                # Dedicated Clean Windows Uninstaller
    ├── README.md                    # Documentation
    └── LICENSE                      # MIT License
    ```
-5. Keep **"Launch MHS Download Manager 1.2.4 now"** checked and click **Finish**.
+5. Keep **"Launch MHS Download Manager 1.3.0 now"** checked and click **Finish**.
 
 ### Option B — Run the Portable `.exe` *(Zero Installation)*
 
-1. Download **[`MHS-Download-Manager-Portable-1.2.4-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.2.4-x64.exe)** into any permanent folder (e.g., `D:\Tools\MHS-Download-Manager\`).
-2. *(Optional — for browser integration)* Download **[`MHS-Browser-Extension-1.2.4.zip`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.2.4.zip)** and extract it into `D:\Tools\MHS-Download-Manager\extension\`.
-3. Run `MHS-Download-Manager-Portable-1.2.4-x64.exe`. It starts the local loopback bridge automatically on `http://127.0.0.1:45779`.
+1. Download **[`MHS-Download-Manager-Portable-1.3.0-x64.exe`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Download-Manager-Portable-1.3.0-x64.exe)** into any permanent folder (e.g., `D:\Tools\MHS-Download-Manager\`).
+2. *(Optional — for browser integration)* Download **[`MHS-Browser-Extension-1.3.0.zip`](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest/download/MHS-Browser-Extension-1.3.0.zip)** and extract it into `D:\Tools\MHS-Download-Manager\extension\`.
+3. Run `MHS-Download-Manager-Portable-1.3.0-x64.exe`. It starts the local loopback bridge automatically on `http://127.0.0.1:45779`.
 
 ---
 
@@ -87,7 +88,7 @@ Developed by **[Mehedi Hasan Shihab](https://sshihabb007.github.io/)** (`@sshiha
 
 > [!IMPORTANT]
 > **No Web Store account required — takes 30 seconds!**
-> When you install via **`MHS-Download-Manager-Setup-1.2.4-x64.exe`**, the unpacked extension is already saved at:
+> When you install via **`MHS-Download-Manager-Setup-1.3.0-x64.exe`**, the unpacked extension is already saved at:
 > ```text
 > C:\Program Files (x86)\MHS Download Manager\extension
 > ```
@@ -119,7 +120,7 @@ Use **any** of these 3 instant methods:
 3. Click **Load unpacked**.
 4. Paste `C:\Program Files (x86)\MHS Download Manager\extension` into the folder dialog address bar, press **Enter**, verify you are inside the **`extension`** folder (containing `manifest.json`), and click **Select Folder**.
 5. Click the puzzle-piece **Extensions** icon in your browser toolbar and **Pin** **MHS Download Manager Integration Module**.
-6. Click the pinned **MHS** icon — when `mdm.exe` is running, the status dot turns green and shows **`Connected · mdm.exe v1.2.4`**.
+6. Click the pinned **MHS** icon — when `mdm.exe` is running, the status dot turns green and shows **`Connected · mdm.exe v1.3.0`**.
 
 > [!TIP]
 > **Important Extension Tips:**
@@ -130,21 +131,24 @@ Use **any** of these 3 instant methods:
 ---
 
 <a id="auto-updater"></a>
-## 🔄 Automatic Updates & Verification
+## 🔄 Automatic Updates, Version Manager & Zero-Bloat Rollback
 
-MHS Download Manager includes a built-in, fail-closed **GitHub Releases Auto-Updater**:
-- **Automatic & Manual Checks:** Checks on startup (`5s` after launch), every `6 hours`, on network reconnect, via **Help → Check for Updates (`Ctrl+U`)**, or via CLI (`mdm.exe --cli check-update` / `mdm.exe --cli update`).
-- **Rate-Limit Resilient:** Queries `api.github.com/repos/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest` first and automatically falls back to `https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/latest` + `SHA256SUMS.txt` if unauthenticated GitHub REST API limits (`403`/`429`) are hit.
-- **Fail-Closed Cryptographic Verification:** Downloads `SHA256SUMS.txt`, streams the release asset to a `.download` staging file, enforces constant-time SHA-256 verification and anti-downgrade protection, and deletes any tampered/mismatched file immediately.
-- **One-Click Upgrade & Restart:**
-  - **Installed Setup Mode:** Launches the verified `MHS-Download-Manager-Setup-*-x64.exe` silently (`--shihab-update-mode`), waits for the old process PID to exit, refreshes `mdm.exe`, `<InstallDir>\extension\`, `Uninstall.exe`, shortcuts, icon cache, and relaunches the new version automatically.
-  - **Portable Mode:** Atomically swaps `mdm.exe` (backing up to `.old`, cleaned on next boot), refreshes a sibling `extension\` folder from `MHS-Browser-Extension-*.zip` if present, and relaunches.
+MHS Download Manager includes a built-in, fail-closed **GitHub Releases Auto-Updater & Version Manager**:
+- **Smart Notification Cadence (Zero Nagging):**
+  - **Latest-Track Users:** Background checks run quietly (`5s` after startup, every `6 hours`, and on network reconnect) and notify you only after a **4-day (`96 h`) gap** between update reminders.
+  - **Rolled-Back Users:** Users who intentionally roll back stay silent for the baseline version and receive **exactly 1 notification** only when a brand-new release (`> baseline`) is published on GitHub.
+  - **Manual Checks:** **Help → Check for Updates (`Ctrl+U`)**, **Options → Updates & P2P → Check for Updates Now...**, and CLI (`mdm.exe --cli check-update`) always run immediately without cooldown.
+- **Built-In Version Manager & Quick Rollback (`Options → Updates & P2P`):** Browse all official GitHub Releases (`ListReleasesAsync` with automatic `/releases` web fallback on HTTP `403`/`429`), inspect release notes and SHA-256 verification status, **Upgrade**, **Rollback**, **Reinstall**, or **Quick Rollback** to your previously installed version with one confirmation.
+- **Fail-Closed SEC-10 Cryptographic Verification:** Enforces official HTTPS GitHub origins, hop-by-hop redirect validation, constant-time `SHA256SUMS.txt` verification, restricted ACLs, non-inheritable `FileShare.Read` pinned file handles + re-hash before execution, strict anti-downgrade on automatic updates, and strict Portable-vs-Setup asset separation.
+- **Zero-Bloat Swap & Clean-State Rollback (`0 B` Staging Footprint):**
+  - **Installed Setup Mode:** Launches verified `MHS-Download-Manager-Setup-*-x64.exe` silently (`--shihab-update-mode` + `--shihab-cleanup-stage`), prunes obsolete files/directories via `<InstallDir>\install_manifest.json`, refreshes `mdm.exe`, `<InstallDir>\extension\`, `Uninstall.exe`, shortcuts, and icon cache, cleans staging folders (`0 B`), and relaunches automatically (with Win32 `MoveFileExW` reboot-delete fallback for legacy `< v1.3.0` elevated Setup rollbacks).
+  - **Portable Mode:** Re-verifies `.shihab_new` over a pinned handle, atomically swaps `mdm.exe` (with automatic rollback on failure) and sibling `extension\`, deletes `updates\stage_<guid>\` immediately (`0 B`), and cleans `mdm.exe.old` on next boot (or anytime via **Clean Staging** / `mdm.exe --cli clean-updates`).
 
 ---
 
 ## Overview
 
-**MHS Download Manager (`mdm.exe` v1.2.4)** is a clean-room, open-source Windows x64 download accelerator, BitTorrent P2P client, and Manifest V3 Chromium & Firefox browser extension suite crafted in pure C# and vanilla JavaScript by **Mehedi Hasan Shihab**.
+**MHS Download Manager (`mdm.exe` v1.3.0)** is a clean-room, open-source Windows x64 download accelerator, BitTorrent P2P client, and Manifest V3 Chromium & Firefox browser extension suite crafted in pure C# and vanilla JavaScript by **Mehedi Hasan Shihab**.
 
 Engineered for maximum throughput and zero bloat, the desktop application, BitTorrent engine, lossless media muxer, and graphical Windows Setup Wizard compile directly with the built-in Windows `.NET Framework 4.8` compiler (`csc.exe`) — requiring **zero external NuGet packages, zero third-party DLLs, and no mandatory external runtime installation**.
 
@@ -161,7 +165,8 @@ Engineered for maximum throughput and zero bloat, the desktop application, BitTo
 | **🌐 14-Browser Extension, Multi-Server Pairing & Click'n'Load 2** | Native Messaging across Chromium & Firefox browsers, outside-corner `Download Video` pill (compact mode, wildcard exclusions, **Hide in Fullscreen** toggle), strict **Incognito cookie-store isolation**, **Multi-Server Remote Pairing & Switcher**, dynamic context-menu sync, and opt-in **Click'n'Load 2 local server (`127.0.0.1:9666`)** with pure-C# AES-128-CBC decryption, DNS-rebinding `403` guard, SSRF filter, and rate limiting. |
 | **🎨 10 Built-In Themes, Speed Switcher & Archive Tools** | **10 built-in themes** (`Obsidian Dark`, `Midnight Nord`, `Emerald Matrix`, `Solarized Dark`, `Classic Light`, `Luna XP`, `Aero Glass`, `Adwaita`, `Breeze`, `High Contrast`) + custom `.toml` themes with WCAG contrast guard; **live `MBps ↔ Mbps` Speed Unit Switcher** on the Download Progress dialog + **Default Speed Unit** preference in Settings; `90%–200%` UI scale; **Deferred Rename** while downloading; **Drag finished files OUT** of the list; **Global Show/Hide Hotkey**; **Batch "Downloads Complete" coalescing + Snooze (`30m`/`1h`/`8h`/Restart)**; duplicate overwrite prompt; **DPAPI Saved Archive Passwords (MRU auto-try)**, split-volume & AES ZIP `7z` fallback, and **HatchZip** in-place extraction. |
 | **🛡️ Privacy, Network Kill-Switch & DPAPI Vault** | Encrypted DNS (`DoH` Cloudflare/Google/Quad9/AdGuard/NextDNS/Custom) + `PlainDNS`, authenticated Manual HTTP / `SOCKS5` / `PAC` local relay, strict **VPN / Network Adapter Kill-Switch** with `netwatch` auto-resume, Windows `DPAPI` secret vault (`Forget All Sign-Ins`), `Keep private downloads` (stripped secrets) toggle, and Mark-of-the-Web (`Zone.Identifier`). |
-| **📱 LAN Remote QR Web UI, Full CLI & 16-Tool MCP Server** | Mobile-responsive LAN Remote Web UI (`:8463`) with QR `#pair=` auto-pairing, `.torrent` upload, `/api/speedlimit`, and strict private-download filtering; out-of-process `--crash-monitor` freeze watchdog; `--headless` daemon; full `--cli` (`add`, `start-queue`/`stop-queue`, `install-deno`, filters, custom headers, `--deferred-rename`); and **16-tool `--mcp` JSON-RPC 2.0 server**. |
+| **🔄 Version Manager, Zero-Bloat Rollback & Smart Alerts** | Multi-release GitHub catalog in **Options → Updates & P2P** & CLI (`versions`, `switch-version`, `clean-updates`) with fail-closed SEC-10 `SHA256SUMS.txt` pinned-handle verification, one-click **Upgrade / Rollback / Reinstall / Quick Rollback**, `0 B` staging cleanup, `<InstallDir>\install_manifest.json` orphan pruning, and smart notification cadence (**4-day gap** for latest users; **1× per brand-new release** for rolled-back users). |
+| **📱 LAN Remote QR Web UI, Full CLI & 16-Tool MCP Server** | Mobile-responsive LAN Remote Web UI (`:8463`) with QR `#pair=` auto-pairing, `.torrent` upload, `/api/speedlimit`, and strict private-download filtering; out-of-process `--crash-monitor` freeze watchdog; `--headless` daemon; full `--cli` (`add`, `start-queue`/`stop-queue`, `versions`, `switch-version`, `clean-updates`, `install-deno`, filters, custom headers, `--deferred-rename`); and **16-tool `--mcp` JSON-RPC 2.0 server**. |
 
 ---
 
@@ -180,7 +185,7 @@ flowchart LR
         PU <--> SW
     end
 
-    subgraph Desktop["MHS Download Manager (mdm.exe x64 v1.2.4)"]
+    subgraph Desktop["MHS Download Manager (mdm.exe x64 v1.3.0)"]
         BR["BridgeHttpServer (:45779) + ClickNLoad (:9666) + Remote Web UI (:8463)"]
         UI["ShihabMainIdmWindow (10 Themes, Ribbon, 3-Tab Torrent Inspector)"]
         DE["MehediDynamicSegmentEngine (1-128 Sparse HTTP/FTP + 8-Worker HLS)"]
@@ -206,9 +211,9 @@ MHS-DOWNLOAD-MANAGER/
 │   ├── mdm.ico / mdm.png / author_shihab.jpg
 ├── docs/
 │   └── CODE_SIGNING_AND_TRUST.md           # Authenticode signing, SmartScreen & AV trust setup guide
-├── extension/                              # Manifest V3 Browser Extension (Chromium + Firefox, v1.2.4)
-│   ├── manifest.json                       # Chromium MV3 manifest (v1.2.4)
-│   ├── manifest.firefox.json               # Firefox / Gecko MV3 manifest (v1.2.4)
+├── extension/                              # Manifest V3 Browser Extension (Chromium + Firefox, v1.3.0)
+│   ├── manifest.json                       # Chromium MV3 manifest (v1.3.0)
+│   ├── manifest.firefox.json               # Firefox / Gecko MV3 manifest (v1.3.0)
 │   ├── mehedi_page_hook.js                 # MSE/XHR/fetch & EME DRM stream hook
 │   ├── mehedi_content.js                   # Floating Video pill, fullscreen hide, GDrive folder & toast
 │   ├── shihab_background.js                # Gesture guard, Incognito storeId isolation, multi-server & update check
@@ -234,7 +239,7 @@ MHS-DOWNLOAD-MANAGER/
 │   └── installer/
 │       └── ShihabSetupWizard.cs            # Windows x64 Setup Wizard, Silent Updater, Associations & Uninstaller
 ├── build.ps1                               # Zero-dependency PowerShell build script
-├── CHANGELOG.md                            # Complete reverse-chronological changelog (v1.2.4 -> v1.0.0)
+├── CHANGELOG.md                            # Complete reverse-chronological changelog (v1.3.0 -> v1.0.0)
 ├── LICENSE                                 # MIT License
 └── README.md                               # Project documentation
 ```
@@ -251,13 +256,13 @@ No Visual Studio workload, NuGet restore, or external SDK is required — any st
 git clone https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER.git
 cd MHS-DOWNLOAD-MANAGER
 
-# Compile both bin\mdm.exe and bin\MHS-Download-Manager-Setup-1.2.4-x64.exe
+# Compile both bin\mdm.exe and bin\MHS-Download-Manager-Setup-1.3.0-x64.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 Build outputs generated in `bin\`:
-- `bin\mdm.exe` — Standalone x64 desktop application (also published as `MHS-Download-Manager-Portable-1.2.4-x64.exe` in Releases)
-- `bin\MHS-Download-Manager-Setup-1.2.4-x64.exe` — Official Windows x64 Setup Installer (embeds `mdm.exe`, dedicated `Uninstall.exe`, `extension\`, `README.md`, and `LICENSE` in Win32 `.rsrc`)
+- `bin\mdm.exe` — Standalone x64 desktop application (also published as `MHS-Download-Manager-Portable-1.3.0-x64.exe` in Releases)
+- `bin\MHS-Download-Manager-Setup-1.3.0-x64.exe` — Official Windows x64 Setup Installer (embeds `mdm.exe`, dedicated `Uninstall.exe`, `extension\`, `README.md`, and `LICENSE` in Win32 `.rsrc`)
 
 ---
 
@@ -280,16 +285,19 @@ mdm.exe /d <URL> [/p <LocalPath>] [/f <LocalFileName>] [/n] [/q] [/a] [/s] [/fro
 | `--cli video-get <URL> [-q compatible] [--audio-only]` / `gallery-get <URL>` | Download video/playlists/galleries via managed `yt-dlp` / Deno / `ffmpeg` / `gallery-dl` |
 | `--cli install-ytdlp` / `install-ffmpeg` / `install-deno` / `install-gallery-dl` | Install or update managed helper tools |
 | `--cli torrent-info <target>` / `torrent-get <target>` / `torrent-create <src>` | Inspect, download, or create `.torrent` files and magnets |
-| `--cli check-update [--json]` / `update [--verify-only]` | Check, cryptographically verify (`SHA256SUMS.txt`), and apply GitHub Releases |
+| `--cli check-update [--json]` / `update [--verify-only]` | Check, cryptographically verify (`SHA256SUMS.txt`), and apply latest GitHub Release |
+| `--cli versions [--json]` | List GitHub Releases with install mode, switch direction (`upgrade`/`rollback`/`current`), asset size, SHA-256 status, rolled-back mode & staging bytes |
+| `--cli switch-version <tag> [--verify-only] [--json]` | SEC-10 verify and switch to any specific GitHub release tag (upgrade, rollback, or reinstall) |
+| `--cli clean-updates [--json]` | Remove stale update staging folders & `.old` artifacts (`0 B` footprint) and report reclaimed bytes |
 | `--cli pair [--json]` / `api [on\|off]` | Generate LAN Remote pairing code + QR, or toggle Local Automation API |
 | `--mcp` | Run the Model Context Protocol (`MCP`) JSON-RPC 2.0 stdio server (**16 tools**) |
 | `--headless` | Run background download engine, bridge, Click'n'Load 2, Remote UI & scheduler without GUI |
 | `--forget-sign-ins` | Purge all DPAPI-encrypted credentials, tokens, archive passwords & paired devices |
 
-### Setup Installer CLI (`MHS-Download-Manager-Setup-1.2.4-x64.exe`)
+### Setup Installer CLI (`MHS-Download-Manager-Setup-1.3.0-x64.exe`)
 
 ```text
-MHS-Download-Manager-Setup-1.2.4-x64.exe [--shihab-silent] [--shihab-install-dir <Path>] [--shihab-no-registry]
+MHS-Download-Manager-Setup-1.3.0-x64.exe [--shihab-silent] [--shihab-install-dir <Path>] [--shihab-no-registry]
 ```
 
 | Flag | Description |
@@ -297,7 +305,8 @@ MHS-Download-Manager-Setup-1.2.4-x64.exe [--shihab-silent] [--shihab-install-dir
 | `--shihab-silent` / `/S` | Perform an unattended silent installation (or silent uninstallation with `Uninstall.exe`) |
 | `--shihab-install-dir <Path>` | Install into a custom target directory |
 | `--shihab-no-registry` | Extract files without writing `HKLM`/`HKCU` shortcuts, Startup, associations, or Uninstall registry keys |
-| `--shihab-update-mode` | In-place silent upgrade mode used automatically by `ShihabAutoUpdater` |
+| `--shihab-update-mode` | In-place silent upgrade/rollback mode used automatically by `ShihabAutoUpdater` |
+| `--shihab-cleanup-stage <Path>` | Remove staged update artifacts safely during silent update/rollback |
 | `--shihab-uninstall` | Run uninstallation routine (invoked automatically by `<InstallDir>\Uninstall.exe`) |
 
 ---
@@ -305,11 +314,12 @@ MHS-Download-Manager-Setup-1.2.4-x64.exe [--shihab-silent] [--shihab-install-dir
 <a id="release-history"></a>
 ## 📜 Release History (Reverse Chronological — Latest First)
 
-Browse all full release downloads on [**GitHub Releases (`v1.2.4` → `v1.0.0`)**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases) or read the detailed version log in [**CHANGELOG.md**](CHANGELOG.md).
+Browse all full release downloads on [**GitHub Releases (`v1.3.0` → `v1.0.0`)**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases) or read the detailed version log in [**CHANGELOG.md**](CHANGELOG.md).
 
 | Version | Date | Key Highlights | Key Bug Fixes & Hardening |
 | :--- | :--- | :--- | :--- |
-| [**`v1.2.4`** *(Latest)*](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.2.4) | 2026-12-01 | **Instant Facebook Home Feed, Reels-in-Feed & Sponsored Ad video tracking** without clicking into full view — deep Comet GraphQL/NDJSON & `all_video_dash_prefetch_representations` extraction, upgraded React Fiber progressive stream discovery, and virtualized feed recycling protection | Removed `"viewer"`/`"extensions"` skip in `shihabWalkJsonForMediaMetadata`; expanded Relay NDJSON (`400` lines / `80k` nodes / `8 MB` cap + salvage) & `videoDeliveryResponseResult` SD/HD parsing; upgraded 65-hop React Fiber walk with Context/hook scanning, `efg=` image poster rejection & direct Fiber stream emission; fixed V8 `URLSearchParams.delete()` `%3D%3D` URL-unification mismatch across all 3 scripts; added 64-bit-safe `efg` decoding, `vencode_tag`/WebM/extensionless `fbcdn.net` fixes, `<video>` DOM recycling reset, `"Ad · "` caption boundary fix, bidirectional `asset:`/`vid:` unification, `64 KB` video floor, and quota-safe `chrome.storage.session` persistence |
+| [**`v1.3.0`** *(Latest)*](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.3.0) | 2026-12-25 | **Built-in Version Manager & Zero-Bloat Rollback** (`Options → Updates & P2P` + CLI `versions` / `switch-version` / `clean-updates`), **Smart Update Notification Cadence** (4-day gap for latest-track users; 1× per brand-new GitHub release for rolled-back users; immediate on manual checks), and clean-state `<InstallDir>\install_manifest.json` orphan pruning | Preserved SEC-10 cryptographic integrity across upgrades/rollbacks/reinstalls (official HTTPS origin, hop-by-hop redirects, fail-closed constant-time `SHA256SUMS.txt`, restricted ACL, pinned `FileShare.Read` handle + re-hash, Portable/Setup strict separation); added atomic Portable in-place swap with immediate `stage_<guid>` deletion (`0 B`), Win32 `MoveFileExW` legacy rollback cleanup (zero `cmd.exe`/`PowerShell`), reparse-point-safe `TidyOldUpdateArtifacts`, `version_history.json` persistence, suppressed `/shihab/ping` browser toast spam when rolled back, and `Uninstall.exe` `install_manifest.json` cleanup parity |
+| [**`v1.2.4`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.2.4) | 2026-12-01 | **Instant Facebook Home Feed, Reels-in-Feed & Sponsored Ad video tracking** without clicking into full view — deep Comet GraphQL/NDJSON & `all_video_dash_prefetch_representations` extraction, upgraded React Fiber progressive stream discovery, and virtualized feed recycling protection | Removed `"viewer"`/`"extensions"` skip in `shihabWalkJsonForMediaMetadata`; expanded Relay NDJSON (`400` lines / `80k` nodes / `8 MB` cap + salvage) & `videoDeliveryResponseResult` SD/HD parsing; upgraded 65-hop React Fiber walk with Context/hook scanning, `efg=` image poster rejection & direct Fiber stream emission; fixed V8 `URLSearchParams.delete()` `%3D%3D` URL-unification mismatch across all 3 scripts; added 64-bit-safe `efg` decoding, `vencode_tag`/WebM/extensionless `fbcdn.net` fixes, `<video>` DOM recycling reset, `"Ad · "` caption boundary fix, bidirectional `asset:`/`vid:` unification, `64 KB` video floor, and quota-safe `chrome.storage.session` persistence |
 | [**`v1.2.3`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.2.3) | 2026-11-28 | **Installer PE trust & AV false-positive remediation** (Win32 `.rsrc` `RT_RCDATA` packaging dropping `.text` entropy `7.96 → 5.59`, dedicated `279 KB` `Uninstall.exe`, `asInvoker` + UAC worker, native `IShellLinkW` / `MoveFileExW` / `QueryFullProcessImageNameW`, Authenticode CI signing & SLSA provenance), **full security audit hardening**, and **major browser + desktop CPU/RAM/I/O optimization** with zero feature compromise | Closed installer/updater junction LPE & pre-UAC TOCTOU races, extension SSRF/cookie exfiltration/spoofing (closed Shadow DOM, `isTrusted`, tab-scoped relay), bridge auth bypass, local proxy auth, archive traversal, `yt-dlp.conf` hijack, and Remote Control/Click'n'Load CSRF; replaced 450 ms relay polling with `/shihab/relay-jobs?wait=20000` long-polling, removed 900 ms intervals & global style `MutationObserver`s, downscaled `author_shihab.jpg` (`158 KB → 2.1 KB`), switched crash heartbeat to 4 KB `MemoryMappedFile` (eliminating ~72k disk ops/day), added 64 KB SOH buffers, full-duplex async `NetworkStream` proxy relay, BitTorrent buffer/handle pooling, fixed 24 `HICON` leaks, gated idle WinForms timers, and reduced `RegexOptions.Compiled` `69 → 1` |
 | [**`v1.2.2`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.2.2) | 2026-11-26 | **Universal multi-site video stream detection** across X/Twitter, LinkedIn, Vimeo, TikTok, and sandboxed HLS/MP4 streaming embeds (`match_about_blank`), in-page `#EXTM3U` + MSE `blob:` lineage tracking, **flicker-free in-place dropdown menu** with single-click download stability, and disguised HLS desktop routing | Fixed `shihabHVal` `ReferenceError` crashing `webRequest.onHeadersReceived` on all `206 Partial Content` streams; eliminated 15 Hz dropdown DOM destruction & fast-blinking/dropped clicks on LinkedIn Video.js feeds via persistent Shadow DOM menu, diffed in-place row patching, 80 ms click-protection lock, and filtered `MutationObserver`; added `li:<assetId>` grouping, bidirectional X `tw:`/`twv:` unification, MV3 `chrome.storage.session` stream persistence, WebM `SeekHead`/DRM & MP4 `tkhd` rotation fixes, and 120 ms coalesced background stream pushes |
 | [**`v1.2.1`**](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases/tag/v1.2.1) | 2026-11-24 | Instant single-click switching across all 11 multiline **Options** tabs (`Sites Logins`, `Dial Up / VPN`, `Sounds`, `Debrid & Vault`, `Updates & P2P` + bottom row), crisp tab hover tracking, and clean Options section banners | Fixed `ShihabDarkTabControl.OnMouseDown` re-hit-testing post-swap `GetTabRect()` coordinates on multiline tabs (which bounced first-row clicks back to the second row); added 64-bit-safe `WM_SETCURSOR` hand cursor without ambient cursor leakage into `TabPage` controls; fixed unescaped `&` in Options section banners (`UseMnemonic = false`) and tightened **Options → Downloads** layout to remove unnecessary 100%-DPI scrollbar |

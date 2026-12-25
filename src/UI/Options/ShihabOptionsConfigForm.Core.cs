@@ -12,6 +12,9 @@ namespace ShihabMehediIDM
         private readonly ShihabStateStore _mehediStore;
         private readonly MehediBrowserBridgeServer _shihabBridge;
         private readonly Action _shihabCleanExitCallback;
+        private readonly Action _shihabPrepareForSwitchCallback;
+        private ShihabDarkTabControl _mehediTabs;
+        private TabPage _shihabUpdatesP2pTab;
 
         public bool ShihabBridgeWasRestarted { get; private set; }
         public bool MehediBridgeRestartSucceeded { get; private set; }
@@ -85,12 +88,14 @@ namespace ShihabMehediIDM
             MehediAppConfiguration shihabConfig,
             ShihabStateStore mehediStore,
             MehediBrowserBridgeServer shihabBridge = null,
-            Action shihabCleanExitCallback = null)
+            Action shihabCleanExitCallback = null,
+            Action shihabPrepareForSwitchCallback = null)
         {
             _shihabConfig = shihabConfig;
             _mehediStore = mehediStore;
             _shihabBridge = shihabBridge;
             _shihabCleanExitCallback = shihabCleanExitCallback;
+            _shihabPrepareForSwitchCallback = shihabPrepareForSwitchCallback;
             bool shihabDark = shihabConfig.ShihabDarkMode;
 
             SnapshotEditableCollections();
@@ -111,13 +116,14 @@ namespace ShihabMehediIDM
             _mutedColor = ShihabThemePalette.GetMehediMutedText(shihabDark);
             _sectionBannerFont = new Font("Segoe UI Semibold", 10f, FontStyle.Bold);
 
-            ShihabDarkTabControl mehediTabs = new ShihabDarkTabControl
+            _mehediTabs = new ShihabDarkTabControl
             {
                 ShihabDarkMode = shihabDark,
                 Location = new Point(12, 10),
                 Size = new Size(640, 458),
                 Multiline = true
             };
+            ShihabDarkTabControl mehediTabs = _mehediTabs;
 
             TabPage shihabGenTab = CreateMehediPage("General", shihabDark);
             TabPage mehediTypesTab = CreateMehediPage("File types", shihabDark);
@@ -129,7 +135,8 @@ namespace ShihabMehediIDM
             TabPage shihabDialTab = CreateMehediPage("Dial Up / VPN", shihabDark);
             TabPage mehediSoundsTab = CreateMehediPage("Sounds", shihabDark);
             TabPage shihabDebridTab = CreateMehediPage("Debrid & Vault", shihabDark);
-            TabPage shihabUpdatesP2pTab = CreateMehediPage("Updates & P2P", shihabDark);
+            _shihabUpdatesP2pTab = CreateMehediPage("Updates & P2P", shihabDark);
+            TabPage shihabUpdatesP2pTab = _shihabUpdatesP2pTab;
 
             _shihabPendingPreventKey = string.IsNullOrWhiteSpace(_shihabConfig.MehediPreventKeyName) ? "Alt" : _shihabConfig.MehediPreventKeyName;
             _mehediPendingForceKey = string.IsNullOrWhiteSpace(_shihabConfig.ShihabForceKeyName) ? "Ins" : _shihabConfig.ShihabForceKeyName;
@@ -159,8 +166,23 @@ namespace ShihabMehediIDM
                 shihabGenTab, mehediTypesTab, shihabSaveTab, mehediDownloadsTab,
                 mehediConnTab, shihabProxyTab, mehediLoginsTab, shihabDialTab, mehediSoundsTab, shihabDebridTab, shihabUpdatesP2pTab
             });
+            mehediTabs.SelectedIndexChanged += delegate
+            {
+                if (_mehediTabs != null && _mehediTabs.SelectedTab == _shihabUpdatesP2pTab)
+                {
+                    OnUpdatesP2pTabEntered();
+                }
+            };
 
             BuildBottomActionButtons(mehediTabs);
+
+            Shown += delegate
+            {
+                if (_mehediTabs != null && _mehediTabs.SelectedTab == _shihabUpdatesP2pTab)
+                {
+                    OnUpdatesP2pTabEntered();
+                }
+            };
 
             FormClosed += delegate
             {
@@ -171,12 +193,25 @@ namespace ShihabMehediIDM
             };
         }
 
+        public void SelectUpdatesTab()
+        {
+            if (_mehediTabs != null && _shihabUpdatesP2pTab != null)
+            {
+                _mehediTabs.SelectedTab = _shihabUpdatesP2pTab;
+                OnUpdatesP2pTabEntered();
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _sectionBannerFont != null)
+            if (disposing)
             {
-                _sectionBannerFont.Dispose();
-                _sectionBannerFont = null;
+                DisposeUpdatesTabResources();
+                if (_sectionBannerFont != null)
+                {
+                    _sectionBannerFont.Dispose();
+                    _sectionBannerFont = null;
+                }
             }
             base.Dispose(disposing);
         }

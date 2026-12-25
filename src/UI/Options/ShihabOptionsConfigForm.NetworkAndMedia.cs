@@ -1,8 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using ShihabMehediShared;
 
 namespace ShihabMehediIDM
 {
@@ -59,6 +64,28 @@ namespace ShihabMehediIDM
         // Tab 11: Updates & P2P
         private CheckBox _shihabAutoUpdChk;
         private CheckBox _shihabPreRelChk;
+        private Label _shihabCurVerLbl;
+        private Label _shihabUpdFeedbackLbl;
+        private Button _shihabCheckUpdNowBtn;
+        private Button _shihabRefreshVersionsBtn;
+        private Button _shihabCleanStagingBtn;
+        private Button _shihabResetSkipBtn;
+        private Label _shihabCatalogStatusLbl;
+        private ShihabModernListView _shihabVersionsListView;
+        private Label _shihabSelTitleLbl;
+        private Label _shihabSelShaLbl;
+        private Label _shihabSelNotesLbl;
+        private Button _shihabOpenGhNotesBtn;
+        private Button _shihabSwitchVersionBtn;
+        private Button _shihabQuickRollbackBtn;
+        private bool _shihabUpdatesTabDark;
+        private bool _shihabCatalogAutoLoaded;
+        private bool _shihabCatalogLoading;
+        private int _shihabCatalogLoadGen;
+        private CancellationTokenSource _shihabCatalogCts;
+        private List<ShihabReleaseCatalogEntry> _shihabCatalogReleases;
+        private string _shihabQuickRollbackTargetVer;
+        private string _shihabPendingQuickRollbackVer;
         private CheckBox _shihabTorSeqDefChk;
         private CheckBox _shihabTorSeedDefChk;
         private TextBox _shihabBlkUrlBox;
@@ -623,118 +650,200 @@ namespace ShihabMehediIDM
 
         private void BuildUpdatesP2pTab(TabPage shihabUpdatesP2pTab, bool shihabDark)
         {
-            AddShihabSectionBanner(shihabUpdatesP2pTab, "GitHub Releases Auto-Updater, BitTorrent P2P & Watchdog", shihabDark);
+            _shihabUpdatesTabDark = shihabDark;
+            _shihabCatalogReleases = new List<ShihabReleaseCatalogEntry>();
+            _shihabQuickRollbackTargetVer = "";
+            _shihabPendingQuickRollbackVer = "";
+
+            shihabUpdatesP2pTab.AutoScrollMargin = new Size(0, 14);
+            AddShihabSectionBanner(shihabUpdatesP2pTab, "GitHub Releases Auto-Updater, Version Manager & P2P", shihabDark);
+
+            string repoSlug = string.IsNullOrWhiteSpace(_shihabConfig.ShihabUpdateRepoSlug)
+                ? ShihabAutoUpdater.DefaultRepoSlug
+                : _shihabConfig.ShihabUpdateRepoSlug.Trim();
 
             GroupBox shihabUpdGrp = new GroupBox
             {
-                Text = "GitHub Releases Auto-Updater (" + (_shihabConfig.ShihabUpdateRepoSlug ?? "sshihabb007/MHS-DOWNLOAD-MANAGER") + ")",
-                Location = new Point(16, 42),
-                Size = new Size(592, 168),
+                Text = "GitHub Releases Auto-Updater (" + repoSlug + ")",
+                Location = new Point(14, 42),
+                Size = new Size(586, 184),
                 ForeColor = ForeColor
             };
             _shihabAutoUpdChk = new CheckBox
             {
-                Text = "Automatically check GitHub Releases for software updates (startup + every 6 hours)",
-                Location = new Point(14, 24),
-                AutoSize = true,
+                Text = "Automatically check GitHub Releases for updates (notify every 4 days; 1x per new release when rolled back)",
+                Location = new Point(12, 22),
+                Size = new Size(560, 34),
+                AutoSize = false,
+                CheckAlign = ContentAlignment.TopLeft,
+                TextAlign = ContentAlignment.TopLeft,
                 Checked = _shihabConfig.ShihabAutoCheckUpdates
             };
             _shihabPreRelChk = new CheckBox
             {
                 Text = "Include pre-release / beta builds when checking for updates",
-                Location = new Point(14, 50),
+                Location = new Point(12, 58),
                 AutoSize = true,
                 Checked = _shihabConfig.ShihabUpdateIncludePrereleases
             };
-            Label shihabCurVerLbl = new Label
+            _shihabPreRelChk.CheckedChanged += delegate
             {
-                Text = "Installed Version: v" + ShihabAutoUpdater.GetCurrentAppVersion() +
-                       "  |  Last Check: " + (string.IsNullOrWhiteSpace(_shihabConfig.ShihabLastUpdateCheckUtc) ? "Never" : _shihabConfig.ShihabLastUpdateCheckUtc) +
-                       (string.IsNullOrWhiteSpace(_shihabConfig.ShihabSkippedUpdateVersion) ? "" : ("  |  Skipped: v" + _shihabConfig.ShihabSkippedUpdateVersion)),
-                Location = new Point(14, 78),
-                Size = new Size(564, 34),
+                if (_shihabCatalogAutoLoaded)
+                {
+                    BeginLoadReleaseCatalogAsync(false);
+                }
+            };
+            _shihabCurVerLbl = new Label
+            {
+                Location = new Point(12, 82),
+                Size = new Size(562, 34),
                 ForeColor = _mutedColor
             };
-            Button shihabCheckUpdNowBtn = ShihabThemePalette.CreateMehediStyledButton("Check for Updates Now...", ShihabThemePalette.GetShihabAccentBlue(), Color.White, 205);
-            shihabCheckUpdNowBtn.Location = new Point(14, 120);
-            shihabCheckUpdNowBtn.Click += delegate
+            _shihabUpdFeedbackLbl = new Label
             {
-                shihabCheckUpdNowBtn.Enabled = false;
-                shihabCheckUpdNowBtn.Text = "Checking GitHub...";
-                bool includePre = _shihabPreRelChk.Checked;
-                MehediAppConfiguration checkCfg = new MehediAppConfiguration
-                {
-                    ShihabUpdateRepoSlug = _shihabConfig.ShihabUpdateRepoSlug,
-                    ShihabUpdateApiOverrideUrl = _shihabConfig.ShihabUpdateApiOverrideUrl,
-                    ShihabUpdateIncludePrereleases = includePre,
-                    ShihabSkippedUpdateVersion = _shihabConfig.ShihabSkippedUpdateVersion,
-                    ShihabProxyMode = _shihabConfig.ShihabProxyMode,
-                    MehediUseHttpProxy = _shihabConfig.MehediUseHttpProxy,
-                    ShihabProxyAddress = _shihabConfig.ShihabProxyAddress,
-                    MehediProxyPort = _shihabConfig.MehediProxyPort,
-                    ShihabProxyUser = _shihabConfig.ShihabProxyUser,
-                    MehediProxyPassword = _shihabConfig.MehediProxyPassword,
-                    ShihabUseSocksProxy = _shihabConfig.ShihabUseSocksProxy,
-                    MehediSocksHost = _shihabConfig.MehediSocksHost,
-                    ShihabSocksPort = _shihabConfig.ShihabSocksPort,
-                    ShihabPacScriptUrl = _shihabConfig.ShihabPacScriptUrl,
-                    ShihabDnsMode = _shihabConfig.ShihabDnsMode,
-                    ShihabDnsProvider = _shihabConfig.ShihabDnsProvider,
-                    ShihabCustomDohUrl = _shihabConfig.ShihabCustomDohUrl,
-                    ShihabPlainDnsServer = _shihabConfig.ShihabPlainDnsServer,
-                    ShihabDnsFallbackToSystem = _shihabConfig.ShihabDnsFallbackToSystem,
-                    ShihabBoundNetworkAdapter = _shihabConfig.ShihabBoundNetworkAdapter
-                };
-                Task.Run(delegate
-                {
-                    ShihabUpdateCheckResult updRes = ShihabAutoUpdater.CheckForUpdates(checkCfg, true);
-                    string utcStamp = DateTime.UtcNow.ToString("u");
-                    if (IsDisposed || !IsHandleCreated) return;
-                    try
-                    {
-                        BeginInvoke((Action)delegate
-                        {
-                            if (IsDisposed) return;
-                            _shihabConfig.ShihabLastUpdateCheckUtc = utcStamp;
-                            shihabCheckUpdNowBtn.Enabled = true;
-                            shihabCheckUpdNowBtn.Text = "Check for Updates Now...";
-                            shihabCurVerLbl.Text = "Installed Version: v" + ShihabAutoUpdater.GetCurrentAppVersion() +
-                                "  |  Last Check: " + _shihabConfig.ShihabLastUpdateCheckUtc;
-                            if (!string.IsNullOrEmpty(updRes.ErrorMessage))
-                            {
-                                MessageBox.Show(this, "Could not check GitHub Releases:\r\n" + updRes.ErrorMessage, "Update Check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                            }
-                            else if (updRes.UpdateAvailable)
-                            {
-                                using (ShihabAutoUpdateDialog dlg = new ShihabAutoUpdateDialog(updRes, _shihabConfig, _mehediStore, _shihabCleanExitCallback))
-                                {
-                                    dlg.ShowDialog(this);
-                                }
-                            }
-                            else
-                            {
-                                MessageBox.Show(this, "You are running the latest version of MHS Download Manager (v" + ShihabAutoUpdater.GetCurrentAppVersion() + ").", "Up to Date", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                            }
-                        });
-                    }
-                    catch { }
-                });
+                Location = new Point(12, 118),
+                Size = new Size(562, 18),
+                AutoEllipsis = true,
+                ForeColor = _mutedColor,
+                Text = "Last Check: " + (string.IsNullOrWhiteSpace(_shihabConfig.ShihabLastUpdateCheckUtc) ? "Never" : _shihabConfig.ShihabLastUpdateCheckUtc)
             };
-            Button shihabResetSkipBtn = ShihabThemePalette.CreateMehediStyledButton("Reset Skipped Version", _surfColor, ForeColor, 165);
-            shihabResetSkipBtn.Location = new Point(230, 120);
-            shihabResetSkipBtn.Click += delegate
+
+            _shihabCheckUpdNowBtn = ShihabThemePalette.CreateMehediStyledButton("Check for Updates Now...", ShihabThemePalette.GetShihabAccentBlue(), Color.White, 168);
+            _shihabCheckUpdNowBtn.Height = 28;
+            _shihabCheckUpdNowBtn.Location = new Point(12, 144);
+            _shihabCheckUpdNowBtn.Click += delegate { RunManualUpdateCheckFromOptions(); };
+
+            _shihabRefreshVersionsBtn = ShihabThemePalette.CreateMehediStyledButton("Refresh Versions", _surfColor, ForeColor, 118);
+            _shihabRefreshVersionsBtn.Height = 28;
+            _shihabRefreshVersionsBtn.Location = new Point(186, 144);
+            _shihabRefreshVersionsBtn.Click += delegate { BeginLoadReleaseCatalogAsync(true); };
+
+            _shihabCleanStagingBtn = ShihabThemePalette.CreateMehediStyledButton("Clean Staging", _surfColor, ForeColor, 106);
+            _shihabCleanStagingBtn.Height = 28;
+            _shihabCleanStagingBtn.Location = new Point(310, 144);
+            _shihabCleanStagingBtn.Click += delegate { RunCleanStagingFromOptions(); };
+
+            _shihabResetSkipBtn = ShihabThemePalette.CreateMehediStyledButton("Reset Skipped Version", _surfColor, ForeColor, 150);
+            _shihabResetSkipBtn.Height = 28;
+            _shihabResetSkipBtn.Location = new Point(422, 144);
+            _shihabResetSkipBtn.Click += delegate { RunResetSkippedVersionFromOptions(); };
+
+            shihabUpdGrp.Controls.AddRange(new Control[]
             {
-                _shihabConfig.ShihabSkippedUpdateVersion = "";
-                _mehediStore.SaveMehediConfig(_shihabConfig);
-                shihabCurVerLbl.Text = "Installed Version: v" + ShihabAutoUpdater.GetCurrentAppVersion() + "  |  Skipped version cleared.";
+                _shihabAutoUpdChk, _shihabPreRelChk, _shihabCurVerLbl, _shihabUpdFeedbackLbl,
+                _shihabCheckUpdNowBtn, _shihabRefreshVersionsBtn, _shihabCleanStagingBtn, _shihabResetSkipBtn
+            });
+
+            GroupBox shihabVerMgrGrp = new GroupBox
+            {
+                Text = "Version Manager & Rollback",
+                Location = new Point(14, 234),
+                Size = new Size(586, 306),
+                ForeColor = ForeColor
             };
-            shihabUpdGrp.Controls.AddRange(new Control[] { _shihabAutoUpdChk, _shihabPreRelChk, shihabCurVerLbl, shihabCheckUpdNowBtn, shihabResetSkipBtn });
+            _shihabCatalogStatusLbl = new Label
+            {
+                Text = "Click Refresh Versions or switch to this tab to load GitHub Releases...",
+                Location = new Point(12, 20),
+                Size = new Size(562, 18),
+                AutoEllipsis = true,
+                ForeColor = _mutedColor
+            };
+            _shihabVersionsListView = new ShihabModernListView
+            {
+                Location = new Point(12, 42),
+                Size = new Size(562, 134),
+                BorderStyle = BorderStyle.FixedSingle,
+                MehediDarkMode = shihabDark,
+                ShihabShowFileTypeBadges = false,
+                MultiSelect = false,
+                FullRowSelect = true,
+                HideSelection = false,
+                BackColor = _surfColor,
+                ForeColor = ForeColor
+            };
+            _shihabVersionsListView.Columns.Add("Version", 110);
+            _shihabVersionsListView.Columns.Add("Status", 132);
+            _shihabVersionsListView.Columns.Add("Published", 104);
+            _shihabVersionsListView.Columns.Add("Package", 190);
+            _shihabVersionsListView.SelectedIndexChanged += delegate { UpdateSelectedReleaseDetailStrip(); };
+            _shihabVersionsListView.DoubleClick += delegate
+            {
+                ShihabReleaseCatalogEntry sel = GetSelectedCatalogEntry();
+                if (sel != null && sel.PrimaryAsset != null && sel.HasVerifiedChecksumSource())
+                {
+                    HandleSwitchSelectedVersionClick();
+                }
+            };
+
+            Panel shihabDetailPanel = new Panel
+            {
+                Location = new Point(12, 182),
+                Size = new Size(562, 74),
+                BackColor = _surfColor,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            _shihabSelTitleLbl = new Label
+            {
+                Text = "Select a release above to inspect release notes and SHA-256 verification status.",
+                Location = new Point(8, 6),
+                Size = new Size(340, 18),
+                AutoEllipsis = true,
+                Font = ShihabThemePalette.UiSemibold9Font,
+                ForeColor = ForeColor
+            };
+            _shihabSelShaLbl = new Label
+            {
+                Text = "",
+                Location = new Point(352, 6),
+                Size = new Size(104, 18),
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = ShihabThemePalette.UiBold78Font,
+                ForeColor = _mutedColor
+            };
+            _shihabOpenGhNotesBtn = ShihabThemePalette.CreateMehediStyledButton("GitHub Notes", ShihabThemePalette.GetMehediWindowBg(shihabDark), ForeColor, 94);
+            _shihabOpenGhNotesBtn.Height = 23;
+            _shihabOpenGhNotesBtn.Font = ShihabThemePalette.UiSemibold85Font;
+            _shihabOpenGhNotesBtn.Location = new Point(460, 4);
+            _shihabOpenGhNotesBtn.Enabled = false;
+            _shihabOpenGhNotesBtn.Click += delegate { OpenSelectedReleaseGitHubNotes(); };
+
+            _shihabSelNotesLbl = new Label
+            {
+                Text = "Choose any official GitHub release to upgrade, rollback, or reinstall safely with zero leftover files.",
+                Location = new Point(8, 29),
+                Size = new Size(544, 38),
+                AutoEllipsis = true,
+                ForeColor = _mutedColor
+            };
+            shihabDetailPanel.Controls.AddRange(new Control[]
+            {
+                _shihabSelTitleLbl, _shihabSelShaLbl, _shihabOpenGhNotesBtn, _shihabSelNotesLbl
+            });
+
+            _shihabSwitchVersionBtn = ShihabThemePalette.CreateMehediStyledButton("Select a Version", _surfColor, ForeColor, 266);
+            _shihabSwitchVersionBtn.Height = 30;
+            _shihabSwitchVersionBtn.Location = new Point(12, 264);
+            _shihabSwitchVersionBtn.Enabled = false;
+            _shihabSwitchVersionBtn.Click += delegate { HandleSwitchSelectedVersionClick(); };
+
+            _shihabQuickRollbackBtn = ShihabThemePalette.CreateMehediStyledButton("Quick Rollback (No History)", _surfColor, ForeColor, 286);
+            _shihabQuickRollbackBtn.Height = 30;
+            _shihabQuickRollbackBtn.Location = new Point(288, 264);
+            _shihabQuickRollbackBtn.Enabled = false;
+            _shihabQuickRollbackBtn.Click += delegate { HandleQuickRollbackClick(); };
+
+            shihabVerMgrGrp.Controls.AddRange(new Control[]
+            {
+                _shihabCatalogStatusLbl, _shihabVersionsListView, shihabDetailPanel,
+                _shihabSwitchVersionBtn, _shihabQuickRollbackBtn
+            });
 
             GroupBox shihabP2pGrp = new GroupBox
             {
                 Text = "BitTorrent P2P Defaults, IP Blocklist & Crash Watchdog",
-                Location = new Point(16, 220),
-                Size = new Size(592, 182),
+                Location = new Point(14, 548),
+                Size = new Size(586, 182),
                 ForeColor = ForeColor
             };
             _shihabTorSeqDefChk = new CheckBox
@@ -755,7 +864,7 @@ namespace ShihabMehediIDM
             _shihabBlkUrlBox = new TextBox
             {
                 Location = new Point(14, 104),
-                Width = 560,
+                Width = 556,
                 Text = _shihabConfig.ShihabTorrentBlocklistUrl ?? "",
                 BackColor = _surfColor,
                 ForeColor = ForeColor
@@ -769,7 +878,801 @@ namespace ShihabMehediIDM
             };
             shihabP2pGrp.Controls.AddRange(new Control[] { _shihabTorSeqDefChk, _shihabTorSeedDefChk, shihabBlkUrlLbl, _shihabBlkUrlBox, _shihabCrashMonChk });
 
-            shihabUpdatesP2pTab.Controls.AddRange(new Control[] { shihabUpdGrp, shihabP2pGrp });
+            shihabUpdatesP2pTab.Controls.AddRange(new Control[] { shihabUpdGrp, shihabVerMgrGrp, shihabP2pGrp });
+
+            RefreshUpdatesStatusBannerUi();
+        }
+
+        private string ResolveUpdatesDataDirectory()
+        {
+            return _mehediStore != null && !string.IsNullOrWhiteSpace(_mehediStore.MehediBaseDirectory)
+                ? _mehediStore.MehediBaseDirectory
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ShihabMehediIDM");
+        }
+
+        private MehediAppConfiguration BuildUpdaterQueryConfigCopy()
+        {
+            bool includePre = _shihabPreRelChk != null ? _shihabPreRelChk.Checked : _shihabConfig.ShihabUpdateIncludePrereleases;
+            return new MehediAppConfiguration
+            {
+                ShihabUpdateRepoSlug = _shihabConfig.ShihabUpdateRepoSlug,
+                ShihabUpdateApiOverrideUrl = _shihabConfig.ShihabUpdateApiOverrideUrl,
+                ShihabUpdateIncludePrereleases = includePre,
+                ShihabSkippedUpdateVersion = _shihabConfig.ShihabSkippedUpdateVersion,
+                ShihabProxyMode = _shihabConfig.ShihabProxyMode,
+                MehediUseHttpProxy = _shihabConfig.MehediUseHttpProxy,
+                ShihabProxyAddress = _shihabConfig.ShihabProxyAddress,
+                MehediProxyPort = _shihabConfig.MehediProxyPort,
+                ShihabProxyUser = _shihabConfig.ShihabProxyUser,
+                MehediProxyPassword = _shihabConfig.MehediProxyPassword,
+                ShihabUseSocksProxy = _shihabConfig.ShihabUseSocksProxy,
+                MehediSocksHost = _shihabConfig.MehediSocksHost,
+                ShihabSocksPort = _shihabConfig.ShihabSocksPort,
+                ShihabPacScriptUrl = _shihabConfig.ShihabPacScriptUrl,
+                ShihabDnsMode = _shihabConfig.ShihabDnsMode,
+                ShihabDnsProvider = _shihabConfig.ShihabDnsProvider,
+                ShihabCustomDohUrl = _shihabConfig.ShihabCustomDohUrl,
+                ShihabPlainDnsServer = _shihabConfig.ShihabPlainDnsServer,
+                ShihabDnsFallbackToSystem = _shihabConfig.ShihabDnsFallbackToSystem,
+                ShihabBoundNetworkAdapter = _shihabConfig.ShihabBoundNetworkAdapter
+            };
+        }
+
+        private void OnUpdatesP2pTabEntered()
+        {
+            RefreshUpdatesStatusBannerUi();
+            if (!IsHandleCreated) return;
+            if (!_shihabCatalogAutoLoaded)
+            {
+                _shihabCatalogAutoLoaded = true;
+                BeginLoadReleaseCatalogAsync(false);
+            }
+        }
+
+        private void DisposeUpdatesTabResources()
+        {
+            if (_shihabCatalogCts != null)
+            {
+                try { _shihabCatalogCts.Cancel(); } catch { }
+                try { _shihabCatalogCts.Dispose(); } catch { }
+                _shihabCatalogCts = null;
+            }
+        }
+
+        private void RefreshUpdatesStatusBannerUi()
+        {
+            if (_shihabCurVerLbl == null || _shihabCurVerLbl.IsDisposed) return;
+
+            string dataDir = ResolveUpdatesDataDirectory();
+            string curVer = ShihabAutoUpdater.GetCurrentAppVersion();
+            ShihabAppInstallMode mode = ShihabAutoUpdater.DetectCurrentInstallMode();
+            string modeLabel = mode == ShihabAppInstallMode.InstalledSetup ? "Setup" : "Portable";
+            long stagingBytes = ShihabAutoUpdater.MeasureUpdateStagingBytes(ShihabProcessAndPathSafety.CurrentExePath, dataDir);
+            ShihabVersionHistoryFile history = ShihabAutoUpdater.LoadVersionHistory(dataDir);
+
+            string statusLine = string.Format("Installed: v{0} ({1})  |  Update Staging: {2}",
+                curVer,
+                modeLabel,
+                ShihabFormatHelpers.FormatMehediBytes(stagingBytes));
+            if (history != null && history.RolledBackMode)
+            {
+                statusLine += "  |  Rolled Back";
+                if (!string.IsNullOrWhiteSpace(history.RollbackBaselineVersion))
+                {
+                    statusLine += " (from v" + history.RollbackBaselineVersion + ")";
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(_shihabConfig.ShihabSkippedUpdateVersion))
+            {
+                statusLine += "  |  Skipped: v" + _shihabConfig.ShihabSkippedUpdateVersion;
+            }
+            _shihabCurVerLbl.Text = statusLine;
+
+            string prevVer = ShihabAutoUpdater.PreviousSwitchVersion(history, curVer);
+            _shihabQuickRollbackTargetVer = prevVer ?? "";
+            if (_shihabQuickRollbackBtn != null && !_shihabQuickRollbackBtn.IsDisposed)
+            {
+                if (!string.IsNullOrWhiteSpace(_shihabQuickRollbackTargetVer))
+                {
+                    _shihabQuickRollbackBtn.Text = "Quick Rollback to v" + _shihabQuickRollbackTargetVer;
+                    _shihabQuickRollbackBtn.Enabled = true;
+                    ApplyStyledButtonColors(_shihabQuickRollbackBtn, Color.FromArgb(186, 112, 0), Color.White);
+                }
+                else
+                {
+                    _shihabQuickRollbackBtn.Text = "Quick Rollback (No History)";
+                    _shihabQuickRollbackBtn.Enabled = false;
+                    ApplyStyledButtonColors(_shihabQuickRollbackBtn, _surfColor, _mutedColor);
+                }
+            }
+        }
+
+        private static void ApplyStyledButtonColors(Button btn, Color bg, Color fg)
+        {
+            if (btn == null || btn.IsDisposed) return;
+            btn.BackColor = bg;
+            btn.ForeColor = fg;
+            btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(
+                Math.Min(255, bg.R + 14),
+                Math.Min(255, bg.G + 14),
+                Math.Min(255, bg.B + 18));
+            btn.FlatAppearance.MouseDownBackColor = Color.FromArgb(
+                Math.Max(0, bg.R - 10),
+                Math.Max(0, bg.G - 10),
+                Math.Max(0, bg.B - 10));
+        }
+
+        private void RunManualUpdateCheckFromOptions()
+        {
+            if (_shihabCheckUpdNowBtn == null || !_shihabCheckUpdNowBtn.Enabled) return;
+            _shihabCheckUpdNowBtn.Enabled = false;
+            _shihabCheckUpdNowBtn.Text = "Checking GitHub...";
+            _shihabUpdFeedbackLbl.ForeColor = _mutedColor;
+            _shihabUpdFeedbackLbl.Text = "Checking GitHub Releases for updates...";
+
+            MehediAppConfiguration checkCfg = BuildUpdaterQueryConfigCopy();
+            Task.Run(delegate
+            {
+                ShihabUpdateCheckResult updRes = ShihabAutoUpdater.CheckForUpdates(checkCfg, true);
+                string utcStamp = DateTime.UtcNow.ToString("u");
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (IsDisposed) return;
+                        _shihabConfig.ShihabLastUpdateCheckUtc = utcStamp;
+                        if (_mehediStore != null)
+                        {
+                            _mehediStore.SaveMehediConfig(_shihabConfig);
+                        }
+                        _shihabCheckUpdNowBtn.Enabled = true;
+                        _shihabCheckUpdNowBtn.Text = "Check for Updates Now...";
+                        RefreshUpdatesStatusBannerUi();
+
+                        if (updRes == null || !updRes.Ok)
+                        {
+                            string errMsg = (updRes != null && !string.IsNullOrWhiteSpace(updRes.ErrorMessage))
+                                ? updRes.ErrorMessage
+                                : "Unable to contact GitHub Releases.";
+                            _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentRed();
+                            _shihabUpdFeedbackLbl.Text = "Check failed: " + errMsg;
+                            MessageBox.Show(this, "Could not check GitHub Releases:\r\n" + errMsg, "Update Check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                        else if (updRes.UpdateAvailable)
+                        {
+                            _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentGreen();
+                            _shihabUpdFeedbackLbl.Text = string.Format("Update available: v{0} (Last Check: {1})", updRes.LatestVersion, utcStamp);
+                            using (ShihabAutoUpdateDialog dlg = new ShihabAutoUpdateDialog(
+                                updRes,
+                                _shihabConfig,
+                                _mehediStore,
+                                _shihabCleanExitCallback,
+                                _shihabPrepareForSwitchCallback))
+                            {
+                                dlg.ShowDialog(this);
+                                if (dlg.SwitchAppliedAndRestarting)
+                                {
+                                    DialogResult = DialogResult.Cancel;
+                                    Close();
+                                    return;
+                                }
+                            }
+                            RefreshUpdatesStatusBannerUi();
+                        }
+                        else
+                        {
+                            string curVer = ShihabAutoUpdater.GetCurrentAppVersion();
+                            _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentGreen();
+                            _shihabUpdFeedbackLbl.Text = string.Format("Up to date (v{0})  |  Last Check: {1}", curVer, utcStamp);
+                            MessageBox.Show(this, "You are running the latest version of MHS Download Manager (v" + curVer + ").", "Up to Date", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                    });
+                }
+                catch { }
+            });
+        }
+
+        private void RunCleanStagingFromOptions()
+        {
+            string dataDir = ResolveUpdatesDataDirectory();
+            ShihabUpdateCleanupReport report = ShihabAutoUpdater.TidyOldUpdateArtifacts(ShihabProcessAndPathSafety.CurrentExePath, dataDir);
+            long remaining = ShihabAutoUpdater.MeasureUpdateStagingBytes(ShihabProcessAndPathSafety.CurrentExePath, dataDir);
+            RefreshUpdatesStatusBannerUi();
+
+            int removedFiles = report != null ? report.FilesRemoved : 0;
+            int removedDirs = report != null ? report.DirsRemoved : 0;
+            long reclaimed = report != null ? report.BytesReclaimed : 0L;
+            if (removedFiles > 0 || removedDirs > 0 || reclaimed > 0L)
+            {
+                _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentGreen();
+                _shihabUpdFeedbackLbl.Text = string.Format("Cleaned {0} file(s), {1} folder(s) ({2} reclaimed). Remaining staging: {3}.",
+                    removedFiles,
+                    removedDirs,
+                    ShihabFormatHelpers.FormatMehediBytes(reclaimed),
+                    ShihabFormatHelpers.FormatMehediBytes(remaining));
+            }
+            else
+            {
+                _shihabUpdFeedbackLbl.ForeColor = _mutedColor;
+                _shihabUpdFeedbackLbl.Text = string.Format("Update staging is already clean (0 B reclaimed). Staging: {0}.",
+                    ShihabFormatHelpers.FormatMehediBytes(remaining));
+            }
+        }
+
+        private void RunResetSkippedVersionFromOptions()
+        {
+            string dataDir = ResolveUpdatesDataDirectory();
+            _shihabConfig.ShihabSkippedUpdateVersion = "";
+            if (_mehediStore != null)
+            {
+                _mehediStore.SaveMehediConfig(_shihabConfig);
+            }
+            ShihabAutoUpdater.ResetNotificationCooldown(dataDir);
+            RefreshUpdatesStatusBannerUi();
+            _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentGreen();
+            _shihabUpdFeedbackLbl.Text = "Skipped version and update notification cooldown reset cleanly.";
+        }
+
+        private void BeginLoadReleaseCatalogAsync(bool userInitiated)
+        {
+            if (_shihabVersionsListView == null || _shihabVersionsListView.IsDisposed || !IsHandleCreated) return;
+
+            if (_shihabCatalogCts != null)
+            {
+                try { _shihabCatalogCts.Cancel(); } catch { }
+                try { _shihabCatalogCts.Dispose(); } catch { }
+                _shihabCatalogCts = null;
+            }
+            _shihabCatalogCts = new CancellationTokenSource();
+            CancellationToken ct = _shihabCatalogCts.Token;
+            int gen = ++_shihabCatalogLoadGen;
+            _shihabCatalogLoading = true;
+
+            if (_shihabRefreshVersionsBtn != null)
+            {
+                _shihabRefreshVersionsBtn.Enabled = false;
+                _shihabRefreshVersionsBtn.Text = "Refreshing...";
+            }
+            _shihabCatalogStatusLbl.ForeColor = _mutedColor;
+            _shihabCatalogStatusLbl.Text = "Loading GitHub Releases catalog...";
+
+            MehediAppConfiguration queryCfg = BuildUpdaterQueryConfigCopy();
+            bool includePre = queryCfg.ShihabUpdateIncludePrereleases;
+
+            ShihabAutoUpdater.ListReleasesAsync(queryCfg, includePre, ct).ContinueWith(delegate(Task<ShihabReleaseCatalogResult> t)
+            {
+                ShihabReleaseCatalogResult catRes = null;
+                string faultErr = "";
+                if (t.IsCanceled)
+                {
+                    return;
+                }
+                if (t.IsFaulted)
+                {
+                    faultErr = t.Exception != null && t.Exception.InnerException != null
+                        ? t.Exception.InnerException.Message
+                        : "Failed to query GitHub Releases.";
+                }
+                else
+                {
+                    catRes = t.Result;
+                }
+
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (IsDisposed || gen != _shihabCatalogLoadGen) return;
+                        _shihabCatalogLoading = false;
+                        if (_shihabRefreshVersionsBtn != null)
+                        {
+                            _shihabRefreshVersionsBtn.Enabled = true;
+                            _shihabRefreshVersionsBtn.Text = "Refresh Versions";
+                        }
+
+                        if (!string.IsNullOrEmpty(faultErr) || catRes == null || !catRes.Ok)
+                        {
+                            string errText = !string.IsNullOrEmpty(faultErr)
+                                ? faultErr
+                                : (catRes != null && !string.IsNullOrWhiteSpace(catRes.ErrorMessage) ? catRes.ErrorMessage : "Unable to load GitHub Releases.");
+                            _shihabCatalogStatusLbl.ForeColor = ShihabThemePalette.GetMehediAccentRed();
+                            _shihabCatalogStatusLbl.Text = "Error loading releases: " + errText;
+                            if (userInitiated && _shihabUpdFeedbackLbl != null)
+                            {
+                                _shihabUpdFeedbackLbl.ForeColor = ShihabThemePalette.GetMehediAccentRed();
+                                _shihabUpdFeedbackLbl.Text = "Catalog refresh failed: " + errText;
+                            }
+                            _shihabPendingQuickRollbackVer = "";
+                            return;
+                        }
+
+                        PopulateReleaseCatalogListView(catRes);
+                        RefreshUpdatesStatusBannerUi();
+
+                        if (!string.IsNullOrWhiteSpace(_shihabPendingQuickRollbackVer))
+                        {
+                            string pendingVer = _shihabPendingQuickRollbackVer;
+                            _shihabPendingQuickRollbackVer = "";
+                            TryLaunchQuickRollbackForVersion(pendingVer);
+                        }
+                    });
+                }
+                catch { }
+            });
+        }
+
+        private void PopulateReleaseCatalogListView(ShihabReleaseCatalogResult catRes)
+        {
+            _shihabCatalogReleases = catRes != null && catRes.Releases != null
+                ? new List<ShihabReleaseCatalogEntry>(catRes.Releases)
+                : new List<ShihabReleaseCatalogEntry>();
+
+            _shihabVersionsListView.BeginUpdate();
+            _shihabVersionsListView.Items.Clear();
+
+            for (int i = 0; i < _shihabCatalogReleases.Count; i++)
+            {
+                ShihabReleaseCatalogEntry entry = _shihabCatalogReleases[i];
+                if (entry == null) continue;
+
+                string verCol = !string.IsNullOrWhiteSpace(entry.TagName) ? entry.TagName : ("v" + entry.Version);
+                string statusCol = FormatReleaseStatusBadge(entry);
+                string pubCol = FormatPublishedDateShort(entry.PublishedAt);
+                string pkgCol = FormatReleasePackageSummary(entry);
+
+                ListViewItem row = new ListViewItem(new string[] { verCol, statusCol, pubCol, pkgCol });
+                row.Tag = entry;
+                _shihabVersionsListView.Items.Add(row);
+            }
+            _shihabVersionsListView.EndUpdate();
+
+            if (_shihabCatalogReleases.Count == 0)
+            {
+                _shihabCatalogStatusLbl.ForeColor = _mutedColor;
+                _shihabCatalogStatusLbl.Text = !string.IsNullOrWhiteSpace(catRes.ErrorMessage)
+                    ? catRes.ErrorMessage
+                    : "No published GitHub releases available.";
+            }
+            else
+            {
+                string modeName = catRes.InstallMode == ShihabAppInstallMode.InstalledSetup ? "Installed Setup" : "Portable x64";
+                _shihabCatalogStatusLbl.ForeColor = _mutedColor;
+                _shihabCatalogStatusLbl.Text = string.Format("Loaded {0} release(s) for {1}. Select a release below to upgrade, rollback, or reinstall.",
+                    _shihabCatalogReleases.Count,
+                    modeName);
+                if (_shihabVersionsListView.Items.Count > 0)
+                {
+                    _shihabVersionsListView.Items[0].Selected = true;
+                }
+            }
+            UpdateSelectedReleaseDetailStrip();
+        }
+
+        private static string FormatReleaseStatusBadge(ShihabReleaseCatalogEntry entry)
+        {
+            if (entry == null) return "";
+            List<string> tags = new List<string>();
+            if (entry.IsCurrent) tags.Add("Current");
+            if (entry.IsLatest) tags.Add("Latest");
+            if (entry.IsPrerelease) tags.Add("Pre-release");
+            if (tags.Count == 0)
+            {
+                if (entry.Direction == ShihabVersionSwitchDirection.Upgrade) tags.Add("Upgrade");
+                else if (entry.Direction == ShihabVersionSwitchDirection.Rollback) tags.Add("Rollback");
+                else tags.Add("Release");
+            }
+            return string.Join(" \u2022 ", tags.ToArray());
+        }
+
+        private static string FormatPublishedDateShort(string publishedIso)
+        {
+            if (string.IsNullOrWhiteSpace(publishedIso)) return "\u2014";
+            DateTime parsed;
+            if (DateTime.TryParse(publishedIso.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
+            {
+                return parsed.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            }
+            string raw = publishedIso.Trim();
+            return raw.Length >= 10 ? raw.Substring(0, 10) : raw;
+        }
+
+        private static string FormatReleasePackageSummary(ShihabReleaseCatalogEntry entry)
+        {
+            if (entry == null) return "Unavailable";
+            string modeLabel = entry.InstallMode == ShihabAppInstallMode.InstalledSetup ? "Setup" : "Portable";
+            if (entry.PrimaryAsset == null)
+            {
+                return "No " + modeLabel + " asset";
+            }
+            string sizeStr = entry.PrimaryAsset.Size > 0
+                ? (" (" + ShihabFormatHelpers.FormatMehediBytes(entry.PrimaryAsset.Size) + ")")
+                : "";
+            string shaTag = entry.HasVerifiedChecksumSource() ? " \u2713 SHA-256" : " (No SHA-256)";
+            return modeLabel + sizeStr + shaTag;
+        }
+
+        private static string FormatNotesSnippet(string rawNotes)
+        {
+            if (string.IsNullOrWhiteSpace(rawNotes))
+            {
+                return "No release notes provided for this version.";
+            }
+            string cleaned = rawNotes.Replace("\r\n", "\n").Replace("\r", "\n");
+            string[] lines = cleaned.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> compact = new List<string>();
+            for (int i = 0; i < lines.Length && compact.Count < 3; i++)
+            {
+                string ln = lines[i].Trim().TrimStart('#', '*', '-', ' ', '\t');
+                if (string.IsNullOrWhiteSpace(ln)) continue;
+                compact.Add(ln);
+            }
+            string joined = string.Join("  \u2022  ", compact.ToArray());
+            if (joined.Length > 220)
+            {
+                joined = joined.Substring(0, 217).TrimEnd() + "...";
+            }
+            return string.IsNullOrWhiteSpace(joined) ? "No release notes provided for this version." : joined;
+        }
+
+        private ShihabReleaseCatalogEntry GetSelectedCatalogEntry()
+        {
+            if (_shihabVersionsListView == null || _shihabVersionsListView.SelectedItems.Count == 0)
+            {
+                return null;
+            }
+            return _shihabVersionsListView.SelectedItems[0].Tag as ShihabReleaseCatalogEntry;
+        }
+
+        private string ResolveLatestCatalogVersion()
+        {
+            if (_shihabCatalogReleases == null || _shihabCatalogReleases.Count == 0)
+            {
+                return "";
+            }
+            string best = "";
+            for (int i = 0; i < _shihabCatalogReleases.Count; i++)
+            {
+                ShihabReleaseCatalogEntry e = _shihabCatalogReleases[i];
+                if (e == null || string.IsNullOrWhiteSpace(e.Version)) continue;
+                if (e.IsLatest) return e.Version;
+                if (string.IsNullOrEmpty(best) || ShihabAutoUpdater.CompareSemVer(e.Version, best) > 0)
+                {
+                    best = e.Version;
+                }
+            }
+            return best;
+        }
+
+        private void UpdateSelectedReleaseDetailStrip()
+        {
+            ShihabReleaseCatalogEntry entry = GetSelectedCatalogEntry();
+            if (entry == null)
+            {
+                _shihabSelTitleLbl.Text = "Select a release above to inspect details.";
+                _shihabSelShaLbl.Text = "";
+                _shihabSelShaLbl.ForeColor = _mutedColor;
+                _shihabSelNotesLbl.Text = "Choose any official GitHub release to upgrade, rollback, or reinstall safely.";
+                _shihabOpenGhNotesBtn.Enabled = false;
+                _shihabSwitchVersionBtn.Text = "Select a Version";
+                _shihabSwitchVersionBtn.Enabled = false;
+                ApplyStyledButtonColors(_shihabSwitchVersionBtn, _surfColor, _mutedColor);
+                return;
+            }
+
+            string title = !string.IsNullOrWhiteSpace(entry.ReleaseTitle)
+                ? entry.ReleaseTitle
+                : ("MHS Download Manager " + (!string.IsNullOrWhiteSpace(entry.TagName) ? entry.TagName : ("v" + entry.Version)));
+            _shihabSelTitleLbl.Text = title;
+            _shihabSelNotesLbl.Text = FormatNotesSnippet(entry.ReleaseNotes);
+
+            bool hasAsset = entry.PrimaryAsset != null && !string.IsNullOrWhiteSpace(entry.PrimaryAsset.BrowserDownloadUrl);
+            bool hasSha = entry.HasVerifiedChecksumSource();
+            if (hasSha)
+            {
+                _shihabSelShaLbl.Text = "SHA-256 Verified";
+                _shihabSelShaLbl.ForeColor = ShihabThemePalette.GetMehediAccentGreen();
+            }
+            else
+            {
+                _shihabSelShaLbl.Text = "Missing SHA-256";
+                _shihabSelShaLbl.ForeColor = ShihabThemePalette.GetMehediAccentRed();
+            }
+
+            Uri validGhUri;
+            _shihabOpenGhNotesBtn.Enabled = ShihabAutoUpdateDialog.TryValidateOfficialReleaseNotesUrl(entry.HtmlUrl, out validGhUri);
+
+            string actionText;
+            if (entry.Direction == ShihabVersionSwitchDirection.Rollback)
+            {
+                actionText = "Rollback to v" + entry.Version;
+            }
+            else if (entry.Direction == ShihabVersionSwitchDirection.Reinstall)
+            {
+                actionText = "Reinstall v" + entry.Version;
+            }
+            else
+            {
+                actionText = "Upgrade to v" + entry.Version;
+            }
+
+            if (hasAsset && hasSha)
+            {
+                _shihabSwitchVersionBtn.Text = actionText;
+                _shihabSwitchVersionBtn.Enabled = true;
+                ApplyStyledButtonColors(_shihabSwitchVersionBtn, ShihabAutoUpdateDialog.GetDirectionButtonBackColor(entry.Direction), Color.White);
+            }
+            else
+            {
+                string modeLabel = entry.InstallMode == ShihabAppInstallMode.InstalledSetup ? "Setup" : "Portable";
+                _shihabSwitchVersionBtn.Text = !hasAsset
+                    ? ("No " + modeLabel + " Asset for v" + entry.Version)
+                    : ("Blocked (Missing SHA-256)");
+                _shihabSwitchVersionBtn.Enabled = false;
+                ApplyStyledButtonColors(_shihabSwitchVersionBtn, _surfColor, _mutedColor);
+            }
+        }
+
+        private void OpenSelectedReleaseGitHubNotes()
+        {
+            ShihabReleaseCatalogEntry entry = GetSelectedCatalogEntry();
+            if (entry == null) return;
+            Uri safeUri;
+            if (!ShihabAutoUpdateDialog.TryValidateOfficialReleaseNotesUrl(entry.HtmlUrl, out safeUri))
+            {
+                MessageBox.Show(
+                    this,
+                    "Refused to open untrusted release URL. Only official https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases links are permitted.",
+                    "Release Notes",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                using (Process p = Process.Start(new ProcessStartInfo(safeUri.AbsoluteUri) { UseShellExecute = true }))
+                {
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not open browser: " + ex.Message, "Release Notes", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void HandleSwitchSelectedVersionClick()
+        {
+            ShihabReleaseCatalogEntry entry = GetSelectedCatalogEntry();
+            if (entry == null) return;
+            ConfirmAndLaunchVersionSwitch(entry, entry.Direction);
+        }
+
+        private void HandleQuickRollbackClick()
+        {
+            if (string.IsNullOrWhiteSpace(_shihabQuickRollbackTargetVer)) return;
+            if (_shihabCatalogLoading)
+            {
+                _shihabPendingQuickRollbackVer = _shihabQuickRollbackTargetVer;
+                _shihabCatalogStatusLbl.Text = "Waiting for GitHub Releases catalog to finish loading...";
+                return;
+            }
+            if (_shihabCatalogReleases == null || _shihabCatalogReleases.Count == 0)
+            {
+                _shihabPendingQuickRollbackVer = _shihabQuickRollbackTargetVer;
+                BeginLoadReleaseCatalogAsync(true);
+                return;
+            }
+            TryLaunchQuickRollbackForVersion(_shihabQuickRollbackTargetVer);
+        }
+
+        private void TryLaunchQuickRollbackForVersion(string targetVersion)
+        {
+            string normTarget = ShihabAutoUpdater.NormalizeVersionString(targetVersion);
+            ShihabReleaseCatalogEntry match = null;
+            if (_shihabCatalogReleases != null)
+            {
+                for (int i = 0; i < _shihabCatalogReleases.Count; i++)
+                {
+                    ShihabReleaseCatalogEntry cand = _shihabCatalogReleases[i];
+                    if (cand != null && ShihabAutoUpdater.CompareSemVer(cand.Version, normTarget) == 0)
+                    {
+                        match = cand;
+                        break;
+                    }
+                }
+            }
+
+            if (match == null)
+            {
+                MessageBox.Show(
+                    this,
+                    string.Format("Previous version v{0} was not found in the loaded GitHub Releases catalog.\r\nTry enabling pre-releases or clicking 'Refresh Versions'.", normTarget),
+                    "Quick Rollback",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            string curVer = ShihabAutoUpdater.GetCurrentAppVersion();
+            int cmp = ShihabAutoUpdater.CompareSemVer(match.Version, curVer);
+            ShihabVersionSwitchDirection dir = cmp < 0
+                ? ShihabVersionSwitchDirection.Rollback
+                : (cmp > 0 ? ShihabVersionSwitchDirection.Upgrade : ShihabVersionSwitchDirection.Reinstall);
+
+            ConfirmAndLaunchVersionSwitch(match, dir);
+        }
+
+        private void ConfirmAndLaunchVersionSwitch(ShihabReleaseCatalogEntry entry, ShihabVersionSwitchDirection direction)
+        {
+            if (entry == null) return;
+            if (entry.PrimaryAsset == null || !entry.HasVerifiedChecksumSource())
+            {
+                string modeName = entry.InstallMode == ShihabAppInstallMode.InstalledSetup ? "Installed Setup" : "Portable x64";
+                MessageBox.Show(
+                    this,
+                    string.Format("Cannot switch to v{0}: release does not have a verified {1} package with SHA-256 checksum.", entry.Version, modeName),
+                    "Version Switch Blocked",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!ShowVersionSwitchConfirmationDialog(entry, direction, _shihabUpdatesTabDark))
+            {
+                return;
+            }
+
+            string latestKnown = ResolveLatestCatalogVersion();
+            using (ShihabAutoUpdateDialog dlg = new ShihabAutoUpdateDialog(
+                entry,
+                direction,
+                _shihabConfig,
+                _mehediStore,
+                _shihabCleanExitCallback,
+                _shihabPrepareForSwitchCallback,
+                latestKnown))
+            {
+                dlg.ShowDialog(this);
+                if (dlg.SwitchAppliedAndRestarting)
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                    return;
+                }
+            }
+            RefreshUpdatesStatusBannerUi();
+        }
+
+        private bool ShowVersionSwitchConfirmationDialog(
+            ShihabReleaseCatalogEntry entry,
+            ShihabVersionSwitchDirection direction,
+            bool shihabDark)
+        {
+            string currentVer = ShihabAutoUpdater.GetCurrentAppVersion();
+            string targetVer = entry.Version;
+            string badgeText = ShihabAutoUpdateDialog.GetDirectionBadgeText(direction);
+            Color badgeBg = ShihabAutoUpdateDialog.GetDirectionButtonBackColor(direction);
+            string modeLabel = entry.InstallMode == ShihabAppInstallMode.InstalledSetup ? "Installed Setup" : "Portable x64";
+            string assetSize = (entry.PrimaryAsset != null && entry.PrimaryAsset.Size > 0)
+                ? (" (" + ShihabFormatHelpers.FormatMehediBytes(entry.PrimaryAsset.Size) + ")")
+                : "";
+            bool isLegacyTarget = ShihabAutoUpdater.CompareSemVer(targetVer, "1.3.0") < 0;
+
+            using (Form dlg = CreateMehediSubModal(
+                string.Format("Confirm Version {0} \u2014 MHS Download Manager", badgeText),
+                new Size(536, 408),
+                shihabDark))
+            {
+                dlg.ClientSize = new Size(520, 368);
+                Color surf = ShihabThemePalette.GetShihabSurfaceBg(shihabDark);
+                Color muted = ShihabThemePalette.GetMehediMutedText(shihabDark);
+
+                Panel hdr = new Panel
+                {
+                    Dock = DockStyle.Top,
+                    Height = 64,
+                    BackColor = ShihabThemePalette.GetShihabSidebarBg(shihabDark)
+                };
+                Label badgeLbl = new Label
+                {
+                    Text = badgeText,
+                    Location = new Point(16, 18),
+                    Size = new Size(92, 26),
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    BackColor = badgeBg,
+                    ForeColor = Color.White,
+                    Font = ShihabThemePalette.UiBold88Font
+                };
+                Label transitionLbl = new Label
+                {
+                    Text = string.Format("v{0}   \u2192   v{1}", currentVer, targetVer),
+                    Location = new Point(120, 12),
+                    Size = new Size(390, 22),
+                    AutoEllipsis = true,
+                    Font = ShihabThemePalette.UiBold94Font,
+                    ForeColor = dlg.ForeColor
+                };
+                Label modeSubLbl = new Label
+                {
+                    Text = string.Format("Mode: {0}  \u2022  Package: {1}{2}",
+                        modeLabel,
+                        entry.PrimaryAsset != null ? entry.PrimaryAsset.Name : "Official Binary",
+                        assetSize),
+                    Location = new Point(120, 36),
+                    Size = new Size(390, 18),
+                    AutoEllipsis = true,
+                    ForeColor = muted
+                };
+                hdr.Controls.AddRange(new Control[] { badgeLbl, transitionLbl, modeSubLbl });
+
+                Panel infoCard = new Panel
+                {
+                    Location = new Point(16, 78),
+                    Size = new Size(488, 228),
+                    BackColor = surf,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+
+                Label secGuaranteeLbl = new Label
+                {
+                    Text = "\u2022 SHA-256 & Origin Security: Package is downloaded exclusively over HTTPS from GitHub Releases and verified against SHA256SUMS.txt over a read-locked handle before applying.",
+                    Location = new Point(12, 12),
+                    Size = new Size(462, 46),
+                    ForeColor = dlg.ForeColor
+                };
+                Label zeroBloatLbl = new Label
+                {
+                    Text = "\u2022 Zero-Bloat Cleanup: Active transfers will pause and flush state safely. Old binaries and temporary staging folders are cleaned automatically (0 B left behind).",
+                    Location = new Point(12, 64),
+                    Size = new Size(462, 42),
+                    ForeColor = dlg.ForeColor
+                };
+
+                string cadenceNote = direction == ShihabVersionSwitchDirection.Rollback
+                    ? "\u2022 Rollback Notification Policy: After rolling back, automatic update notifications stay silent for current/older versions and notify you only ONCE when a brand-new GitHub release is published."
+                    : "\u2022 Update Cadence: Latest-track automatic notifications run at most once every 4 days. Rolling back later switches to 1x-per-new-release notifications.";
+                Label rollbackPolicyLbl = new Label
+                {
+                    Text = cadenceNote,
+                    Location = new Point(12, 112),
+                    Size = new Size(462, 48),
+                    ForeColor = direction == ShihabVersionSwitchDirection.Rollback
+                        ? ShihabThemePalette.GetShihabAccentAmber()
+                        : muted
+                };
+
+                string legacyNote = isLegacyTarget && entry.InstallMode == ShihabAppInstallMode.InstalledSetup
+                    ? "\u2022 Legacy Setup (< v1.3.0) Cleanup Note: Older Setup installers do not support --shihab-cleanup-stage, so staging cleanup is scheduled via Windows MoveFileEx on reboot (and cleared on next launch)."
+                    : (isLegacyTarget
+                        ? "\u2022 Legacy Target (< v1.3.0) Note: Portable swap purges staging immediately (0 B) and records skipped baseline so older binaries will not nag. (Setup installs < v1.3.0 use Windows MoveFileEx reboot cleanup.)"
+                        : "\u2022 Setup Cleanup Note: Releases >= v1.3.0 clean update staging immediately via --shihab-cleanup-stage; legacy < v1.3.0 Setup installers use Windows MoveFileEx reboot cleanup.");
+                Label legacySetupLbl = new Label
+                {
+                    Text = legacyNote,
+                    Location = new Point(12, 166),
+                    Size = new Size(462, 50),
+                    ForeColor = muted
+                };
+
+                infoCard.Controls.AddRange(new Control[]
+                {
+                    secGuaranteeLbl, zeroBloatLbl, rollbackPolicyLbl, legacySetupLbl
+                });
+
+                Button confirmBtn = ShihabThemePalette.CreateMehediStyledButton("Confirm & Switch Now", badgeBg, Color.White, 186);
+                confirmBtn.Location = new Point(210, 322);
+                confirmBtn.DialogResult = DialogResult.OK;
+
+                Button cancelBtn = ShihabThemePalette.CreateMehediStyledButton("Cancel", surf, dlg.ForeColor, 100);
+                cancelBtn.Location = new Point(404, 322);
+                cancelBtn.DialogResult = DialogResult.Cancel;
+
+                dlg.AcceptButton = confirmBtn;
+                dlg.CancelButton = cancelBtn;
+                dlg.Controls.AddRange(new Control[] { hdr, infoCard, confirmBtn, cancelBtn });
+                return dlg.ShowDialog(this) == DialogResult.OK;
+            }
         }
     }
 }

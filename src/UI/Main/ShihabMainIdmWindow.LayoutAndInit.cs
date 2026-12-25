@@ -1400,6 +1400,7 @@ namespace ShihabMehediIDM
                 ShortcutKeyDisplayString = "Ctrl+U"
             };
             _helpTopMenu.DropDownItems.Add(helpCheckUpd);
+            _helpTopMenu.DropDownItems.Add("Version Manager && Rollback...", null, delegate { OpenShihabOptionsDialog(true); });
             _helpTopMenu.DropDownItems.Add("GitHub Releases Page...", null, delegate
             {
                 ShihabThemePalette.SafeLaunchExternalUrl(BuildValidatedGitHubRepoUrl("/releases"));

@@ -237,12 +237,19 @@ namespace ShihabMehediIDM
                 {
                     if (_mehediTrayIcon != null)
                     {
+                        string curVer = ShihabAutoUpdater.GetCurrentAppVersion();
+                        int verCmp = ShihabAutoUpdater.CompareVersions(curVer, _shihabStartupCli.ShihabUpdatedFromVersion);
+                        string balloonTitle = verCmp < 0
+                            ? "MHS Download Manager Rolled Back!"
+                            : (verCmp == 0 ? "MHS Download Manager Reinstalled!" : "MHS Download Manager Updated!");
+                        string actionWord = verCmp < 0 ? "rolled back" : (verCmp == 0 ? "reinstalled" : "updated");
                         _mehediTrayIcon.ShowBalloonTip(
                             8000,
-                            "MHS Download Manager Updated!",
-                            string.Format("Successfully updated from v{0} to v{1}.\r\nTip: Click Reload on MHS extension in chrome://extensions if unpacked.",
+                            balloonTitle,
+                            string.Format("Successfully {0} from v{1} to v{2}.\r\nTip: Click Reload on MHS extension in chrome://extensions if unpacked.",
+                                actionWord,
                                 _shihabStartupCli.ShihabUpdatedFromVersion,
-                                ShihabAutoUpdater.GetCurrentAppVersion()),
+                                curVer),
                             ToolTipIcon.Info);
                     }
                 }
@@ -487,13 +494,64 @@ namespace ShihabMehediIDM
             Task.Run(delegate
             {
                 ShihabUpdateCheckResult res = ShihabAutoUpdater.CheckForUpdates(_mehediConfig, manualUserInitiated);
+                ShihabUpdateNotificationDecision notifyDecision = ShihabUpdateNotificationDecision.Suppress;
+                if (res != null && res.Ok)
+                {
+                    string remoteVer = !string.IsNullOrWhiteSpace(res.LatestVersion) ? res.LatestVersion : res.CurrentVersion;
+                    if (res.UpdateAvailable || ShihabAutoUpdater.CompareVersions(remoteVer, res.CurrentVersion) <= 0)
+                    {
+                        try
+                        {
+                            ShihabVersionHistoryFile history = ShihabAutoUpdater.LoadVersionHistory(_shihabStore.MehediBaseDirectory);
+                            bool prevRolledBack = history.RolledBackMode;
+                            string prevBaseline = history.RollbackBaselineVersion ?? "";
+                            string prevRbNotified = history.RollbackNotifiedVersion ?? "";
+                            string prevLastUtc = history.LastUpdateNotificationUtc ?? "";
+                            string prevLastVer = history.LastNotifiedVersion ?? "";
+
+                            notifyDecision = ShihabAutoUpdater.EvaluateAutoUpdateNotification(
+                                history,
+                                res.CurrentVersion,
+                                remoteVer,
+                                DateTime.UtcNow,
+                                manualUserInitiated);
+
+                            bool historyChanged =
+                                history.RolledBackMode != prevRolledBack ||
+                                !string.Equals(history.RollbackBaselineVersion ?? "", prevBaseline, StringComparison.Ordinal) ||
+                                !string.Equals(history.RollbackNotifiedVersion ?? "", prevRbNotified, StringComparison.Ordinal) ||
+                                !string.Equals(history.LastUpdateNotificationUtc ?? "", prevLastUtc, StringComparison.Ordinal) ||
+                                !string.Equals(history.LastNotifiedVersion ?? "", prevLastVer, StringComparison.Ordinal);
+
+                            if (historyChanged)
+                            {
+                                ShihabAutoUpdater.SaveVersionHistory(_shihabStore.MehediBaseDirectory, history);
+                            }
+                        }
+                        catch
+                        {
+                            notifyDecision = manualUserInitiated
+                                ? ShihabUpdateNotificationDecision.Notify
+                                : ShihabUpdateNotificationDecision.Suppress;
+                        }
+                    }
+
+                    if (!manualUserInitiated && res.UpdateAvailable && notifyDecision != ShihabUpdateNotificationDecision.Notify)
+                    {
+                        ShihabAutoUpdater.SuppressLastCachedUpdateNotification();
+                    }
+                }
+
                 SafeShihabUiInvoke(delegate
                 {
                     _shihabUpdateCheckInFlight = false;
                     if (IsDisposed || res == null) return;
                     _shihabStore.SaveMehediConfig(_mehediConfig);
 
-                    if (res.Ok && res.UpdateAvailable)
+                    bool shouldNotify = res.Ok && res.UpdateAvailable &&
+                        (manualUserInitiated || notifyDecision == ShihabUpdateNotificationDecision.Notify);
+
+                    if (shouldNotify)
                     {
                         _shihabLatestDetectedUpdate = res;
                         if (_shihabUpdatePillBtn != null)
@@ -518,18 +576,11 @@ namespace ShihabMehediIDM
                         PlayShihabConfiguredSound(_mehediConfig.MehediPlaySoundComplete, _mehediConfig.ShihabSoundCompleteWav, false);
                         OpenShihabAutoUpdateDialog(res);
                     }
-                    else if (manualUserInitiated)
+                    else if (res.Ok && !res.UpdateAvailable)
                     {
-                        if (!res.Ok)
-                        {
-                            MessageBox.Show(
-                                this,
-                                string.IsNullOrWhiteSpace(res.ErrorMessage) ? "Unable to contact GitHub Releases API." : res.ErrorMessage,
-                                "Check for Updates — MHS Download Manager",
-                                MessageBoxButtons.OK,
-                                MessageBoxIcon.Warning);
-                        }
-                        else
+                        _shihabLatestDetectedUpdate = null;
+                        RepositionShihabHeaderControls();
+                        if (manualUserInitiated)
                         {
                             MessageBox.Show(
                                 this,
@@ -541,6 +592,15 @@ namespace ShihabMehediIDM
                                 MessageBoxIcon.Information);
                         }
                     }
+                    else if (manualUserInitiated)
+                    {
+                        MessageBox.Show(
+                            this,
+                            string.IsNullOrWhiteSpace(res.ErrorMessage) ? "Unable to contact GitHub Releases API." : res.ErrorMessage,
+                            "Check for Updates — MHS Download Manager",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
                 });
             });
         }
@@ -551,13 +611,14 @@ namespace ShihabMehediIDM
             _shihabUpdateDialogOpen = true;
             try
             {
-                using (ShihabAutoUpdateDialog dlg = new ShihabAutoUpdateDialog(res, _mehediConfig, _shihabStore, ExitShihabApplicationCleanly))
+                using (ShihabAutoUpdateDialog dlg = new ShihabAutoUpdateDialog(res, _mehediConfig, _shihabStore, TriggerVersionSwitchExit, PrepareForVersionSwitchHandoff))
                 {
                     IWin32Window owner = GetShihabDialogOwnerOrNull();
                     DialogResult ans = owner != null ? dlg.ShowDialog(owner) : dlg.ShowDialog();
                     if (ans == DialogResult.Ignore)
                     {
                         _shihabLatestDetectedUpdate = null;
+                        ShihabAutoUpdater.SuppressLastCachedUpdateNotification();
                         RepositionShihabHeaderControls();
                     }
                 }
@@ -1372,12 +1433,30 @@ namespace ShihabMehediIDM
             CleanupShihabResources();
         }
 
+        public void PrepareForVersionSwitchHandoff()
+        {
+            try { if (_shihabEngine != null) _shihabEngine.StopAllMehediDownloads(); } catch { }
+            try { if (_shihabEngine != null) _shihabEngine.PersistShihabState(); } catch { }
+            try { if (_shihabStore != null && _mehediConfig != null) _shihabStore.SaveMehediConfig(_mehediConfig); } catch { }
+        }
+
+        public void TriggerVersionSwitchExit()
+        {
+            PrepareForVersionSwitchHandoff();
+            ExitShihabApplicationCleanly();
+        }
+
         public void ExitShihabApplicationCleanly()
         {
+            if (IsHandleCreated && InvokeRequired)
+            {
+                SafeShihabUiInvoke(delegate { ExitShihabApplicationCleanly(); });
+                return;
+            }
             _shihabExitingExplicitly = true;
             CleanupShihabResources();
-            Close();
-            Application.Exit();
+            try { if (!IsDisposed) Close(); } catch { }
+            try { Application.Exit(); } catch { }
         }
 
         private void CleanupShihabResources()

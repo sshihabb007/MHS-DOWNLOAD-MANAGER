@@ -946,6 +946,18 @@ namespace ShihabMehediIDM
                 Console.WriteLine("Update installer launched successfully.");
                 return 0;
             }
+            if (cmd == "versions")
+            {
+                return RunVersionsCliCommand(store, cfg, cleaned, outputJson);
+            }
+            if (cmd == "switch-version")
+            {
+                return RunSwitchVersionCliCommand(store, cfg, cleaned, outputJson);
+            }
+            if (cmd == "clean-updates")
+            {
+                return RunCleanUpdatesCliCommand(store, outputJson);
+            }
             if ((cmd == "video-info" || cmd == "playlist-info") && cleaned.Count > 1)
             {
                 string infoJson, err;
@@ -1162,6 +1174,495 @@ namespace ShihabMehediIDM
             return 0;
         }
 
+        private static string FormatCompactBytes(long bytes)
+        {
+            if (bytes <= 0L) return "0 B";
+            if (bytes < 1024L) return string.Format(CultureInfo.InvariantCulture, "{0} B", bytes);
+            return ShihabFormatHelpers.FormatMehediBytes(bytes);
+        }
+
+        private static string FormatCompactReleaseDate(string publishedAt)
+        {
+            string s = (publishedAt ?? "").Trim();
+            if (s.Length >= 10) return s.Substring(0, 10);
+            return s.Length > 0 ? s : "--";
+        }
+
+        private static string FormatCatalogDirectionLabel(ShihabReleaseCatalogEntry entry)
+        {
+            if (entry == null) return "unknown";
+            if (entry.IsCurrent || entry.Direction == ShihabVersionSwitchDirection.Reinstall) return "current";
+            if (entry.Direction == ShihabVersionSwitchDirection.Rollback) return "rollback";
+            return "upgrade";
+        }
+
+        private static int RunVersionsCliCommand(
+            ShihabStateStore store,
+            MehediAppConfiguration cfg,
+            List<string> cleaned,
+            bool outputJson)
+        {
+            bool includePre = cfg != null && cfg.ShihabUpdateIncludePrereleases;
+            for (int i = 1; i < cleaned.Count; i++)
+            {
+                if (string.Equals(cleaned[i], "--include-prereleases", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cleaned[i], "--prereleases", StringComparison.OrdinalIgnoreCase))
+                {
+                    includePre = true;
+                }
+            }
+
+            string currentExe = ShihabProcessAndPathSafety.CurrentExePath;
+            ShihabReleaseCatalogResult catalog = ShihabAutoUpdater.ListReleasesAsync(
+                cfg,
+                includePre,
+                CancellationToken.None).GetAwaiter().GetResult();
+            ShihabVersionHistoryFile history = ShihabAutoUpdater.LoadVersionHistory(store.MehediBaseDirectory);
+            long stagingBytes = ShihabAutoUpdater.MeasureUpdateStagingBytes(currentExe, store.MehediBaseDirectory);
+            string curVer = (catalog != null && !string.IsNullOrWhiteSpace(catalog.CurrentVersion))
+                ? catalog.CurrentVersion
+                : ShihabAutoUpdater.GetCurrentAppVersion();
+            ShihabAppInstallMode mode = catalog != null ? catalog.InstallMode : ShihabAutoUpdater.DetectCurrentInstallMode();
+            bool rolledBack = history != null && history.RolledBackMode;
+            string baselineVer = history != null ? (history.RollbackBaselineVersion ?? "") : "";
+            string prevSwitchVer = ShihabAutoUpdater.PreviousSwitchVersion(history, curVer);
+
+            if (catalog == null || !catalog.Ok)
+            {
+                string errText = (catalog != null && !string.IsNullOrWhiteSpace(catalog.ErrorMessage))
+                    ? catalog.ErrorMessage
+                    : "Unable to fetch GitHub Releases catalog.";
+                if (outputJson)
+                {
+                    Dictionary<string, object> errObj = new Dictionary<string, object>();
+                    errObj["ok"] = false;
+                    errObj["currentVersion"] = curVer;
+                    errObj["installMode"] = mode.ToString();
+                    errObj["rolledBackMode"] = rolledBack;
+                    errObj["rollbackBaselineVersion"] = baselineVer;
+                    errObj["previousSwitchVersion"] = prevSwitchVer ?? "";
+                    errObj["stagingBytes"] = stagingBytes;
+                    errObj["error"] = errText;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                }
+                else
+                {
+                    Console.Error.WriteLine("Failed to fetch versions: " + errText);
+                }
+                return 1;
+            }
+
+            List<ShihabReleaseCatalogEntry> releases = catalog.Releases ?? new List<ShihabReleaseCatalogEntry>();
+            if (outputJson)
+            {
+                List<object> relArr = new List<object>(releases.Count);
+                for (int i = 0; i < releases.Count; i++)
+                {
+                    ShihabReleaseCatalogEntry e = releases[i];
+                    if (e == null) continue;
+                    Dictionary<string, object> item = new Dictionary<string, object>();
+                    item["tagName"] = e.TagName ?? "";
+                    item["version"] = e.Version ?? "";
+                    item["releaseTitle"] = e.ReleaseTitle ?? "";
+                    item["publishedAt"] = e.PublishedAt ?? "";
+                    item["htmlUrl"] = e.HtmlUrl ?? "";
+                    item["isPrerelease"] = e.IsPrerelease;
+                    item["isCurrent"] = e.IsCurrent;
+                    item["isLatest"] = e.IsLatest;
+                    item["direction"] = FormatCatalogDirectionLabel(e);
+                    item["switchDirection"] = e.Direction.ToString().ToLowerInvariant();
+                    item["assetName"] = e.PrimaryAsset != null ? (e.PrimaryAsset.Name ?? "") : "";
+                    item["assetSize"] = e.PrimaryAsset != null ? e.PrimaryAsset.Size : 0L;
+                    item["hasVerifiedChecksum"] = e.HasVerifiedChecksumSource();
+                    item["sha256AssetName"] = e.Sha256SumsAsset != null ? (e.Sha256SumsAsset.Name ?? "") : "";
+                    relArr.Add(item);
+                }
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                root["ok"] = true;
+                root["currentVersion"] = curVer;
+                root["installMode"] = mode.ToString();
+                root["rolledBackMode"] = rolledBack;
+                root["rollbackBaselineVersion"] = baselineVer;
+                root["previousSwitchVersion"] = prevSwitchVer ?? "";
+                root["stagingBytes"] = stagingBytes;
+                root["releases"] = relArr;
+                Console.WriteLine(ShihabJsonCodec.Serialize(root));
+                return 0;
+            }
+
+            Console.WriteLine("Installed Version : v{0} ({1})", curVer, mode);
+            Console.WriteLine("Rolled-Back Mode  : {0}", rolledBack
+                ? (string.IsNullOrWhiteSpace(baselineVer) ? "Yes" : ("Yes (baseline v" + baselineVer + ")"))
+                : "No");
+            if (!string.IsNullOrWhiteSpace(prevSwitchVer))
+            {
+                Console.WriteLine("Previous Version  : v{0}", prevSwitchVer);
+            }
+            Console.WriteLine("Update Staging    : {0}", FormatCompactBytes(stagingBytes));
+            Console.WriteLine();
+            Console.WriteLine("Tag          | Direction | Published  | Size       | SHA-256  | Package Asset");
+            Console.WriteLine("-------------+-----------+------------+------------+----------+------------------------------");
+            for (int i = 0; i < releases.Count; i++)
+            {
+                ShihabReleaseCatalogEntry e = releases[i];
+                if (e == null) continue;
+                string tagCol = string.IsNullOrWhiteSpace(e.TagName) ? ("v" + e.Version) : e.TagName;
+                string dirCol = FormatCatalogDirectionLabel(e) + (e.IsLatest ? "*" : "");
+                string sizeCol = (e.PrimaryAsset != null && e.PrimaryAsset.Size > 0L)
+                    ? FormatCompactBytes(e.PrimaryAsset.Size)
+                    : "N/A";
+                string shaCol = e.HasVerifiedChecksumSource() ? "Verified" : "Missing";
+                string assetCol = e.PrimaryAsset != null ? (e.PrimaryAsset.Name ?? "(none)") : "(none for " + mode + ")";
+                Console.WriteLine("{0,-12} | {1,-9} | {2,-10} | {3,-10} | {4,-8} | {5}",
+                    tagCol.Length > 12 ? tagCol.Substring(0, 12) : tagCol,
+                    dirCol.Length > 9 ? dirCol.Substring(0, 9) : dirCol,
+                    FormatCompactReleaseDate(e.PublishedAt),
+                    sizeCol.Length > 10 ? sizeCol.Substring(0, 10) : sizeCol,
+                    shaCol,
+                    assetCol);
+            }
+            return 0;
+        }
+
+        private static int RunSwitchVersionCliCommand(
+            ShihabStateStore store,
+            MehediAppConfiguration cfg,
+            List<string> cleaned,
+            bool outputJson)
+        {
+            string requestedTag = "";
+            bool verifyOnly = false;
+            for (int i = 1; i < cleaned.Count; i++)
+            {
+                string tok = cleaned[i] ?? "";
+                if (string.Equals(tok, "--verify-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    verifyOnly = true;
+                }
+                else if (string.IsNullOrEmpty(requestedTag) && !tok.StartsWith("-", StringComparison.Ordinal))
+                {
+                    requestedTag = tok.Trim();
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(requestedTag))
+            {
+                string usageErr = "Target release tag is required. Usage: mdm.exe --cli switch-version <tag> [--verify-only] [--json]";
+                if (outputJson)
+                {
+                    Dictionary<string, object> errObj = new Dictionary<string, object>();
+                    errObj["ok"] = false;
+                    errObj["error"] = usageErr;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                }
+                else
+                {
+                    Console.Error.WriteLine(usageErr);
+                }
+                return 1;
+            }
+
+            ShihabReleaseCatalogResult catalog = ShihabAutoUpdater.ListReleasesAsync(
+                cfg,
+                true,
+                CancellationToken.None).GetAwaiter().GetResult();
+            if (catalog == null || !catalog.Ok)
+            {
+                string catErr = (catalog != null && !string.IsNullOrWhiteSpace(catalog.ErrorMessage))
+                    ? catalog.ErrorMessage
+                    : "Unable to fetch GitHub Releases catalog.";
+                if (outputJson)
+                {
+                    Dictionary<string, object> errObj = new Dictionary<string, object>();
+                    errObj["ok"] = false;
+                    errObj["error"] = catErr;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                }
+                else
+                {
+                    Console.Error.WriteLine("Switch version failed: " + catErr);
+                }
+                return 1;
+            }
+
+            string normRequested = requestedTag.Trim();
+            string strippedRequested = normRequested.StartsWith("v", StringComparison.OrdinalIgnoreCase)
+                ? normRequested.Substring(1)
+                : normRequested;
+
+            List<ShihabReleaseCatalogEntry> releases = catalog.Releases ?? new List<ShihabReleaseCatalogEntry>();
+            ShihabReleaseCatalogEntry targetEntry = null;
+            string latestKnownVer = "";
+            for (int i = 0; i < releases.Count; i++)
+            {
+                ShihabReleaseCatalogEntry e = releases[i];
+                if (e == null) continue;
+                if (string.IsNullOrWhiteSpace(latestKnownVer) && !e.IsPrerelease && !string.IsNullOrWhiteSpace(e.Version))
+                {
+                    latestKnownVer = e.Version;
+                }
+                if (targetEntry == null)
+                {
+                    string eTag = (e.TagName ?? "").Trim();
+                    string eVer = (e.Version ?? "").Trim();
+                    if (string.Equals(eTag, normRequested, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(eVer, strippedRequested, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals("v" + eVer, normRequested, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetEntry = e;
+                    }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(latestKnownVer) && releases.Count > 0 && releases[0] != null)
+            {
+                latestKnownVer = releases[0].Version ?? "";
+            }
+
+            if (targetEntry == null)
+            {
+                string notFoundErr = "Release tag not found in GitHub Releases catalog: " + requestedTag;
+                if (outputJson)
+                {
+                    Dictionary<string, object> errObj = new Dictionary<string, object>();
+                    errObj["ok"] = false;
+                    errObj["requestedTag"] = requestedTag;
+                    errObj["error"] = notFoundErr;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                }
+                else
+                {
+                    Console.Error.WriteLine(notFoundErr);
+                }
+                return 1;
+            }
+
+            if (targetEntry.PrimaryAsset == null || !targetEntry.HasVerifiedChecksumSource())
+            {
+                string assetErr = targetEntry.PrimaryAsset == null
+                    ? string.Format("Release {0} has no compatible {1} package asset.", targetEntry.TagName, catalog.InstallMode)
+                    : string.Format("Release {0} is missing a verified SHA-256 checksum source (SEC-10 fail-closed).", targetEntry.TagName);
+                if (outputJson)
+                {
+                    Dictionary<string, object> errObj = new Dictionary<string, object>();
+                    errObj["ok"] = false;
+                    errObj["tagName"] = targetEntry.TagName ?? "";
+                    errObj["error"] = assetErr;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                }
+                else
+                {
+                    Console.Error.WriteLine(assetErr);
+                }
+                return 2;
+            }
+
+            if (!outputJson)
+            {
+                Console.WriteLine("Downloading & SEC-10 verifying {0} ({1}, direction={2})...",
+                    targetEntry.TagName,
+                    targetEntry.PrimaryAsset.Name,
+                    targetEntry.Direction);
+            }
+
+            using (ShihabUpdateDownloadResult dlRes = ShihabAutoUpdater.DownloadReleaseWithIntentAsync(
+                targetEntry,
+                cfg,
+                store.MehediBaseDirectory,
+                ShihabUpdateIntentKind.ExplicitVersionSwitch,
+                null,
+                CancellationToken.None).GetAwaiter().GetResult())
+            {
+                if (dlRes == null || !dlRes.Ok || dlRes.VerifiedUpdate == null)
+                {
+                    string dlErr = (dlRes != null && !string.IsNullOrWhiteSpace(dlRes.ErrorMessage))
+                        ? dlRes.ErrorMessage
+                        : "SEC-10 download or SHA-256 verification failed.";
+                    if (outputJson)
+                    {
+                        Dictionary<string, object> errObj = new Dictionary<string, object>();
+                        errObj["ok"] = false;
+                        errObj["tagName"] = targetEntry.TagName ?? "";
+                        errObj["error"] = dlErr;
+                        Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                    }
+                    else
+                    {
+                        Console.Error.WriteLine("Version switch verification failed: " + dlErr);
+                    }
+                    return 2;
+                }
+
+                if (verifyOnly)
+                {
+                    if (outputJson)
+                    {
+                        Dictionary<string, object> verObj = new Dictionary<string, object>();
+                        verObj["ok"] = true;
+                        verObj["verifiedOnly"] = true;
+                        verObj["tagName"] = targetEntry.TagName ?? "";
+                        verObj["currentVersion"] = catalog.CurrentVersion ?? "";
+                        verObj["targetVersion"] = dlRes.TargetVersion ?? targetEntry.Version ?? "";
+                        verObj["direction"] = dlRes.Direction.ToString().ToLowerInvariant();
+                        verObj["installMode"] = catalog.InstallMode.ToString();
+                        verObj["sha256"] = dlRes.ExpectedPrimarySha256 ?? "";
+                        verObj["stagedPath"] = dlRes.VerifiedPrimaryPath ?? "";
+                        Console.WriteLine(ShihabJsonCodec.Serialize(verObj));
+                    }
+                    else
+                    {
+                        Console.WriteLine("SHA-256 Verified : OK ({0})", dlRes.ExpectedPrimarySha256);
+                        Console.WriteLine("Target Version   : {0} ({1})", targetEntry.TagName, dlRes.Direction);
+                        Console.WriteLine("Install Mode     : {0}", catalog.InstallMode);
+                        Console.WriteLine("Staged Package   : {0}", dlRes.VerifiedPrimaryPath);
+                    }
+                    return 0;
+                }
+
+                string currentExe = ShihabProcessAndPathSafety.CurrentExePath;
+                string installDir = Path.GetFullPath(Path.GetDirectoryName(currentExe)).TrimEnd('\\');
+                string applyDetail = "";
+
+                if (catalog.InstallMode == ShihabAppInstallMode.InstalledSetup)
+                {
+                    string launchErr;
+                    bool launched = ShihabAutoUpdater.LaunchVerifiedSetupUpdate(
+                        dlRes.VerifiedUpdate,
+                        installDir,
+                        catalog.CurrentVersion,
+                        ShihabProcessAndPathSafety.CurrentProcessId,
+                        out launchErr);
+                    if (!launched)
+                    {
+                        if (outputJson)
+                        {
+                            Dictionary<string, object> errObj = new Dictionary<string, object>();
+                            errObj["ok"] = false;
+                            errObj["tagName"] = targetEntry.TagName ?? "";
+                            errObj["error"] = launchErr ?? "Failed to launch Setup installer.";
+                            Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                        }
+                        else
+                        {
+                            Console.Error.WriteLine("Version switch failed: " + launchErr);
+                        }
+                        return 3;
+                    }
+                    applyDetail = "Launched verified Setup installer for " + targetEntry.TagName + ".";
+                }
+                else
+                {
+                    try
+                    {
+                        string swappedPath = ShihabAutoUpdater.ApplyPortableInPlaceSwap(
+                            dlRes.VerifiedUpdate,
+                            currentExe,
+                            dlRes.StageDirectory);
+                        applyDetail = "Swapped portable executable in place: " + swappedPath;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (outputJson)
+                        {
+                            Dictionary<string, object> errObj = new Dictionary<string, object>();
+                            errObj["ok"] = false;
+                            errObj["tagName"] = targetEntry.TagName ?? "";
+                            errObj["error"] = ex.Message;
+                            Console.WriteLine(ShihabJsonCodec.Serialize(errObj));
+                        }
+                        else
+                        {
+                            Console.Error.WriteLine("Portable in-place swap failed: " + ex.Message);
+                        }
+                        return 3;
+                    }
+                }
+
+                ShihabVersionHistoryFile updatedHist = ShihabAutoUpdater.RecordVersionSwitch(
+                    store.MehediBaseDirectory,
+                    catalog.CurrentVersion,
+                    targetEntry.Version,
+                    dlRes.Direction,
+                    latestKnownVer);
+                if (cfg != null)
+                {
+                    if (dlRes.Direction == ShihabVersionSwitchDirection.Rollback &&
+                        updatedHist != null &&
+                        !string.IsNullOrWhiteSpace(updatedHist.RollbackBaselineVersion))
+                    {
+                        cfg.ShihabSkippedUpdateVersion = updatedHist.RollbackBaselineVersion;
+                        store.SaveMehediConfig(cfg);
+                    }
+                    else if (dlRes.Direction == ShihabVersionSwitchDirection.Upgrade &&
+                             (updatedHist == null || !updatedHist.RolledBackMode))
+                    {
+                        cfg.ShihabSkippedUpdateVersion = "";
+                        store.SaveMehediConfig(cfg);
+                    }
+                }
+
+                long remainingBytes = ShihabAutoUpdater.MeasureUpdateStagingBytes(currentExe, store.MehediBaseDirectory);
+                if (outputJson)
+                {
+                    Dictionary<string, object> okObj = new Dictionary<string, object>();
+                    okObj["ok"] = true;
+                    okObj["verifiedOnly"] = false;
+                    okObj["tagName"] = targetEntry.TagName ?? "";
+                    okObj["fromVersion"] = catalog.CurrentVersion ?? "";
+                    okObj["toVersion"] = targetEntry.Version ?? "";
+                    okObj["direction"] = dlRes.Direction.ToString().ToLowerInvariant();
+                    okObj["installMode"] = catalog.InstallMode.ToString();
+                    okObj["rolledBackMode"] = updatedHist != null && updatedHist.RolledBackMode;
+                    okObj["remainingStagingBytes"] = remainingBytes;
+                    okObj["message"] = applyDetail;
+                    Console.WriteLine(ShihabJsonCodec.Serialize(okObj));
+                }
+                else
+                {
+                    Console.WriteLine("Version Switch   : v{0} -> v{1} ({2})", catalog.CurrentVersion, targetEntry.Version, dlRes.Direction);
+                    Console.WriteLine("Install Mode     : {0}", catalog.InstallMode);
+                    Console.WriteLine("Result           : {0}", applyDetail);
+                    Console.WriteLine("Remaining Staging: {0}", FormatCompactBytes(remainingBytes));
+                }
+                return 0;
+            }
+        }
+
+        private static int RunCleanUpdatesCliCommand(ShihabStateStore store, bool outputJson)
+        {
+            string currentExe = ShihabProcessAndPathSafety.CurrentExePath;
+            ShihabUpdateCleanupReport report = ShihabAutoUpdater.TidyOldUpdateArtifacts(currentExe, store.MehediBaseDirectory);
+            long remainingBytes = ShihabAutoUpdater.MeasureUpdateStagingBytes(currentExe, store.MehediBaseDirectory);
+            int filesRemoved = report != null ? report.FilesRemoved : 0;
+            int dirsRemoved = report != null ? report.DirsRemoved : 0;
+            long bytesReclaimed = report != null ? report.BytesReclaimed : 0L;
+            List<string> errors = (report != null && report.Errors != null) ? report.Errors : new List<string>();
+
+            if (outputJson)
+            {
+                List<object> errArr = new List<object>(errors.Count);
+                for (int i = 0; i < errors.Count; i++) errArr.Add(errors[i]);
+                Dictionary<string, object> outObj = new Dictionary<string, object>();
+                outObj["ok"] = true;
+                outObj["filesRemoved"] = filesRemoved;
+                outObj["dirsRemoved"] = dirsRemoved;
+                outObj["bytesReclaimed"] = bytesReclaimed;
+                outObj["remainingStagingBytes"] = remainingBytes;
+                outObj["errors"] = errArr;
+                Console.WriteLine(ShihabJsonCodec.Serialize(outObj));
+                return 0;
+            }
+
+            Console.WriteLine("Files Removed     : {0}", filesRemoved);
+            Console.WriteLine("Dirs Removed      : {0}", dirsRemoved);
+            Console.WriteLine("Bytes Reclaimed   : {0} ({1} bytes)", FormatCompactBytes(bytesReclaimed), bytesReclaimed);
+            Console.WriteLine("Remaining Staging : {0} ({1} bytes)", FormatCompactBytes(remainingBytes), remainingBytes);
+            for (int i = 0; i < errors.Count; i++)
+            {
+                Console.Error.WriteLine("Warning: " + errors[i]);
+            }
+            return 0;
+        }
+
         private static void PrintCliHelp()
         {
             Console.WriteLine("MHS Download Manager CLI & Automation Commands:");
@@ -1176,6 +1677,9 @@ namespace ShihabMehediIDM
             Console.WriteLine("  mdm.exe --cli delete <id|all>                 Remove download(s) and delete local file");
             Console.WriteLine("  mdm.exe --cli check-update [--json]           Check GitHub Releases for new version");
             Console.WriteLine("  mdm.exe --cli update [--verify-only]          Download, SHA-256 verify, and apply update");
+            Console.WriteLine("  mdm.exe --cli versions [--json]               List GitHub Releases, direction, SHA-256 & staging size");
+            Console.WriteLine("  mdm.exe --cli switch-version <tag> [--verify-only] [--json]  SEC-10 verify & switch to target release tag");
+            Console.WriteLine("  mdm.exe --cli clean-updates [--json]          Clean stale update staging & .old artifacts (0 B)");
             Console.WriteLine("  mdm.exe --cli pair [--json]                   Print LAN Remote Web UI URL, code & QR");
             Console.WriteLine("  mdm.exe --cli api <on|off>                    Enable or disable local automation API");
             Console.WriteLine("  mdm.exe --cli video-info <URL>                Query video formats via yt-dlp");

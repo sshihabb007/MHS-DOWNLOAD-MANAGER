@@ -164,6 +164,9 @@ namespace ShihabMehediIDM
                 firstLower == "check-update" ||
                 firstLower == "check-updates" ||
                 firstLower == "update" ||
+                firstLower == "versions" ||
+                firstLower == "switch-version" ||
+                firstLower == "clean-updates" ||
                 firstLower == "video-info" ||
                 firstLower == "playlist-info" ||
                 firstLower == "video-get" ||

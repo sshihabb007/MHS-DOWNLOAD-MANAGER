@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -21,20 +22,20 @@ using Microsoft.Win32;
 using ShihabMehediShared;
 
 #if SHIHAB_UNINSTALLER_ONLY
-[assembly: AssemblyTitle("MHS Download Manager 1.2.4 Uninstaller (Mehedi Hasan Shihab)")]
-[assembly: AssemblyDescription("Official Windows x64 Uninstaller for MHS Download Manager 1.2.4 (Mehedi Hasan Shihab)")]
+[assembly: AssemblyTitle("MHS Download Manager 1.3.0 Uninstaller (Mehedi Hasan Shihab)")]
+[assembly: AssemblyDescription("Official Windows x64 Uninstaller for MHS Download Manager 1.3.0 (Mehedi Hasan Shihab)")]
 [assembly: AssemblyCompany("Mehedi Hasan Shihab (sshihabb007)")]
 [assembly: AssemblyProduct("MHS Download Manager Uninstaller")]
 #else
-[assembly: AssemblyTitle("MHS Download Manager 1.2.4 Setup (Mehedi Hasan Shihab)")]
-[assembly: AssemblyDescription("Official Windows x64 Installer & Uninstaller for MHS Download Manager 1.2.4 (Mehedi Hasan Shihab)")]
+[assembly: AssemblyTitle("MHS Download Manager 1.3.0 Setup (Mehedi Hasan Shihab)")]
+[assembly: AssemblyDescription("Official Windows x64 Installer & Uninstaller for MHS Download Manager 1.3.0 (Mehedi Hasan Shihab)")]
 [assembly: AssemblyCompany("Mehedi Hasan Shihab (sshihabb007)")]
 [assembly: AssemblyProduct("MHS Download Manager Setup")]
 #endif
 [assembly: AssemblyCopyright("Copyright (c) 2026 Mehedi Hasan Shihab")]
-[assembly: AssemblyVersion("1.2.4.0")]
-[assembly: AssemblyFileVersion("1.2.4.0")]
-[assembly: AssemblyInformationalVersion("1.2.4")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
 [assembly: NeutralResourcesLanguage("en-US")]
 
 namespace ShihabMehediInstaller
@@ -51,6 +52,8 @@ namespace ShihabMehediInstaller
         public int ShihabWaitForPid { get; set; }
         public bool ShihabRelaunchAfterInstall { get; set; }
         public string ShihabUpdatedFromVersion { get; set; }
+        public string ShihabCleanupStageDir { get; set; }
+        public bool ShihabElevatedWorker { get; set; }
         public bool ShihabMigratedFromLegacyDir { get; set; }
 
         public ShihabInstallOptions()
@@ -65,14 +68,30 @@ namespace ShihabMehediInstaller
             ShihabWaitForPid = 0;
             ShihabRelaunchAfterInstall = false;
             ShihabUpdatedFromVersion = "";
+            ShihabCleanupStageDir = "";
+            ShihabElevatedWorker = false;
             ShihabMigratedFromLegacyDir = false;
+        }
+    }
+
+    public sealed class ShihabInstallManifest
+    {
+        public int SchemaVersion { get; set; }
+        public string AppVersion { get; set; }
+        public List<string> RelativeFiles { get; set; }
+
+        public ShihabInstallManifest()
+        {
+            SchemaVersion = MehediInstallerEngine.InstallManifestSchemaVersion;
+            AppVersion = "";
+            RelativeFiles = new List<string>();
         }
     }
 
     public static class ShihabSetupTheme
     {
-        public const string ShihabProductTitle = "MHS Download Manager 1.2.4 (Mehedi Hasan Shihab)";
-        public const string MehediVersionText = "1.2.4";
+        public const string ShihabProductTitle = "MHS Download Manager 1.3.0 (Mehedi Hasan Shihab)";
+        public const string MehediVersionText = "1.3.0";
         public const string ShihabUninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\MHSDownloadManager";
         public const string MehediRunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         public const string ShihabRunValueName = "MHSDownloadManager";
@@ -306,6 +325,12 @@ namespace ShihabMehediInstaller
 
     public static class MehediInstallerEngine
     {
+        public const string InstallManifestFileName = "install_manifest.json";
+        public const int InstallManifestSchemaVersion = 1;
+        private const int MaxInstallManifestBytes = 64 * 1024;
+        private const int MaxManifestJsonDepth = 16;
+        private const int MaxManifestRelativeFiles = 4096;
+        private const int MaxManifestPathDepth = 64;
         private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
         private static readonly IntPtr RT_RCDATA = new IntPtr(10);
         private const string NativePayloadResourceName = "MHS_INSTALL_PAYLOAD";
@@ -368,6 +393,1096 @@ namespace ShihabMehediInstaller
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrWhiteSpace(localAppData)) return "";
             return Path.Combine(Path.Combine(localAppData, "Programs"), "MHS Download Manager");
+        }
+
+        public static string GetAppDataDirectory()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData)) return "";
+            return Path.Combine(localAppData, "ShihabMehediIDM");
+        }
+
+        private static string TryNormalizeDirectoryPath(string rawDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir) || rawDir.IndexOf('\0') >= 0) return "";
+            if (ShihabProcessAndPathSafety.IsUncOrDevicePath(rawDir)) return "";
+            try
+            {
+                string full = Path.GetFullPath(rawDir.Trim());
+                string root = Path.GetPathRoot(full);
+                if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    return full;
+                }
+                return full.TrimEnd('\\', '/');
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public static string NormalizeManifestRelativePath(string rawRelativePath)
+        {
+            if (string.IsNullOrWhiteSpace(rawRelativePath)) return null;
+            if (rawRelativePath.StartsWith("/", StringComparison.Ordinal) ||
+                rawRelativePath.StartsWith("\\", StringComparison.Ordinal) ||
+                rawRelativePath.EndsWith("/", StringComparison.Ordinal) ||
+                rawRelativePath.EndsWith("\\", StringComparison.Ordinal))
+            {
+                return null;
+            }
+            for (int i = 0; i < rawRelativePath.Length; i++)
+            {
+                char ch = rawRelativePath[i];
+                if (ch < 0x20 || ch == 0x7F || ch == ':')
+                {
+                    return null;
+                }
+            }
+            try
+            {
+                if (Path.IsPathRooted(rawRelativePath)) return null;
+            }
+            catch
+            {
+                return null;
+            }
+
+            string[] rawParts = rawRelativePath.Split(new char[] { '/', '\\' }, StringSplitOptions.None);
+            if (rawParts.Length == 0 || rawParts.Length > MaxManifestPathDepth)
+            {
+                return null;
+            }
+
+            char[] invalidNameChars = Path.GetInvalidFileNameChars();
+            for (int i = 0; i < rawParts.Length; i++)
+            {
+                string seg = rawParts[i];
+                if (string.IsNullOrWhiteSpace(seg) || seg == "." || seg == "..")
+                {
+                    return null;
+                }
+                if (seg.EndsWith(".", StringComparison.Ordinal) || seg.EndsWith(" ", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+                for (int c = 0; c < seg.Length; c++)
+                {
+                    char ch = seg[c];
+                    if (ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|' || ch == ':')
+                    {
+                        return null;
+                    }
+                    for (int k = 0; k < invalidNameChars.Length; k++)
+                    {
+                        if (ch == invalidNameChars[k])
+                        {
+                            return null;
+                        }
+                    }
+                }
+                if (ShihabProcessAndPathSafety.IsWindowsReservedDeviceName(seg))
+                {
+                    return null;
+                }
+            }
+
+            return string.Join("/", rawParts);
+        }
+
+        private static string EscapeRfc8259JsonString(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            StringBuilder sb = new StringBuilder(value.Length + 8);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch == '\\') sb.Append("\\\\");
+                else if (ch == '"') sb.Append("\\\"");
+                else if (ch == '\b') sb.Append("\\b");
+                else if (ch == '\f') sb.Append("\\f");
+                else if (ch == '\n') sb.Append("\\n");
+                else if (ch == '\r') sb.Append("\\r");
+                else if (ch == '\t') sb.Append("\\t");
+                else if (ch < 0x20 || ch == 0x7F)
+                {
+                    sb.Append("\\u");
+                    sb.Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static int CompareManifestRelativePaths(string a, string b)
+        {
+            int ci = string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            if (ci != 0) return ci;
+            return string.Compare(a, b, StringComparison.Ordinal);
+        }
+
+        private static List<string> NormalizeAndSortManifestFiles(IList<string> rawFiles, bool throwOnInvalid)
+        {
+            List<string> result = new List<string>();
+            if (rawFiles == null) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rawFiles.Count; i++)
+            {
+                string raw = rawFiles[i];
+                string norm = NormalizeManifestRelativePath(raw);
+                if (string.IsNullOrEmpty(norm))
+                {
+                    if (throwOnInvalid)
+                    {
+                        throw new InvalidDataException("Invalid install manifest relative path: " + (raw ?? "<null>"));
+                    }
+                    continue;
+                }
+                if (string.Equals(norm, InstallManifestFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (seen.Add(norm))
+                {
+                    result.Add(norm);
+                }
+            }
+            result.Sort(CompareManifestRelativePaths);
+            return result;
+        }
+
+        public static string SerializeInstallManifestJson(ShihabInstallManifest manifest)
+        {
+            if (manifest == null) throw new ArgumentNullException("manifest");
+            List<string> files = manifest.RelativeFiles ?? new List<string>();
+            StringBuilder sb = new StringBuilder(256 + files.Count * 32);
+            sb.Append("{\r\n  \"schema_version\": ");
+            sb.Append(manifest.SchemaVersion.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\r\n  \"app_version\": \"");
+            sb.Append(EscapeRfc8259JsonString(manifest.AppVersion ?? ""));
+            sb.Append("\",\r\n  \"relative_files\": [");
+            if (files.Count > 0)
+            {
+                sb.Append("\r\n");
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (i > 0) sb.Append(",\r\n");
+                    sb.Append("    \"");
+                    sb.Append(EscapeRfc8259JsonString(files[i] ?? ""));
+                    sb.Append('"');
+                }
+                sb.Append("\r\n  ");
+            }
+            sb.Append("]\r\n}\r\n");
+            return sb.ToString();
+        }
+
+        private sealed class ManifestJsonParser
+        {
+            private readonly string _text;
+            private int _pos;
+
+            public ManifestJsonParser(string raw)
+            {
+                if (!string.IsNullOrEmpty(raw) && raw[0] == '\uFEFF')
+                {
+                    _text = raw.Substring(1);
+                }
+                else
+                {
+                    _text = raw ?? "";
+                }
+                _pos = 0;
+            }
+
+            public bool HasMore()
+            {
+                return _pos < _text.Length;
+            }
+
+            private char Peek()
+            {
+                return _pos < _text.Length ? _text[_pos] : '\0';
+            }
+
+            public void SkipWhitespace()
+            {
+                while (_pos < _text.Length)
+                {
+                    char c = _text[_pos];
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                    {
+                        _pos++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+
+            public bool TryConsumeChar(char expected)
+            {
+                if (_pos < _text.Length && _text[_pos] == expected)
+                {
+                    _pos++;
+                    return true;
+                }
+                return false;
+            }
+
+            private static bool IsAsciiDigit(char ch)
+            {
+                return ch >= '0' && ch <= '9';
+            }
+
+            private static int HexValue(char ch)
+            {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+                if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+                return -1;
+            }
+
+            private bool TryParseHex4(out int codeUnit)
+            {
+                codeUnit = 0;
+                if (_pos + 4 > _text.Length) return false;
+                int v = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    int h = HexValue(_text[_pos + i]);
+                    if (h < 0) return false;
+                    v = (v << 4) | h;
+                }
+                _pos += 4;
+                codeUnit = v;
+                return true;
+            }
+
+            public bool TryParseString(out string value)
+            {
+                value = null;
+                if (!TryConsumeChar('"')) return false;
+                StringBuilder sb = new StringBuilder();
+                while (_pos < _text.Length)
+                {
+                    char c = _text[_pos++];
+                    if (c == '"')
+                    {
+                        value = sb.ToString();
+                        return true;
+                    }
+                    if (c < 0x20)
+                    {
+                        return false;
+                    }
+                    if (c == '\\')
+                    {
+                        if (_pos >= _text.Length) return false;
+                        char esc = _text[_pos++];
+                        if (esc == '"') sb.Append('"');
+                        else if (esc == '\\') sb.Append('\\');
+                        else if (esc == '/') sb.Append('/');
+                        else if (esc == 'b') sb.Append('\b');
+                        else if (esc == 'f') sb.Append('\f');
+                        else if (esc == 'n') sb.Append('\n');
+                        else if (esc == 'r') sb.Append('\r');
+                        else if (esc == 't') sb.Append('\t');
+                        else if (esc == 'u')
+                        {
+                            int code1;
+                            if (!TryParseHex4(out code1)) return false;
+                            if (code1 >= 0xD800 && code1 <= 0xDBFF)
+                            {
+                                if (_pos + 2 > _text.Length || _text[_pos] != '\\' || _text[_pos + 1] != 'u')
+                                {
+                                    return false;
+                                }
+                                _pos += 2;
+                                int code2;
+                                if (!TryParseHex4(out code2) || code2 < 0xDC00 || code2 > 0xDFFF)
+                                {
+                                    return false;
+                                }
+                                sb.Append((char)code1);
+                                sb.Append((char)code2);
+                            }
+                            else if (code1 >= 0xDC00 && code1 <= 0xDFFF)
+                            {
+                                return false;
+                            }
+                            else
+                            {
+                                sb.Append((char)code1);
+                            }
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                }
+                return false;
+            }
+
+            public bool TryParseNonNegativeInt32(out int value)
+            {
+                value = 0;
+                if (!HasMore()) return false;
+                char first = Peek();
+                if (!IsAsciiDigit(first)) return false;
+                int acc = 0;
+                if (first == '0')
+                {
+                    _pos++;
+                    if (HasMore() && IsAsciiDigit(Peek())) return false;
+                }
+                else
+                {
+                    while (HasMore() && IsAsciiDigit(Peek()))
+                    {
+                        int digit = _text[_pos++] - '0';
+                        if (acc > (int.MaxValue - digit) / 10) return false;
+                        acc = acc * 10 + digit;
+                    }
+                }
+                if (HasMore())
+                {
+                    char next = Peek();
+                    if (next == '.' || next == 'e' || next == 'E') return false;
+                }
+                value = acc;
+                return true;
+            }
+
+            public bool TryParseStringArray(out List<string> items)
+            {
+                items = null;
+                if (!TryConsumeChar('[')) return false;
+                SkipWhitespace();
+                List<string> list = new List<string>();
+                if (TryConsumeChar(']'))
+                {
+                    items = list;
+                    return true;
+                }
+                while (true)
+                {
+                    if (list.Count >= MaxManifestRelativeFiles) return false;
+                    string item;
+                    if (!TryParseString(out item)) return false;
+                    list.Add(item);
+                    SkipWhitespace();
+                    if (TryConsumeChar(','))
+                    {
+                        SkipWhitespace();
+                        continue;
+                    }
+                    if (TryConsumeChar(']'))
+                    {
+                        items = list;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+
+            private bool TryConsumeKeyword(string keyword)
+            {
+                if (_pos + keyword.Length > _text.Length) return false;
+                for (int i = 0; i < keyword.Length; i++)
+                {
+                    if (_text[_pos + i] != keyword[i]) return false;
+                }
+                _pos += keyword.Length;
+                return true;
+            }
+
+            private bool TrySkipNumber()
+            {
+                if (HasMore() && Peek() == '-') _pos++;
+                if (!HasMore()) return false;
+                char first = Peek();
+                if (first == '0')
+                {
+                    _pos++;
+                    if (HasMore() && IsAsciiDigit(Peek())) return false;
+                }
+                else if (first >= '1' && first <= '9')
+                {
+                    while (HasMore() && IsAsciiDigit(Peek())) _pos++;
+                }
+                else
+                {
+                    return false;
+                }
+                if (HasMore() && Peek() == '.')
+                {
+                    _pos++;
+                    if (!HasMore() || !IsAsciiDigit(Peek())) return false;
+                    while (HasMore() && IsAsciiDigit(Peek())) _pos++;
+                }
+                if (HasMore() && (Peek() == 'e' || Peek() == 'E'))
+                {
+                    _pos++;
+                    if (HasMore() && (Peek() == '+' || Peek() == '-')) _pos++;
+                    if (!HasMore() || !IsAsciiDigit(Peek())) return false;
+                    while (HasMore() && IsAsciiDigit(Peek())) _pos++;
+                }
+                return true;
+            }
+
+            public bool TrySkipValue(int depth)
+            {
+                if (depth > MaxManifestJsonDepth) return false;
+                SkipWhitespace();
+                if (!HasMore()) return false;
+                char c = Peek();
+                if (c == '"')
+                {
+                    string ignored;
+                    return TryParseString(out ignored);
+                }
+                if (c == '{')
+                {
+                    _pos++;
+                    SkipWhitespace();
+                    if (TryConsumeChar('}')) return true;
+                    while (true)
+                    {
+                        string ignoredKey;
+                        if (!TryParseString(out ignoredKey)) return false;
+                        SkipWhitespace();
+                        if (!TryConsumeChar(':')) return false;
+                        if (!TrySkipValue(depth + 1)) return false;
+                        SkipWhitespace();
+                        if (TryConsumeChar(','))
+                        {
+                            SkipWhitespace();
+                            continue;
+                        }
+                        return TryConsumeChar('}');
+                    }
+                }
+                if (c == '[')
+                {
+                    _pos++;
+                    SkipWhitespace();
+                    if (TryConsumeChar(']')) return true;
+                    while (true)
+                    {
+                        if (!TrySkipValue(depth + 1)) return false;
+                        SkipWhitespace();
+                        if (TryConsumeChar(','))
+                        {
+                            SkipWhitespace();
+                            continue;
+                        }
+                        return TryConsumeChar(']');
+                    }
+                }
+                if (c == 't') return TryConsumeKeyword("true");
+                if (c == 'f') return TryConsumeKeyword("false");
+                if (c == 'n') return TryConsumeKeyword("null");
+                if (c == '-' || IsAsciiDigit(c)) return TrySkipNumber();
+                return false;
+            }
+        }
+
+        public static ShihabInstallManifest ParseInstallManifestJson(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson) || rawJson.Length > MaxInstallManifestBytes)
+            {
+                return null;
+            }
+            ManifestJsonParser parser = new ManifestJsonParser(rawJson);
+            parser.SkipWhitespace();
+            if (!parser.TryConsumeChar('{')) return null;
+            parser.SkipWhitespace();
+            if (parser.TryConsumeChar('}')) return null;
+
+            bool hasSchema = false;
+            int schemaVersion = 0;
+            bool hasAppVersion = false;
+            string appVersion = null;
+            bool hasFiles = false;
+            List<string> relativeFiles = null;
+
+            while (true)
+            {
+                string key;
+                if (!parser.TryParseString(out key)) return null;
+                parser.SkipWhitespace();
+                if (!parser.TryConsumeChar(':')) return null;
+                parser.SkipWhitespace();
+
+                if (string.Equals(key, "schema_version", StringComparison.Ordinal))
+                {
+                    if (hasSchema || !parser.TryParseNonNegativeInt32(out schemaVersion)) return null;
+                    hasSchema = true;
+                }
+                else if (string.Equals(key, "app_version", StringComparison.Ordinal))
+                {
+                    if (hasAppVersion || !parser.TryParseString(out appVersion)) return null;
+                    hasAppVersion = true;
+                }
+                else if (string.Equals(key, "relative_files", StringComparison.Ordinal))
+                {
+                    if (hasFiles || !parser.TryParseStringArray(out relativeFiles)) return null;
+                    hasFiles = true;
+                }
+                else
+                {
+                    if (!parser.TrySkipValue(0)) return null;
+                }
+
+                parser.SkipWhitespace();
+                if (parser.TryConsumeChar(','))
+                {
+                    parser.SkipWhitespace();
+                    continue;
+                }
+                if (parser.TryConsumeChar('}'))
+                {
+                    break;
+                }
+                return null;
+            }
+
+            parser.SkipWhitespace();
+            if (parser.HasMore()) return null;
+
+            if (!hasSchema || schemaVersion != InstallManifestSchemaVersion) return null;
+            if (!hasAppVersion || string.IsNullOrWhiteSpace(appVersion)) return null;
+            if (!hasFiles || relativeFiles == null) return null;
+
+            ShihabInstallManifest manifest = new ShihabInstallManifest();
+            manifest.SchemaVersion = schemaVersion;
+            manifest.AppVersion = appVersion;
+            manifest.RelativeFiles = relativeFiles;
+            return manifest;
+        }
+
+        public static ShihabInstallManifest ReadInstallManifest(string installDir)
+        {
+            try
+            {
+                string normRoot = TryNormalizeDirectoryPath(installDir);
+                if (string.IsNullOrEmpty(normRoot) ||
+                    !Directory.Exists(normRoot) ||
+                    ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normRoot))
+                {
+                    return null;
+                }
+                string manifestPath = Path.Combine(normRoot, InstallManifestFileName);
+                if (!File.Exists(manifestPath) || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(manifestPath))
+                {
+                    return null;
+                }
+                FileAttributes attrs = File.GetAttributes(manifestPath);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                {
+                    return null;
+                }
+
+                byte[] rawBytes;
+                using (FileStream fs = new FileStream(manifestPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length > MaxInstallManifestBytes) return null;
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        int total = 0;
+                        int read;
+                        while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            total += read;
+                            if (total > MaxInstallManifestBytes) return null;
+                            ms.Write(buf, 0, read);
+                        }
+                        rawBytes = ms.ToArray();
+                    }
+                }
+
+                UTF8Encoding strictUtf8 = new UTF8Encoding(false, true);
+                string text = strictUtf8.GetString(rawBytes);
+                return ParseInstallManifestJson(text);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void WriteInstallManifestAtomic(string installDir, ShihabInstallManifest manifest)
+        {
+            if (manifest == null) throw new ArgumentNullException("manifest");
+            string normRoot = TryNormalizeDirectoryPath(installDir);
+            if (string.IsNullOrEmpty(normRoot) || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normRoot))
+            {
+                throw new InvalidOperationException("Refused unsafe install directory for manifest write: " + (installDir ?? ""));
+            }
+
+            List<string> normalizedFiles = NormalizeAndSortManifestFiles(manifest.RelativeFiles, true);
+            ShihabInstallManifest cleanManifest = new ShihabInstallManifest();
+            cleanManifest.SchemaVersion = manifest.SchemaVersion;
+            cleanManifest.AppVersion = manifest.AppVersion ?? "";
+            cleanManifest.RelativeFiles = normalizedFiles;
+
+            string json = SerializeInstallManifestJson(cleanManifest);
+            byte[] utf8Bytes = new UTF8Encoding(false).GetBytes(json);
+            if (utf8Bytes.Length > MaxInstallManifestBytes)
+            {
+                throw new InvalidDataException("Serialized install manifest exceeds maximum allowed size.");
+            }
+
+            string manifestPath = Path.Combine(normRoot, InstallManifestFileName);
+            if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(manifestPath))
+            {
+                throw new InvalidOperationException("Refused reparse point at manifest destination: " + manifestPath);
+            }
+
+            string stagedTemp = manifestPath + ".shihab_stage_" + Guid.NewGuid().ToString("N") + ".tmp";
+            if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(stagedTemp))
+            {
+                throw new InvalidOperationException("Refused reparse point at manifest staging path: " + stagedTemp);
+            }
+
+            try
+            {
+                using (FileStream fs = new FileStream(stagedTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(utf8Bytes, 0, utf8Bytes.Length);
+                    fs.Flush(true);
+                }
+
+                if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(manifestPath))
+                {
+                    throw new InvalidOperationException("Refused reparse point at manifest destination: " + manifestPath);
+                }
+                if (File.Exists(manifestPath))
+                {
+                    FileAttributes existingAttrs = File.GetAttributes(manifestPath);
+                    if ((existingAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    {
+                        throw new InvalidOperationException("Refused non-regular file at manifest destination: " + manifestPath);
+                    }
+                    if ((existingAttrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        try { File.SetAttributes(manifestPath, existingAttrs & ~FileAttributes.ReadOnly); } catch { }
+                    }
+                }
+
+                ShihabProcessAndPathSafety.ReplaceFileAtomicallyWithRenameFallback(stagedTemp, manifestPath);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(stagedTemp) && !ShihabProcessAndPathSafety.HasAnyReparsePointInPath(stagedTemp))
+                    {
+                        File.Delete(stagedTemp);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void PruneEmptyAncestorDirectoriesStrictlyUnder(string deletedFilePath, string normRoot)
+        {
+            string rootPrefix = normRoot.EndsWith("\\", StringComparison.Ordinal) ? normRoot : (normRoot + "\\");
+            string curDir = Path.GetDirectoryName(deletedFilePath);
+            while (!string.IsNullOrEmpty(curDir))
+            {
+                string normCur = curDir.TrimEnd('\\', '/');
+                if (normCur.Length <= normRoot.Length ||
+                    !normCur.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(normCur, normRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                if (!Directory.Exists(normCur) || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normCur))
+                {
+                    break;
+                }
+                try
+                {
+                    FileAttributes dirAttrs = File.GetAttributes(normCur);
+                    if ((dirAttrs & FileAttributes.ReparsePoint) != 0 || (dirAttrs & FileAttributes.Directory) == 0)
+                    {
+                        break;
+                    }
+                    if (Directory.GetFileSystemEntries(normCur).Length != 0)
+                    {
+                        break;
+                    }
+                    Directory.Delete(normCur, false);
+                }
+                catch
+                {
+                    break;
+                }
+                curDir = Path.GetDirectoryName(normCur);
+            }
+        }
+
+        public static List<string> PruneObsoleteManifestFiles(
+            string installDir,
+            ShihabInstallManifest oldManifest,
+            IList<string> newRelativeFiles)
+        {
+            List<string> pruned = new List<string>();
+            if (oldManifest == null || oldManifest.RelativeFiles == null || oldManifest.RelativeFiles.Count == 0)
+            {
+                return pruned;
+            }
+            string normRoot = TryNormalizeDirectoryPath(installDir);
+            if (string.IsNullOrEmpty(normRoot) ||
+                !Directory.Exists(normRoot) ||
+                ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normRoot))
+            {
+                return pruned;
+            }
+
+            string rootPrefix = normRoot.EndsWith("\\", StringComparison.Ordinal) ? normRoot : (normRoot + "\\");
+            HashSet<string> keepSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (newRelativeFiles != null)
+            {
+                for (int i = 0; i < newRelativeFiles.Count; i++)
+                {
+                    string normNew = NormalizeManifestRelativePath(newRelativeFiles[i]);
+                    if (!string.IsNullOrEmpty(normNew))
+                    {
+                        keepSet.Add(normNew);
+                    }
+                }
+            }
+
+            HashSet<string> seenOld = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < oldManifest.RelativeFiles.Count; i++)
+            {
+                string normOld = NormalizeManifestRelativePath(oldManifest.RelativeFiles[i]);
+                if (string.IsNullOrEmpty(normOld)) continue;
+                if (!seenOld.Add(normOld) || keepSet.Contains(normOld)) continue;
+                if (string.Equals(normOld, InstallManifestFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(normOld, "Uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fullCandidate;
+                if (!ShihabProcessAndPathSafety.ResolvePathStrictlyUnderRoot(normRoot, normOld, out fullCandidate))
+                {
+                    continue;
+                }
+                string normCandidate = fullCandidate.TrimEnd('\\', '/');
+                if (normCandidate.Length <= normRoot.Length ||
+                    !normCandidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(normCandidate, normRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string[] segs = normOld.Split('/');
+                string cursor = normRoot;
+                bool reparseFree = !ShihabProcessAndPathSafety.HasAnyReparsePointInPath(cursor);
+                for (int s = 0; s < segs.Length && reparseFree; s++)
+                {
+                    cursor = Path.Combine(cursor, segs[s]);
+                    if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(cursor))
+                    {
+                        reparseFree = false;
+                    }
+                }
+                if (!reparseFree || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normCandidate))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (!File.Exists(normCandidate)) continue;
+                    FileAttributes fAttrs = File.GetAttributes(normCandidate);
+                    if ((fAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    {
+                        continue;
+                    }
+                    if ((fAttrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(normCandidate, fAttrs & ~FileAttributes.ReadOnly);
+                    }
+                    File.Delete(normCandidate);
+                    pruned.Add(normOld);
+                    PruneEmptyAncestorDirectoriesStrictlyUnder(normCandidate, normRoot);
+                }
+                catch { }
+            }
+
+            return pruned;
+        }
+
+        public static void ExtractPayloadZipSafely(
+            Stream payloadStream,
+            string installRoot,
+            out long totalExtractedBytes,
+            Action<int, int, string> onEntryExtracted)
+        {
+            totalExtractedBytes = 0L;
+            if (payloadStream == null) throw new ArgumentNullException("payloadStream");
+            string normRoot = TryNormalizeDirectoryPath(installRoot);
+            if (string.IsNullOrEmpty(normRoot) || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normRoot))
+            {
+                throw new InvalidOperationException("Refused unsafe installation directory path (UNC or NTFS reparse point detected): " + (installRoot ?? ""));
+            }
+
+            Directory.CreateDirectory(normRoot);
+            if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normRoot))
+            {
+                throw new InvalidOperationException("Refused unsafe installation directory path (NTFS reparse point detected): " + normRoot);
+            }
+
+            ShihabInstallManifest oldManifest = ReadInstallManifest(normRoot);
+            List<string> extractedRawPaths = new List<string>();
+
+            ShihabProcessAndPathSafety.ExtractZipArchiveSafely(
+                payloadStream,
+                normRoot,
+                out totalExtractedBytes,
+                delegate(int idx, int totalEntries, string relPath)
+                {
+                    if (!string.IsNullOrWhiteSpace(relPath))
+                    {
+                        extractedRawPaths.Add(relPath);
+                    }
+                    if (onEntryExtracted != null)
+                    {
+                        onEntryExtracted(idx, totalEntries, relPath);
+                    }
+                });
+
+            List<string> newRelativeFiles = NormalizeAndSortManifestFiles(extractedRawPaths, false);
+            if (oldManifest != null)
+            {
+                PruneObsoleteManifestFiles(normRoot, oldManifest, newRelativeFiles);
+            }
+
+            ShihabInstallManifest updatedManifest = new ShihabInstallManifest();
+            updatedManifest.SchemaVersion = InstallManifestSchemaVersion;
+            updatedManifest.AppVersion = ShihabSetupTheme.MehediVersionText;
+            updatedManifest.RelativeFiles = newRelativeFiles;
+            WriteInstallManifestAtomic(normRoot, updatedManifest);
+
+            CleanStaleInstallTempAndOldFiles(normRoot);
+        }
+
+        private static bool TryDeleteStageDirectoryRejectingReparsePoints(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath)) return true;
+            if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(dirPath)) return false;
+
+            FileAttributes dirAttrs;
+            try
+            {
+                dirAttrs = File.GetAttributes(dirPath);
+            }
+            catch
+            {
+                return false;
+            }
+            if ((dirAttrs & FileAttributes.ReparsePoint) != 0 || (dirAttrs & FileAttributes.Directory) == 0)
+            {
+                return false;
+            }
+
+            bool allCleared = true;
+            try
+            {
+                string[] files = Directory.GetFiles(dirPath);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string f = files[i];
+                    try
+                    {
+                        FileAttributes fAttrs = File.GetAttributes(f);
+                        if ((fAttrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            allCleared = false;
+                            continue;
+                        }
+                        if ((fAttrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(f, fAttrs & ~FileAttributes.ReadOnly);
+                        }
+                        File.Delete(f);
+                    }
+                    catch
+                    {
+                        allCleared = false;
+                    }
+                }
+            }
+            catch
+            {
+                allCleared = false;
+            }
+
+            try
+            {
+                string[] subdirs = Directory.GetDirectories(dirPath);
+                for (int i = 0; i < subdirs.Length; i++)
+                {
+                    if (!TryDeleteStageDirectoryRejectingReparsePoints(subdirs[i]))
+                    {
+                        allCleared = false;
+                    }
+                }
+            }
+            catch
+            {
+                allCleared = false;
+            }
+
+            if (!allCleared) return false;
+            if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(dirPath)) return false;
+            try
+            {
+                FileAttributes finalAttrs = File.GetAttributes(dirPath);
+                if ((finalAttrs & FileAttributes.ReparsePoint) != 0) return false;
+                if (Directory.GetFileSystemEntries(dirPath).Length == 0)
+                {
+                    Directory.Delete(dirPath, false);
+                }
+                return !Directory.Exists(dirPath);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int CleanupStaleUpdateStagingDirs(string dataDir, string activeStageDir, string currentExePath)
+        {
+            string normData = TryNormalizeDirectoryPath(dataDir);
+            if (string.IsNullOrEmpty(normData) ||
+                !Directory.Exists(normData) ||
+                ShihabProcessAndPathSafety.HasAnyReparsePointInPath(normData))
+            {
+                return 0;
+            }
+
+            string updatesDir = Path.Combine(normData, "updates");
+            if (!Directory.Exists(updatesDir) || ShihabProcessAndPathSafety.HasAnyReparsePointInPath(updatesDir))
+            {
+                return 0;
+            }
+
+            try
+            {
+                FileAttributes uAttrs = File.GetAttributes(updatesDir);
+                if ((uAttrs & FileAttributes.ReparsePoint) != 0 || (uAttrs & FileAttributes.Directory) == 0)
+                {
+                    return 0;
+                }
+            }
+            catch
+            {
+                return 0;
+            }
+
+            string normUpdates = updatesDir.TrimEnd('\\', '/');
+            string updatesPrefix = normUpdates + "\\";
+            string normActive = TryNormalizeDirectoryPath(activeStageDir);
+            string normSelfExe = TryNormalizeDirectoryPath(currentExePath);
+
+            string[] childDirs;
+            try
+            {
+                childDirs = Directory.GetDirectories(updatesDir);
+            }
+            catch
+            {
+                return 0;
+            }
+
+            int deletedCount = 0;
+            for (int i = 0; i < childDirs.Length; i++)
+            {
+                string child = childDirs[i];
+                string leaf = Path.GetFileName(child) ?? "";
+                if (!leaf.StartsWith("stage_", StringComparison.OrdinalIgnoreCase) || leaf.Length <= "stage_".Length)
+                {
+                    continue;
+                }
+                if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(child))
+                {
+                    continue;
+                }
+                try
+                {
+                    FileAttributes cAttrs = File.GetAttributes(child);
+                    if ((cAttrs & FileAttributes.ReparsePoint) != 0 || (cAttrs & FileAttributes.Directory) == 0)
+                    {
+                        continue;
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+
+                string normChild = TryNormalizeDirectoryPath(child);
+                if (string.IsNullOrEmpty(normChild) ||
+                    normChild.Length <= normUpdates.Length ||
+                    !normChild.StartsWith(updatesPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string childPrefix = normChild + "\\";
+                if (!string.IsNullOrEmpty(normActive) &&
+                    (string.Equals(normChild, normActive, StringComparison.OrdinalIgnoreCase) ||
+                     normActive.StartsWith(childPrefix, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(normSelfExe) &&
+                    (string.Equals(normChild, normSelfExe, StringComparison.OrdinalIgnoreCase) ||
+                     normSelfExe.StartsWith(childPrefix, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (TryDeleteStageDirectoryRejectingReparsePoints(normChild))
+                {
+                    deletedCount++;
+                }
+            }
+
+            try
+            {
+                if (Directory.Exists(updatesDir) &&
+                    !ShihabProcessAndPathSafety.HasAnyReparsePointInPath(updatesDir))
+                {
+                    FileAttributes uAttrs = File.GetAttributes(updatesDir);
+                    if ((uAttrs & FileAttributes.ReparsePoint) == 0 &&
+                        Directory.GetFileSystemEntries(updatesDir).Length == 0)
+                    {
+                        Directory.Delete(updatesDir, false);
+                    }
+                }
+            }
+            catch { }
+
+            return deletedCount;
         }
 
         private static bool IsPathUnderDirectory(string candidatePath, string rootDir)
@@ -849,7 +1964,7 @@ namespace ShihabMehediInstaller
             long mehediTotalExtractedBytes = 0L;
             using (shihabPayloadStream)
             {
-                ShihabProcessAndPathSafety.ExtractZipArchiveSafely(
+                ExtractPayloadZipSafely(
                     shihabPayloadStream,
                     shihabInstallRoot,
                     out mehediTotalExtractedBytes,
@@ -859,8 +1974,6 @@ namespace ShihabMehediInstaller
                         mehediReport(shihabPct, "Extracting: " + mehediRelPath);
                     });
             }
-
-            CleanStaleInstallTempAndOldFiles(shihabInstallRoot);
 
             string mehediUninstallerPath = Path.Combine(shihabInstallRoot, "Uninstall.exe");
             mehediReport(75, "Verifying uninstaller: Uninstall.exe");
@@ -1105,6 +2218,14 @@ namespace ShihabMehediInstaller
                 ShihabSetupTheme.RefreshWindowsShellIconCache(updatedShellFiles.ToArray(), updatedShellDirs.ToArray());
             }
 
+            if (!mehediOpts.ShihabElevatedWorker && !IsShihabProcessElevated())
+            {
+                CleanupStaleUpdateStagingDirs(
+                    GetAppDataDirectory(),
+                    mehediOpts.ShihabCleanupStageDir,
+                    ShihabProcessAndPathSafety.CurrentExePath);
+            }
+
             mehediReport(100, "Installation complete! Browser extension ready at: " + mehediExtensionDir);
             }
             finally
@@ -1157,7 +2278,7 @@ namespace ShihabMehediInstaller
             if (ShihabProcessAndPathSafety.HasAnyReparsePointInPath(legacyDir)) return;
             string[] legacyFiles = new string[]
             {
-                "mdm.exe", "Uninstall.exe", "README.md", "LICENSE",
+                "mdm.exe", "Uninstall.exe", "README.md", "LICENSE", InstallManifestFileName,
                 "shihab_native_host_launcher.cmd", "com.shihab.mehedi.idm.json", "com.shihab.mehedi.idm.firefox.json"
             };
             for (int i = 0; i < legacyFiles.Length; i++)
@@ -1718,11 +2839,18 @@ namespace ShihabMehediInstaller
             }
             StopOwnedShihabAppInDirectory(mehediFullDir, null);
 
+            ShihabInstallManifest installedManifest = ReadInstallManifest(mehediFullDir);
+            if (installedManifest != null)
+            {
+                PruneObsoleteManifestFiles(mehediFullDir, installedManifest, new List<string>());
+            }
+
             string[] shihabKnownFiles = new string[]
             {
                 "mdm.exe",
                 "README.md",
                 "LICENSE",
+                InstallManifestFileName,
                 "shihab_native_host_launcher.cmd",
                 "com.shihab.mehedi.idm.json",
                 "com.shihab.mehedi.idm.firefox.json"
@@ -2036,14 +3164,14 @@ namespace ShihabMehediInstaller
             _mehediStepWelcome = new Panel { Bounds = shihabBodyBounds, BackColor = BackColor };
             Label shihabWelHead = new Label
             {
-                Text = "Welcome to MHS Download Manager 1.2.4 Setup",
+                Text = "Welcome to MHS Download Manager 1.3.0 Setup",
                 Location = new Point(22, 16),
                 AutoSize = true,
                 Font = new Font("Segoe UI Semibold", 11f)
             };
             Label mehediWelDesc = new Label
             {
-                Text = "This wizard will install MHS Download Manager 1.2.4 (Mehedi Hasan Shihab) on your computer,\n" +
+                Text = "This wizard will install MHS Download Manager 1.3.0 (Mehedi Hasan Shihab) on your computer,\n" +
                        "keeping the unpacked 'extension' folder inside your installation directory ready to load in Chrome, Brave, Edge, and Firefox.",
                 Location = new Point(22, 44),
                 Size = new Size(595, 42),
@@ -2065,7 +3193,8 @@ namespace ShihabMehediInstaller
                     "  • mdm.exe          — x64 Download Accelerator (1-128 Sparse Dynamic Segments + MBps/Mbps Switcher)\r\n" +
                     "  • extension\\       — Ready-to-load Unpacked MV3 Extension (Chromium & Firefox)\r\n" +
                     "  • Uninstall.exe    — Dedicated Clean Windows Uninstaller\r\n\r\n" +
-                    "Included v1.2.4 Capabilities:\r\n" +
+                    "Included v1.3.0 Capabilities:\r\n" +
+                    "  • Version Manager & Clean Rollback (SHA-256 Verified Switch, Zero-Bloat Staging Cleanup & Smart Notification Cadence)\r\n" +
                     "  • Full BitTorrent P2P & Magnet Engine (BEP-3/5 DHT/6/7/9/11 PEX/14 LSD/15/19/27/53 + Real Seeding)\r\n" +
                     "  • 3-Tab Torrent Inspector (Files/Peers/Trackers) + OS magnet:/.torrent Associations\r\n" +
                     "  • Parallel 8-Worker HLS + Managed Deno JS Runtime + Codec/FPS/HDR + H.264/AAC + Chapters + Live MP4\r\n" +
@@ -2180,7 +3309,7 @@ namespace ShihabMehediInstaller
             _mehediStepProgress = new Panel { Bounds = shihabBodyBounds, BackColor = BackColor };
             Label shihabProgTitle = new Label
             {
-                Text = "Installing MHS Download Manager 1.2.4...",
+                Text = "Installing MHS Download Manager 1.3.0...",
                 Location = new Point(22, 16),
                 AutoSize = true,
                 Font = new Font("Segoe UI Semibold", 11f)
@@ -2271,7 +3400,7 @@ namespace ShihabMehediInstaller
 
             _shihabLaunchAppCheck = new CheckBox
             {
-                Text = "Launch MHS Download Manager 1.2.4 now",
+                Text = "Launch MHS Download Manager 1.3.0 now",
                 Location = new Point(24, 152),
                 AutoSize = true,
                 Checked = true,
@@ -2461,6 +3590,13 @@ namespace ShihabMehediInstaller
                     _mehediProgressBar.ShihabCaption = "100%";
                     _mehediProgressBar.Invalidate();
                     _shihabInstallLogBox.AppendText("Installation complete!\r\n");
+                    if (!MehediInstallerEngine.IsShihabProcessElevated())
+                    {
+                        MehediInstallerEngine.CleanupStaleUpdateStagingDirs(
+                            MehediInstallerEngine.GetAppDataDirectory(),
+                            _shihabOptions.ShihabCleanupStageDir,
+                            ShihabProcessAndPathSafety.CurrentExePath);
+                    }
                     _shihabOptions.ShihabMigratedFromLegacyDir = (workerExitCode == 2);
                     string mehediExtPath = Path.Combine(_shihabOptions.MehediInstallDirectory, "extension");
                     _mehediFinalExtPathBox.Text = mehediExtPath;
@@ -2544,6 +3680,147 @@ namespace ShihabMehediInstaller
         [DllImport("user32.dll", EntryPoint = "SetProcessDPIAware")]
         private static extern bool EnableShihabDpiAwareness();
 
+        public static void ApplyCommandLineArguments(
+            string[] shihabArgs,
+            ShihabInstallOptions mehediOpts,
+            ref bool shihabSilent,
+            ref bool mehediAutoInstall,
+            ref bool shihabElevatedWorker,
+            ref bool shihabExplicitInstallDir,
+            ref bool mehediUninstallMode)
+        {
+            if (shihabArgs == null || mehediOpts == null) return;
+            for (int shihabI = 0; shihabI < shihabArgs.Length; shihabI++)
+            {
+                string mehediArg = shihabArgs[shihabI] ?? "";
+                if (string.Equals(mehediArg, "--shihab-uninstall", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(mehediArg, "/uninstall", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediUninstallMode = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-elevated-worker", StringComparison.OrdinalIgnoreCase))
+                {
+                    shihabElevatedWorker = true;
+                    mehediOpts.ShihabElevatedWorker = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-silent", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "--silent", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "/silent", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "/verysilent", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "/S", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "/quiet", StringComparison.OrdinalIgnoreCase))
+                {
+                    shihabSilent = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-auto-install", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediAutoInstall = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-no-registry", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabSkipRegistryAndShortcuts = true;
+                }
+                else if (string.Equals(mehediArg, "--mehedi-no-desktop", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabCreateDesktopShortcut = false;
+                }
+                else if (string.Equals(mehediArg, "--mehedi-no-startmenu", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.MehediCreateStartMenuShortcuts = false;
+                }
+                else if (string.Equals(mehediArg, "--mehedi-no-startup", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabLaunchOnStartup = false;
+                }
+                else if (string.Equals(mehediArg, "--mehedi-no-nativehost", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.MehediRegisterNativeHost = false;
+                }
+                else if ((string.Equals(mehediArg, "--shihab-install-dir", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(mehediArg, "/D", StringComparison.OrdinalIgnoreCase)) &&
+                         shihabI + 1 < shihabArgs.Length)
+                {
+                    shihabI++;
+                    mehediOpts.MehediInstallDirectory = shihabArgs[shihabI];
+                    shihabExplicitInstallDir = true;
+                }
+                else if (mehediArg.StartsWith("--shihab-install-dir=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string dirVal = mehediArg.Substring("--shihab-install-dir=".Length).Trim();
+                    if (!string.IsNullOrWhiteSpace(dirVal))
+                    {
+                        mehediOpts.MehediInstallDirectory = dirVal;
+                        shihabExplicitInstallDir = true;
+                    }
+                }
+                else if (mehediArg.StartsWith("/D=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string dirVal = mehediArg.Substring("/D=".Length).Trim();
+                    if (!string.IsNullOrWhiteSpace(dirVal))
+                    {
+                        mehediOpts.MehediInstallDirectory = dirVal;
+                        shihabExplicitInstallDir = true;
+                    }
+                }
+                else if (string.Equals(mehediArg, "--shihab-update-mode", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "--update", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabInPlaceUpdateMode = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-relaunch", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(mehediArg, "--relaunch", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabRelaunchAfterInstall = true;
+                }
+                else if (string.Equals(mehediArg, "--shihab-wait-pid", StringComparison.OrdinalIgnoreCase) &&
+                         shihabI + 1 < shihabArgs.Length)
+                {
+                    shihabI++;
+                    int parsedPid;
+                    if (int.TryParse(shihabArgs[shihabI], out parsedPid) && parsedPid > 0)
+                    {
+                        mehediOpts.ShihabWaitForPid = parsedPid;
+                    }
+                }
+                else if (mehediArg.StartsWith("--shihab-wait-pid=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int parsedPid;
+                    if (int.TryParse(mehediArg.Substring("--shihab-wait-pid=".Length).Trim(), out parsedPid) && parsedPid > 0)
+                    {
+                        mehediOpts.ShihabWaitForPid = parsedPid;
+                    }
+                }
+                else if (string.Equals(mehediArg, "--shihab-updated-from", StringComparison.OrdinalIgnoreCase) &&
+                         shihabI + 1 < shihabArgs.Length)
+                {
+                    shihabI++;
+                    mehediOpts.ShihabUpdatedFromVersion = shihabArgs[shihabI] ?? "";
+                }
+                else if (mehediArg.StartsWith("--shihab-updated-from=", StringComparison.OrdinalIgnoreCase))
+                {
+                    mehediOpts.ShihabUpdatedFromVersion = mehediArg.Substring("--shihab-updated-from=".Length).Trim();
+                }
+                else if (string.Equals(mehediArg, "--shihab-cleanup-stage", StringComparison.OrdinalIgnoreCase) &&
+                         shihabI + 1 < shihabArgs.Length)
+                {
+                    shihabI++;
+                    string stageVal = (shihabArgs[shihabI] ?? "").Trim();
+                    if (!string.IsNullOrWhiteSpace(stageVal))
+                    {
+                        mehediOpts.ShihabCleanupStageDir = stageVal;
+                    }
+                }
+                else if (mehediArg.StartsWith("--shihab-cleanup-stage=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string stageVal = mehediArg.Substring("--shihab-cleanup-stage=".Length).Trim();
+                    if (!string.IsNullOrWhiteSpace(stageVal))
+                    {
+                        mehediOpts.ShihabCleanupStageDir = stageVal;
+                    }
+                }
+            }
+        }
+
         [STAThread]
         public static int Main(string[] shihabArgs)
         {
@@ -2556,10 +3833,10 @@ namespace ShihabMehediInstaller
             bool mehediAutoInstall = false;
             bool shihabElevatedWorker = false;
             bool shihabExplicitInstallDir = false;
-            string shihabSelfLeaf = Path.GetFileNameWithoutExtension(ShihabProcessAndPathSafety.CurrentExePath) ?? "";
 #if SHIHAB_UNINSTALLER_ONLY
             bool mehediUninstallMode = true;
 #else
+            string shihabSelfLeaf = Path.GetFileNameWithoutExtension(ShihabProcessAndPathSafety.CurrentExePath) ?? "";
             bool mehediUninstallMode = shihabSelfLeaf.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase);
 #endif
 
@@ -2573,89 +3850,14 @@ namespace ShihabMehediInstaller
                 mehediOpts.MehediInstallDirectory = existingHklmDir;
             }
 
-            if (shihabArgs != null)
-            {
-                for (int shihabI = 0; shihabI < shihabArgs.Length; shihabI++)
-                {
-                    string mehediArg = shihabArgs[shihabI] ?? "";
-                    if (string.Equals(mehediArg, "--shihab-uninstall", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(mehediArg, "/uninstall", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediUninstallMode = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-elevated-worker", StringComparison.OrdinalIgnoreCase))
-                    {
-                        shihabElevatedWorker = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-silent", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "--silent", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "/silent", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "/verysilent", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "/S", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "/quiet", StringComparison.OrdinalIgnoreCase))
-                    {
-                        shihabSilent = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-auto-install", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediAutoInstall = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-no-registry", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.ShihabSkipRegistryAndShortcuts = true;
-                    }
-                    else if (string.Equals(mehediArg, "--mehedi-no-desktop", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.ShihabCreateDesktopShortcut = false;
-                    }
-                    else if (string.Equals(mehediArg, "--mehedi-no-startmenu", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.MehediCreateStartMenuShortcuts = false;
-                    }
-                    else if (string.Equals(mehediArg, "--mehedi-no-startup", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.ShihabLaunchOnStartup = false;
-                    }
-                    else if (string.Equals(mehediArg, "--mehedi-no-nativehost", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.MehediRegisterNativeHost = false;
-                    }
-                    else if ((string.Equals(mehediArg, "--shihab-install-dir", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(mehediArg, "/D", StringComparison.OrdinalIgnoreCase)) &&
-                             shihabI + 1 < shihabArgs.Length)
-                    {
-                        shihabI++;
-                        mehediOpts.MehediInstallDirectory = shihabArgs[shihabI];
-                        shihabExplicitInstallDir = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-update-mode", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "--update", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.ShihabInPlaceUpdateMode = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-relaunch", StringComparison.OrdinalIgnoreCase) ||
-                             string.Equals(mehediArg, "--relaunch", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mehediOpts.ShihabRelaunchAfterInstall = true;
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-wait-pid", StringComparison.OrdinalIgnoreCase) &&
-                             shihabI + 1 < shihabArgs.Length)
-                    {
-                        shihabI++;
-                        int parsedPid;
-                        if (int.TryParse(shihabArgs[shihabI], out parsedPid) && parsedPid > 0)
-                        {
-                            mehediOpts.ShihabWaitForPid = parsedPid;
-                        }
-                    }
-                    else if (string.Equals(mehediArg, "--shihab-updated-from", StringComparison.OrdinalIgnoreCase) &&
-                             shihabI + 1 < shihabArgs.Length)
-                    {
-                        shihabI++;
-                        mehediOpts.ShihabUpdatedFromVersion = shihabArgs[shihabI] ?? "";
-                    }
-                }
-            }
+            ApplyCommandLineArguments(
+                shihabArgs,
+                mehediOpts,
+                ref shihabSilent,
+                ref mehediAutoInstall,
+                ref shihabElevatedWorker,
+                ref shihabExplicitInstallDir,
+                ref mehediUninstallMode);
 
             if (mehediUninstallMode)
             {
@@ -2773,6 +3975,13 @@ namespace ShihabMehediInstaller
                                 catch { }
                             }
                             return workerExit != 0 ? workerExit : 1;
+                        }
+                        if (!MehediInstallerEngine.IsShihabProcessElevated())
+                        {
+                            MehediInstallerEngine.CleanupStaleUpdateStagingDirs(
+                                MehediInstallerEngine.GetAppDataDirectory(),
+                                mehediOpts.ShihabCleanupStageDir,
+                                ShihabProcessAndPathSafety.CurrentExePath);
                         }
                     }
                     else

@@ -1030,10 +1030,19 @@ namespace ShihabMehediIDM
             }
         }
 
-        private void OpenShihabOptionsDialog()
+        private void OpenShihabOptionsDialog(bool selectUpdatesTab = false)
         {
-            using (ShihabOptionsConfigForm mehediOpts = new ShihabOptionsConfigForm(_mehediConfig, _shihabStore, _mehediBridge, ExitShihabApplicationCleanly))
+            using (ShihabOptionsConfigForm mehediOpts = new ShihabOptionsConfigForm(
+                _mehediConfig,
+                _shihabStore,
+                _mehediBridge,
+                TriggerVersionSwitchExit,
+                PrepareForVersionSwitchHandoff))
             {
+                if (selectUpdatesTab)
+                {
+                    mehediOpts.SelectUpdatesTab();
+                }
                 if (mehediOpts.ShowDialog(this) == DialogResult.OK)
                 {
                     if (mehediOpts.ShihabBridgeWasRestarted)
@@ -1367,6 +1376,9 @@ namespace ShihabMehediIDM
                 "  mdm.exe --cli list | add <url> | pause <id> | resume <id> | cancel <id>\n" +
                 "  mdm.exe --cli check-update [--json]     Check GitHub Releases for updates\n" +
                 "  mdm.exe --cli update [--verify-only]    Verify SHA256SUMS.txt & install update\n" +
+                "  mdm.exe --cli versions [--json]         List GitHub Releases & switch directions\n" +
+                "  mdm.exe --cli switch-version <tag>      SEC-10 verify & switch to target tag\n" +
+                "  mdm.exe --cli clean-updates [--json]    Clean stale update staging & .old files\n" +
                 "  mdm.exe --cli pair                      Print LAN Web UI URL, PIN & QR code\n" +
                 "  mdm.exe --mcp                           Start JSON-RPC 2.0 MCP server (16 tools)\n" +
                 "  mdm.exe --headless                      Run daemon + browser bridge without GUI",

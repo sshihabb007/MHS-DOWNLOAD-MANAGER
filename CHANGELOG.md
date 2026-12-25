@@ -2,7 +2,29 @@
 
 All notable releases, new features, security enhancements, and bug fixes for **MHS Download Manager** (`mdm.exe` + Manifest V3 Browser Extension + Windows x64 Setup Wizard) are documented here in **reverse chronological order (newest first)**.
 
-> **Live GitHub Releases:** [All Releases (`v1.2.4` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+> **Live GitHub Releases:** [All Releases (`v1.3.0` → `v1.0.0`)](https://github.com/sshihabb007/MHS-DOWNLOAD-MANAGER/releases)
+
+---
+
+## [v1.3.0] — 2026-12-25
+
+### Version Manager, Zero-Bloat Rollback & Smart Update Notification Cadence
+- **Built-In Version Manager & Rollback (`Options → Updates & P2P`, `ShihabAutoUpdateDialog`, `ShihabAutoUpdater`)**:
+  - Added a multi-release GitHub Releases catalog (`ListReleasesAsync`, with automatic HTML `/releases` rate-limit fallback) inside **Options → Updates & P2P** displaying every available release (`Version`, `Status`, `Published`, `Package`), release notes preview, SHA-256 verification indicator, and one-click **Upgrade**, **Rollback**, **Reinstall**, and **Quick Rollback** to your previously installed version.
+  - Added direction-aware confirmation and progress flows in `ShihabAutoUpdateDialog` (`Downloading`, `Verifying SHA-256`, `Swapping & Cleaning Old Files`, `Restarting`) while preserving strict **SEC-10** cryptographic integrity (`AutomaticUpgrade` strictly blocks `candidate <= current`; `ExplicitVersionSwitch` enforces official HTTPS GitHub origin, hop-by-hop redirect validation, fail-closed constant-time `SHA256SUMS.txt` digest check, restricted user ACL, non-inheritable `FileShare.Read` pinned handle + re-hash, target tag match, and strict Portable-vs-Setup asset separation).
+  - Persisted compact switch history (`version_history.json`, `< 2 KB`, max 10 entries, atomic ACL-restricted write) and synchronized `SkippedUpdateVersion` automatically on rollback so legacy `< v1.3.0` binaries never nag after rolling back.
+- **Smart Update Notification Cadence (`ShihabAutoUpdater`, `ShihabMainIdmWindow`, `MehediProgramEntry`)**:
+  - **Rolled-Back Users:** Automatic background update checks stay silent for the baseline release and notify **exactly once** when a brand-new release (`> baseline`) is published on GitHub (suppressed on repeat checks until an even newer version arrives).
+  - **Latest-Track Users:** Automatic background update notifications enforce a **4-day (`96 h`) gap** between reminders (`345,600` seconds), preventing repetitive update popups and browser bridge toast spam.
+  - **Manual Checks:** User-initiated checks (**Help → Check for Updates**, `Ctrl+U`, **Options → Check for Updates Now...**) always bypass cooldown/suppression and display immediate results.
+- **Zero-Bloat Update Cleanup & Clean-State Installer Manifest (`ShihabAutoUpdater`, `ShihabSetupWizard`, `MehediProgramEntry`)**:
+  - Upgraded Portable in-place swap (`ApplyPortableInPlaceSwap`) to verify `.shihab_new` over a pinned handle, atomically swap `mdm.exe` and sibling `extension\` with automatic rollback on failure, and delete `updates\stage_<guid>\` + empty `updates\` immediately before exit (`0 B` leftover).
+  - Upgraded startup and on-demand `TidyOldUpdateArtifacts` (with lock-retry for just-exited `mdm.exe.old` and strict `FileAttributes.ReparsePoint` rejection across every ancestor and leaf), added `MeasureUpdateStagingBytes`, and added Win32 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` cleanup scheduling for elevated legacy `< v1.3.0` Setup rollbacks (zero `cmd.exe`/`PowerShell` subprocesses).
+  - Added `<InstallDir>\install_manifest.json` tracking in `ShihabSetupWizard` to prune obsolete files and empty subdirectories automatically on upgrades and rollbacks (rejecting path traversal, ADS, reserved device names, and reparse points), `--shihab-cleanup-stage` staging cleanup, and `Uninstall.exe` allowlist parity (`0` leftovers).
+- **CLI Version Management Parity (`BridgeContractsAndCli`, `ShihabMcpAndCliHost`)**:
+  - Added `mdm.exe --cli versions [--json]`, `mdm.exe --cli switch-version <tag> [--verify-only] [--json]`, and `mdm.exe --cli clean-updates [--json]` with full JSON output support.
+- **Browser Extension Stability (`extension/mehedi_content.js`)**:
+  - Stabilized the floating `"Download Video"` pill on Facebook and Instagram with paint-order modal occlusion detection, seekbar preview filtering, pointer-stability lock, `20px` pill bridge corridor, and `<html>` fixed-host mounting so the button stays anchored without chasing the mouse pointer.
 
 ---
 
